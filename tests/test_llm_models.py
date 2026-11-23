@@ -52,11 +52,14 @@ from scripts import probe_llm_efforts                       # noqa: E402
 _OP_GPT = ("gpt-6-astra-op", "gpt-6.1-sol-op", "gpt-6.1-terra-op",
            "gpt-6-sol-op", "gpt-6-luna-op")
 _OP_GEMINI = ("gemini-4-carbon-op", "gemini-4-argon-op", "gemini-4-hydrogen-op",
-              "gemini-3.8-flash-op")
+              "gemini-3.8-flash-op", "gemini-4-neon-op")
 _OP_CLAUDE = ("claude-fable-5-2-op", "claude-opus-5-5-op", "claude-sonnet-5-5-op",
               "claude-haiku-5-5-op")
 _OP_GROK = ("grok-4.7-op", "grok-4.6-op", "grok-4.5-op")
 _OP_MODELS = _OP_GPT + _OP_GEMINI + _OP_CLAUDE + _OP_GROK
+# 首批之后单独追加的 -op 模型（排在 CPA GPT-6.2 之后）
+_OP_LATE = ("gemini-4-neon-op",)
+_OP_FIRST_BATCH = tuple(m for m in _OP_MODELS if m not in _OP_LATE)
 _OP_LIGHT = frozenset({"gpt-6-luna-op", "claude-haiku-5-5-op"})
 _OP_HEAVY = frozenset(_OP_MODELS) - _OP_LIGHT - {"grok-4.5-op"}
 _OP_BALANCED = (frozenset(_OP_MODELS) - _OP_LIGHT
@@ -295,12 +298,14 @@ class TestModelProfile(unittest.TestCase):
             "gemini-4-hydrogen-xhigh", "gemini-4-carbon", "gemini-4-hydrogen",
         )
         cpa_62 = ("gpt-6.2-sol-cpa", "gpt-6.2-astra-cpa")
-        appended = new_models + _OP_MODELS + cpa_62
+        appended = new_models + _OP_FIRST_BATCH + cpa_62 + _OP_LATE
         self.assertEqual(tuple(config.LLM_MODELS)[-len(appended):], appended)
         for tier, expected in (
-            ("heavy", new_models + tuple(m for m in _OP_MODELS if m in _OP_HEAVY) + cpa_62),
+            ("heavy", new_models + tuple(m for m in _OP_FIRST_BATCH if m in _OP_HEAVY)
+             + cpa_62 + _OP_LATE),
             ("balanced", new_models[1:4] + new_models[5:]
-             + tuple(m for m in _OP_MODELS if m in _OP_BALANCED) + cpa_62[:1]),
+             + tuple(m for m in _OP_FIRST_BATCH if m in _OP_BALANCED)
+             + cpa_62[:1] + _OP_LATE),
         ):
             self.assertEqual(tuple(config.llm_tier_eligible_models(tier))[-len(expected):],
                              expected)
@@ -824,6 +829,7 @@ class TestModelProfile(unittest.TestCase):
             "gemini-4-argon-op": ("low", "medium", "high"),
             "gemini-4-hydrogen-op": ("low", "medium", "high", "xhigh"),
             "gemini-3.8-flash-op": ("low", "medium", "high"),
+            "gemini-4-neon-op": ("low", "medium", "high", "xhigh"),
             "claude-fable-5-2-op": ("low", "medium", "high", "xhigh", "max"),
             "claude-opus-5-5-op": ("low", "medium", "high", "xhigh", "max"),
             "claude-sonnet-5-5-op": ("low", "medium", "high", "xhigh", "max"),

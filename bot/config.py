@@ -718,6 +718,13 @@ LLM_MODELS: dict[str, dict] = {
         "label": "CPA · GPT-6.2 Astra", "tiers": ("heavy",),
         "efforts": _EFFORT_OPENAI_62, "upstream": "gpt-6.2-astra",
     },
+    # OpenRouter 的 Gemini 4 Neon（2026-11-22 登记）：仅 OpenRouter 提供，档位取
+    # /api/v1/models 的 supported_efforts（low~xhigh，同 Hydrogen）。
+    "gemini-4-neon-op": {
+        "label": "OP · Gemini 4 Neon", "tiers": ("heavy", "balanced"),
+        "efforts": _EFFORT_OR_LOW_XHIGH,
+        "upstream": "google/gemini-4-neon", "base": "gemini-4-neon",
+    },
 }
 
 
@@ -899,6 +906,7 @@ LLM_MODEL_GROUP_OVERRIDES: dict[str, tuple[str, ...]] = {
     "gemini-4-argon-op": ("op_gemini",),
     "gemini-4-hydrogen-op": ("op_gemini",),
     "gemini-3.8-flash-op": ("op_gemini",),
+    "gemini-4-neon-op": ("op_gemini",),
     "claude-fable-5-2-op": ("op_claude",),
     "claude-opus-5-5-op": ("op_claude",),
     "claude-sonnet-5-5-op": ("op_claude",),
@@ -1103,6 +1111,7 @@ FULL_CONSULT_MODEL_GRADES: dict[str, str] = {
     "gemini-4-carbon-op": "flagship",
     "gemini-4-argon-op": "flagship",
     "gemini-4-hydrogen-op": "flagship",
+    "gemini-4-neon-op": "flagship",
     "claude-fable-5-2-op": "flagship",
     "claude-opus-5-5-op": "flagship",
     "claude-sonnet-5-5-op": "flagship",

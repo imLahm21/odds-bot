@@ -186,10 +186,11 @@ Claude / Gemini 按真实模型 ID 分开：标准名只走 IK；以下四个 `-
 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\set_openrouter_keys.ps1 -SshTarget ubuntu@<服务器IP> -SshPort <端口>`（仓库在 Google Drive 盘上时 RemoteSigned 会拒绝直接运行，`-ExecutionPolicy Bypass` 只对这一次进程生效、不改系统设置）。模型用本地别名「标准名 + `-op`」（如 `gpt-6.1-sol-op`、`claude-opus-5-5-op`），
 只走对应 `op_*` 组，请求时换成 OpenRouter 的 ID（如 `openai/gpt-6.1-sol`、`anthropic/claude-opus-5.5`）。
 别名未单列 token 预算/预警线时，沿用标准名（去掉 `-op`）的配置；全模型防自审也把它与 IK/CPA 同款视为同一模型。
-强度选项取自 OpenRouter 模型元数据 `reasoning.supported_efforts`（2026-11-15）。共 16 个：
-GPT-6 Astra / 6.1 Sol / 6.1 Terra / 6 Sol / 6 Luna，Gemini 4 Carbon / Argon / Hydrogen、3.8 Flash，
+强度选项取自 OpenRouter 模型元数据 `reasoning.supported_efforts`（2026-11-15）。共 17 个：
+GPT-6 Astra / 6.1 Sol / 6.1 Terra / 6 Sol / 6 Luna，Gemini 4 Carbon / Argon / Hydrogen / Neon、3.8 Flash，
 Claude Fable 5.2 / Opus 5.5 / Sonnet 5.5 / Haiku 5.5，Grok 4.7 / 4.6 / 4.5。档位沿用标准名；
-Fable 5.2 仅重档，Haiku 5.5 与 GPT-6 Luna 仅轻档。
+Fable 5.2 仅重档，Haiku 5.5 与 GPT-6 Luna 仅轻档。Gemini 4 Neon（`gemini-4-neon-op`，2026-11-22 追加）
+只有 OpenRouter 提供，开放重档和平衡档，强度 low~xhigh。
 
 **面板显示名**：TG 的 `/llm` 面板、全模型配置和密钥组测试里，IK 标准名显示为 `xxx-ikun`
 （如 `gemini-3.8-flash-ikun`），CPA 独有的两款 Luna 显示为 `gpt-6-luna-cpa` / `gpt-5.6-luna-cpa`。
