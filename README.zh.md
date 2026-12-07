@@ -162,6 +162,8 @@ LLM 精算按**档位**（而非写死模型名）路由，每档分管理员/�
 用本地别名 `gpt-6-astra-cpa`、`gpt-6.1-sol-cpa`、`gpt-6.1-terra-cpa`、`gpt-6.2-sol-cpa`
 （heavy / balanced）、`gpt-6.2-astra-cpa`（仅 heavy），只走 `cpa_gpt`，请求时自动换回
 上游真实模型名（去掉 `-cpa`）；别名未单列 token 预算时沿用上游同名模型的配置。
+IK 也提供 GPT-6.2：标准名 `gpt-6.2-sol`（heavy / balanced）、`gpt-6.2-astra`（仅 heavy）只走 `ik_gpt`，
+强度与 CPA 别名相同（low~max），面板显示为 `-ikun`；两边共用 `.env` 里 `gpt-6.2-*` 的预算。
 Claude / Gemini 按真实模型 ID 分开：标准名只走 IK；以下四个 `-high` 变体仅走 CPA。
 
 | CPA 专用模型 ID | 密钥组 | 可选档位 | 输出预算示例 | 输入预警线示例 |

@@ -3720,24 +3720,74 @@ def _llm_panel_keyboard(expand_test: int | None = None) -> dict:
     return {"inline_keyboard": rows}
 
 
-def _llm_slot_keyboard(tier: str, r: str, kind: str) -> dict:
-    """某槽位的模型选择子菜单：列该档可选池，标 ✅/❌ 是否已配密钥组。
-    回调 lmv:<tier>:<a|v>:<p|f>:<i>；i=x 表示清空回退。"""
-    models = config.llm_tier_eligible_models(tier)
+_SLOT_PROVIDER_NAMES = {"ikuncode": "IK", "cpa": "CPA", "openrouter": "OP"}
+
+
+def _model_provider(model: str) -> str:
+    """模型所属供应商（ikuncode / cpa / openrouter），按其密钥组推导；推不出记为 other。"""
+    for group in config.llm_route_groups_for_model(model):
+        provider = (config.LLM_ROUTE_GROUPS.get(group) or {}).get("provider")
+        if provider:
+            return provider
+    return "other"
+
+
+def _slot_provider_name(provider: str | None) -> str:
+    return _SLOT_PROVIDER_NAMES.get(provider or "", "其他")
+
+
+def _llm_slot_current(tier: str, r: str, kind: str) -> str:
     visitor = r == "v"
-    cur = (llm_client.get_fallback_model(tier, visitor) if kind == "f"
-           else llm_client.get_tier_model(tier, visitor))
-    rows: list[list[dict]] = []
+    return (llm_client.get_fallback_model(tier, visitor) if kind == "f"
+            else llm_client.get_tier_model(tier, visitor))
+
+
+def _llm_slot_groups(models: list[str]) -> dict[str, list[int]]:
+    """按供应商把可选池分组：{provider: [池内序号...]}，保持登记顺序（IK → CPA → OP）。"""
+    groups: dict[str, list[int]] = {}
     for i, model in enumerate(models):
-        ready = "✅" if llm_client.configured_count_for_model(model) else "❌"
-        here = "· 当前" if model == cur else ""
-        rows.append([{
-            "text": f"{ready} {config.llm_model_label(model)} {here}".strip(),
-            "callback_data": f"lmv:{tier}:{r}:{kind}:{i}",
-        }])
-    if kind == "f":
+        groups.setdefault(_model_provider(model), []).append(i)
+    return groups
+
+
+def _llm_slot_keyboard(tier: str, r: str, kind: str,
+                       provider: str | None = None) -> dict:
+    """某槽位的模型选择子菜单，按供应商折叠。
+
+    provider 为空：先列 IK / CPA / OP 分组（可选池只有一家时直接列模型）；
+    provider 有值：只列该供应商的模型，标 ✅/❌ 是否已配密钥组。
+    回调 lms:<tier>:<a|v>:<p|f>[:<provider>] 开分组；lmv:<tier>:<a|v>:<p|f>:<i> 写值，
+    i 仍是整个可选池的序号（i=x 表示清空回退），旧消息里的按钮照常可用。"""
+    models = config.llm_tier_eligible_models(tier)
+    cur = _llm_slot_current(tier, r, kind)
+    groups = _llm_slot_groups(models)
+    folded = len(groups) > 1
+    rows: list[list[dict]] = []
+    if folded and provider is None:
+        for prov, idxs in groups.items():
+            ready = sum(1 for i in idxs
+                        if llm_client.configured_count_for_model(models[i]))
+            here = " · 当前" if any(models[i] == cur for i in idxs) else ""
+            rows.append([{
+                "text": f"📂 {_slot_provider_name(prov)}（{len(idxs)} 个，已配 {ready}）{here}",
+                "callback_data": f"lms:{tier}:{r}:{kind}:{prov}",
+            }])
+    else:
+        idxs = groups.get(provider, []) if folded else range(len(models))
+        for i in idxs:
+            model = models[i]
+            ready = "✅" if llm_client.configured_count_for_model(model) else "❌"
+            here = "· 当前" if model == cur else ""
+            rows.append([{
+                "text": f"{ready} {config.llm_model_label(model)} {here}".strip(),
+                "callback_data": f"lmv:{tier}:{r}:{kind}:{i}",
+            }])
+    if kind == "f" and provider is None:
         rows.append([{"text": "🚫 不设回退",
                       "callback_data": f"lmv:{tier}:{r}:f:x"}])
+    if folded and provider is not None:
+        rows.append([{"text": "⬅️ 返回分组",
+                      "callback_data": f"lms:{tier}:{r}:{kind}"}])
     rows.append([{"text": "↩️ 返回面板", "callback_data": "lm:"}])
     return {"inline_keyboard": rows}
 
@@ -3782,7 +3832,8 @@ def _handle_full_model_callback(cb_id: str, data: str, chat_id: int,
 def _handle_llm_model_callback(cb_id: str, data: str, chat_id: int,
                                message_id: int) -> None:
     """处理模型槽位回调：
-      lms:<tier>:<a|v>:<p|f>        打开该槽位的模型选择子菜单
+      lms:<tier>:<a|v>:<p|f>        打开该槽位的模型选择子菜单（按供应商分组）
+      lms:<tier>:<a|v>:<p|f>:<prov> 展开某供应商（ikuncode / cpa / openrouter）的模型
       lmv:<tier>:<a|v>:<p|f>:<i>    设为该档可选池第 i 个（i=x 清空回退）
       lmt:legacy                    一键把各槽位的回退模型切成主模型
       lmt:reset                     恢复 12 槽位默认
@@ -3807,14 +3858,22 @@ def _handle_llm_model_callback(cb_id: str, data: str, chat_id: int,
             answer_callback(cb_id, "参数错误")
             return
         tier, r, kind = parts[1], parts[2], parts[3]
+        provider = parts[4] if len(parts) > 4 and parts[4] else None
         role = "访客" if r == "v" else "管理员"
         what = "回退模型" if kind == "f" else "主模型"
         label = config.LLM_TIER_MODELS[tier]["label"]
+        cur = _llm_slot_current(tier, r, kind)
+        cur_text = (_html_escape(config.llm_model_display_id(cur)) if cur else "未设置")
+        title = f"{label} · {role} · {what}"
+        if provider is not None:
+            title += f" · {_slot_provider_name(provider)}"
+            hint = "✅=该模型已配密钥组，❌=缺密钥组（选了要先在 .env 补 key）"
+        else:
+            hint = "按供应商分组，点开再选模型"
         answer_callback(cb_id, f"选 {label}·{role} 的{what}")
         edit_text(chat_id, message_id,
-                  f"<b>🎚️ {label} · {role} · {what}</b>\n"
-                  f"✅=该模型已配密钥组，❌=缺密钥组（选了要先在 .env 补 key）",
-                  _llm_slot_keyboard(tier, r, kind))
+                  f"<b>🎚️ {title}</b>\n当前：{cur_text}\n{hint}",
+                  _llm_slot_keyboard(tier, r, kind, provider))
         return
 
     # 写值：lmv:<tier>:<a|v>:<p|f>:<i>

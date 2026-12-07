@@ -512,7 +512,9 @@ _EFFORT_OPENAI_SOL = ("none", "low", "medium", "high", "xhigh", "max",
 _EFFORT_OPENAI_61_SOL = ("low", "medium", "high", "xhigh", "max")
 # 2026-11-17 CPA 探针：6.2 Sol / Astra 的报错文案列出 low/medium/high/xhigh/max；
 # minimal/ultra 返回 400，none 返回 200 但不在其列表内，故不开放。OpenRouter 元数据同为这五档。
-_EFFORT_OPENAI_62 = ("low", "medium", "high", "xhigh", "max")
+# 2026-12-07 IK 三条 GPT 端点：除 ultra 外全部 200（含 none/minimal），HTTP 200 不代表真被执行，
+# IK 同样只开放上游列出的这五档。
+_EFFORT_OPENAI_62 =("low", "medium", "high", "xhigh", "max")
 _EFFORT_OPENAI_TERRA = ("none", "low", "medium", "high", "xhigh", "max")
 # Luna max 在当前 OpenAI 端点实测返回 400，但按管理员明确要求保留。
 _EFFORT_OPENAI_LUNA = ("none", "low", "medium", "high", "xhigh", "max")
@@ -725,6 +727,11 @@ LLM_MODELS: dict[str, dict] = {
         "efforts": _EFFORT_OR_LOW_XHIGH,
         "upstream": "google/gemini-4-neon", "base": "gemini-4-neon",
     },
+    # IK 的 GPT-6.2（2026-12-07 登记）：标准名按 gpt 家族走 ik_gpt，档位与强度同 CPA 的 -cpa 别名。
+    "gpt-6.2-sol": {"label": "IK · GPT-6.2 Sol", "tiers": ("heavy", "balanced"),
+                    "efforts": _EFFORT_OPENAI_62},
+    "gpt-6.2-astra": {"label": "IK · GPT-6.2 Astra", "tiers": ("heavy",),
+                      "efforts": _EFFORT_OPENAI_62},
 }
 
 
@@ -1082,6 +1089,8 @@ FULL_CONSULT_MODEL_GRADES: dict[str, str] = {
     "gpt-6.1-sol-cpa": "flagship",
     "gpt-6.2-sol-cpa": "flagship",
     "gpt-6.2-astra-cpa": "flagship",
+    "gpt-6.2-sol": "flagship",
+    "gpt-6.2-astra": "flagship",
     "gpt-5.6-sol": "flagship",
     "grok-4.6": "flagship",
     "grok-4.7": "flagship",

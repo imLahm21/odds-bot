@@ -220,6 +220,8 @@ class TestModelProfile(unittest.TestCase):
                 **{model: ("op_grok",) for model in _OP_GROK},
                 "gpt-6.2-sol-cpa": ("cpa_gpt",),
                 "gpt-6.2-astra-cpa": ("cpa_gpt",),
+                "gpt-6.2-sol": ("ik_gpt",),
+                "gpt-6.2-astra": ("ik_gpt",),
             })
 
     def test_group_inferred_from_model_prefix(self):
@@ -264,10 +266,11 @@ class TestModelProfile(unittest.TestCase):
             "gemini-3.8-flash-high", "gemini-4-argon-high",
             "gpt-6-astra-cpa", "gpt-6.1-sol-cpa", "gpt-6.1-terra-cpa",
             "gemini-4-hydrogen-xhigh", "gemini-4-carbon", "gemini-4-hydrogen",
-            *_OP_HEAVY, "gpt-6.2-sol-cpa", "gpt-6.2-astra-cpa",
+            *_OP_HEAVY, "gpt-6.2-sol-cpa", "gpt-6.2-astra-cpa", "gpt-6.2-sol", "gpt-6.2-astra",
         })
         self.assertEqual(balanced, {*_OP_BALANCED, "gpt-5.6-terra", "deepseek-v4.1-flash",
                                     "gpt-6.1-sol-cpa", "gpt-6.1-terra-cpa", "gpt-6.2-sol-cpa",
+                                    "gpt-6.2-sol",
                                     "glm-5.3-flash", "grok-4.5",
                                     "gpt-6-sol", "gpt-6.1-sol", "grok-4.6",
                                     "grok-4.7", "gemini-3.8-flash", "claude-sonnet-5-5",
@@ -281,6 +284,7 @@ class TestModelProfile(unittest.TestCase):
         self.assertEqual(heavy & balanced,
                          {*(_OP_HEAVY & _OP_BALANCED), "gpt-5.6-terra", "deepseek-v4.1-flash",
                           "gpt-6.1-sol-cpa", "gpt-6.1-terra-cpa", "gpt-6.2-sol-cpa",
+                          "gpt-6.2-sol",
                           "glm-5.3-flash", "gpt-6-sol", "gpt-6.1-sol", "grok-4.6",
                           "grok-4.7", "gemini-3.8-flash", "claude-sonnet-5-5",
                           "gemini-4-argon", "claude-sonnet-5-5-high",
@@ -298,14 +302,15 @@ class TestModelProfile(unittest.TestCase):
             "gemini-4-hydrogen-xhigh", "gemini-4-carbon", "gemini-4-hydrogen",
         )
         cpa_62 = ("gpt-6.2-sol-cpa", "gpt-6.2-astra-cpa")
-        appended = new_models + _OP_FIRST_BATCH + cpa_62 + _OP_LATE
+        ik_62 = ("gpt-6.2-sol", "gpt-6.2-astra")
+        appended = new_models + _OP_FIRST_BATCH + cpa_62 + _OP_LATE + ik_62
         self.assertEqual(tuple(config.LLM_MODELS)[-len(appended):], appended)
         for tier, expected in (
             ("heavy", new_models + tuple(m for m in _OP_FIRST_BATCH if m in _OP_HEAVY)
-             + cpa_62 + _OP_LATE),
+             + cpa_62 + _OP_LATE + ik_62),
             ("balanced", new_models[1:4] + new_models[5:]
              + tuple(m for m in _OP_FIRST_BATCH if m in _OP_BALANCED)
-             + cpa_62[:1] + _OP_LATE),
+             + cpa_62[:1] + _OP_LATE + ik_62[:1]),
         ):
             self.assertEqual(tuple(config.llm_tier_eligible_models(tier))[-len(expected):],
                              expected)
@@ -752,8 +757,22 @@ class TestModelProfile(unittest.TestCase):
                 self.assertEqual(config.llm_model_display_id(alias), alias)
                 self.assertEqual(config.FULL_CONSULT_MODEL_GRADES[alias], "flagship")
         self.assertNotIn("gpt-6.2-astra-cpa", config.llm_tier_eligible_models("balanced"))
-        # 标准名没有登记，不会被前缀推导误送到 IK
-        self.assertFalse(config.llm_model_registered("gpt-6.2-sol"))
+        # IK 标准名（2026-12-07）：只走 ik_gpt，档位与强度同 CPA 别名，面板显示加 -ikun
+        for model, alias in (("gpt-6.2-sol", "gpt-6.2-sol-cpa"),
+                             ("gpt-6.2-astra", "gpt-6.2-astra-cpa")):
+            with self.subTest(model=model):
+                self.assertTrue(config.llm_model_registered(model))
+                self.assertEqual(config.llm_route_groups_for_model(model), ("ik_gpt",))
+                self.assertEqual(config.llm_upstream_model(model), model)
+                self.assertEqual(config.LLM_MODELS[model]["tiers"],
+                                 config.LLM_MODELS[alias]["tiers"])
+                self.assertEqual(config.llm_model_efforts(model), config.llm_model_efforts(alias))
+                self.assertEqual(config.llm_model_display_id(model), model + "-ikun")
+                self.assertEqual(config.FULL_CONSULT_MODEL_GRADES[model], "flagship")
+                # 防自审：IK 与 CPA 同款视为同一模型
+                self.assertEqual(full_model_settings.model_identity(model),
+                                 full_model_settings.model_identity(alias))
+        self.assertNotIn("gpt-6.2-astra", config.llm_tier_eligible_models("balanced"))
         with patch.dict(config.LLM_MODEL_MAX_TOKENS, {"gpt-6.2-sol": 128000}, clear=True):
             self.assertEqual(config.llm_max_tokens_for_model("gpt-6.2-sol-cpa"), 128000)
 
@@ -1116,6 +1135,72 @@ class TestModelProfile(unittest.TestCase):
         self.assertIn("模型：deepseek-v4-pro-ikun, deepseek-v4.1-flash-ikun", panel)
         self.assertIn("gpt-5.6-luna-cpa, gpt-6-luna-cpa, gpt-6-astra-cpa", panel)
         self.assertFalse(any("-ikun" in cb for cb in callbacks))
+
+    def test_slot_picker_folds_models_by_provider(self):
+        """模型选择器先按 IK / CPA / OP 分组，再列该供应商的模型；写值序号仍是整池序号。"""
+        pool = config.llm_tier_eligible_models("heavy")
+        with (
+            patch.object(llm_client, "configured_count_for_model", return_value=1),
+            patch.object(llm_client, "get_tier_model", return_value="gpt-6.1-terra-cpa"),
+            patch.object(llm_client, "get_fallback_model", return_value=""),
+        ):
+            top = tgbot._llm_slot_keyboard("heavy", "v", "p")
+            cpa = tgbot._llm_slot_keyboard("heavy", "v", "p", "cpa")
+            fallback = tgbot._llm_slot_keyboard("heavy", "a", "f")
+            light = tgbot._llm_slot_keyboard("light", "a", "p")
+        top_rows = [row[0] for row in top["inline_keyboard"]]
+        self.assertEqual([b["callback_data"] for b in top_rows],
+                         ["lms:heavy:v:p:ikuncode", "lms:heavy:v:p:cpa",
+                          "lms:heavy:v:p:openrouter", "lm:"])
+        self.assertTrue(top_rows[1]["text"].startswith("📂 CPA"))
+        self.assertIn("· 当前", top_rows[1]["text"])
+        self.assertNotIn("· 当前", top_rows[0]["text"])
+        groups = tgbot._llm_slot_groups(pool)
+        self.assertEqual(sum(len(idxs) for idxs in groups.values()), len(pool))
+
+        cpa_rows = [row[0] for row in cpa["inline_keyboard"]]
+        picks = [b for b in cpa_rows if b["callback_data"].startswith("lmv:")]
+        picked = [pool[int(b["callback_data"].rsplit(":", 1)[1])] for b in picks]
+        self.assertEqual(picked, [pool[i] for i in groups["cpa"]])
+        self.assertIn("gpt-6.1-terra-cpa", picked)
+        self.assertTrue(all("CPA · " in b["text"] for b in picks))
+        self.assertIn("· 当前", next(b["text"] for b in picks
+                                     if b["callback_data"].endswith(
+                                         f":{pool.index('gpt-6.1-terra-cpa')}")))
+        self.assertEqual([b["callback_data"] for b in cpa_rows[-2:]],
+                         ["lms:heavy:v:p", "lm:"])
+
+        # 「不设回退」留在分组层；只有一家供应商以外的情况都要折叠
+        self.assertIn("lmv:heavy:a:f:x",
+                      [row[0]["callback_data"] for row in fallback["inline_keyboard"]])
+        self.assertTrue(all(row[0]["callback_data"].startswith("lms:light:a:p:")
+                            for row in light["inline_keyboard"][:-1]))
+        for keyboard in (top, cpa, fallback, light):
+            for row in keyboard["inline_keyboard"]:
+                for button in row:
+                    self.assertLessEqual(len(button["callback_data"].encode()), 64)
+
+    def test_slot_picker_callback_opens_provider_page(self):
+        sent = []
+        with (
+            patch.object(tgbot, "_is_admin", return_value=True, create=True),
+            patch.object(tgbot, "answer_callback"),
+            patch.object(tgbot, "edit_text",
+                         side_effect=lambda chat, msg, text, kb=None: sent.append((text, kb))),
+            patch.object(llm_client, "configured_count_for_model", return_value=1),
+            patch.object(llm_client, "get_tier_model", return_value="gpt-6.1-terra-cpa"),
+            patch.object(llm_client, "get_fallback_model", return_value=""),
+        ):
+            tgbot._handle_llm_model_callback("cb", "lms:heavy:v:p", 1, 2)
+            tgbot._handle_llm_model_callback("cb", "lms:heavy:v:p:openrouter", 1, 2)
+        group_text, group_kb = sent[0]
+        self.assertIn("当前：gpt-6.1-terra-cpa", group_text)
+        self.assertIn("按供应商分组", group_text)
+        op_text, op_kb = sent[1]
+        self.assertIn("· OP</b>", op_text)
+        labels = [row[0]["text"] for row in op_kb["inline_keyboard"]
+                  if row[0]["callback_data"].startswith("lmv:")]
+        self.assertTrue(labels and all("OP · " in text for text in labels))
 
     def test_llm_panel_fits_telegram_limit_with_many_endpoints(self):
         """线上 19 条端点时面板曾达 5488 可见字符，sendMessage 400 message is too long。"""
