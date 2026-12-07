@@ -130,11 +130,23 @@ class TestMultiAnalyzer(unittest.TestCase):
         models.add(config.FULL_CONSULT_SYNTHESIS["model"])
         models.add(config.FULL_CONSULT_AUDIT["model"])
         self.assertEqual(len(models), 9)
-        self.assertIn("claude-sonnet-5-5-high", models)
-        self.assertIn("claude-opus-5-5-high", models)
-        self.assertIn("deepseek-v4.1-flash", models)
-        self.assertIn("gpt-6-luna", models)
+        self.assertIn("claude-sonnet-5-5-op", models)
+        self.assertIn("claude-opus-5-5-op", models)
+        self.assertIn("claude-fable-5-2-op", models)
+        self.assertIn("gpt-6.1-terra-cpa", models)
         self.assertNotIn("gpt-5.6-luna", models)
+
+    def test_full_consult_defaults_use_only_cpa_gpt_and_openrouter(self):
+        """2026-12-06 约定：CPA 只用 GPT，其他家族一律走 OP；默认不再用 IK。"""
+        for profile in full_model_settings.PROFILES:
+            for role, spec in full_model_settings.defaults(profile).items():
+                for pair in full_model_settings.candidates(spec):
+                    groups = config.llm_route_groups_for_model(pair["model"])
+                    self.assertTrue(
+                        groups == ("cpa_gpt",) or all(g.startswith("op_") for g in groups),
+                        (profile, role, pair["model"], groups))
+            rescue = full_model_settings.rescue_defaults(profile)
+            self.assertEqual(rescue["route_group"], "cpa_gpt")
 
     def test_full_consult_routes_keep_grade_and_supported_effort(self):
         self.assertEqual(multi_analyzer.validate_full_consult_routes(), [])
@@ -172,12 +184,12 @@ class TestMultiAnalyzer(unittest.TestCase):
                        "csv_text": "csv", "fundamentals": "fund"})
 
         self.assertEqual([item[0] for item in calls], [
-            "gpt-6.1-sol-cpa", "deepseek-v4-pro",
+            "gpt-6.2-sol-cpa", "gemini-4-neon-op",
         ])
         self.assertEqual(calls[0][1]["effort"], "xhigh")
-        self.assertEqual(calls[1][1]["effort"], "max")
+        self.assertEqual(calls[1][1]["effort"], "high")
         self.assertEqual(result["status"], "ok")
-        self.assertEqual(result["model"], "deepseek-v4-pro")
+        self.assertEqual(result["model"], "gemini-4-neon-op")
         self.assertTrue(result["fallback_used"])
         self.assertEqual(result["attempts"][0]["status"], "error")
 
@@ -196,7 +208,7 @@ class TestMultiAnalyzer(unittest.TestCase):
                 task, {"home": "h", "away": "a", "league": "l",
                        "csv_text": "csv", "fundamentals": "fund"})
 
-        self.assertEqual(calls, ["deepseek-v4.1-flash", "glm-5.3-flash"])
+        self.assertEqual(calls, ["gpt-6.1-terra-cpa", "claude-haiku-5-5-op"])
         self.assertEqual(result["status"], "ok")
         self.assertTrue(result["fallback_used"])
         self.assertIn("JSON", result["attempts"][0]["error"])
@@ -244,8 +256,8 @@ class TestMultiAnalyzer(unittest.TestCase):
                  "extra_instruction": ""}, report, [])
 
         self.assertTrue(audit["ok"])
-        self.assertEqual(calls[0][0], "claude-opus-5-5-high")
-        self.assertEqual(calls[1][0], "gemini-4-argon-high")
+        self.assertEqual(calls[0][0], "claude-fable-5-2-op")
+        self.assertEqual(calls[1][0], "gemini-4-carbon-op")
         self.assertEqual(calls[1][1]["max_tokens"], 0)
         self.assertTrue(audit["route"]["fallback_used"])
 
@@ -306,7 +318,7 @@ class TestMultiAnalyzer(unittest.TestCase):
 
     def test_failed_expert_transfers_and_does_not_block_synthesis(self):
         def fake_chat(system, user, model, **kwargs):
-            if model == "grok-4.7":
+            if model == "gemini-4-neon-op":
                 return "LLM 请求失败（测试失败）"
             if "最终报告审计员" in system:
                 return '{"ok":true,"issues":[]}'
@@ -334,7 +346,7 @@ class TestMultiAnalyzer(unittest.TestCase):
                        if item["id"] == "market_challenge"]
         self.assertEqual(len(transferred), 1)
         self.assertEqual(transferred[0]["status"], "ok")
-        self.assertEqual(transferred[0]["model"], "claude-opus-5-5-high")
+        self.assertEqual(transferred[0]["model"], "gpt-6.2-astra-cpa")
         self.assertTrue(transferred[0]["fallback_used"])
 
     def test_full_review_uses_all_models_and_preserves_custom_focus(self):

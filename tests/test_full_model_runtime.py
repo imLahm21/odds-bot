@@ -36,6 +36,19 @@ def _report(review=False):
             + _SECTIONS_7_8 + "证据。" * 220)
 
 
+# 默认的合并链（Astra → Neon → Sol）与审计链（Fable → Carbon → Sol）只在末位重叠。
+# 为了让「实际写手不能审自己」在首选位就能观察到，这里把审计链换成以合并回退 Neon 开头。
+_WRITER_FIRST_AUDIT = [{"model": "gemini-4-neon-op", "effort": "high"},
+                       {"model": "claude-fable-5-2-op", "effort": "high"},
+                       {"model": "gpt-6.2-sol-cpa", "effort": "xhigh"}]
+
+
+def _defaults_with_writer_first_audit(profile):
+    roles = settings.defaults(profile)
+    roles["audit"] = settings.with_slots(roles["audit"], deepcopy(_WRITER_FIRST_AUDIT))
+    return roles
+
+
 def _expert(task, bundle):
     return {"id": task["id"], "label": task["label"], "model": task["model"],
             "effort": task["effort"], "status": "ok", "card": {}}
@@ -52,8 +65,8 @@ class TestFullModelRuntime(unittest.TestCase):
 
     @contextmanager
     def _stream_transport(self, fallback=False, review=False):
-        actual = "claude-opus-5-5-high" if fallback else "gpt-6-astra-cpa"
-        endpoint = {"label": "offline", "route_group": "cpa_claude" if fallback else "ik_gpt",
+        actual = "gemini-4-neon-op" if fallback else "gpt-6.2-astra-cpa"
+        endpoint = {"label": "offline", "route_group": "op_gemini" if fallback else "cpa_gpt",
                     "base_url": "https://offline.invalid/v1", "key": "offline"}
 
         class Breaker:
@@ -77,15 +90,16 @@ class TestFullModelRuntime(unittest.TestCase):
             yield
 
     def test_actual_stream_fallback_cannot_audit_its_own_output(self):
+        self.snapshot.side_effect = _defaults_with_writer_first_audit
         with self._stream_transport(fallback=True), patch.object(
             llm_client, "collect_model", return_value='{"ok":true,"issues":[]}'
         ) as chat:
             report, summary = multi_analyzer.run("csv", "fund", "Home", "Away", "League")
         self.assertTrue(report)
-        self.assertEqual(summary["synthesis"], {"model": "claude-opus-5-5-high", "effort": "high"})
-        self.assertEqual(summary["audit"]["route"]["model"], "gemini-4-argon-high")
+        self.assertEqual(summary["synthesis"], {"model": "gemini-4-neon-op", "effort": "high"})
+        self.assertEqual(summary["audit"]["route"]["model"], "claude-fable-5-2-op")
         self.assertTrue(summary["audit"]["route"]["fallback_used"])
-        self.assertEqual(chat.call_args.kwargs["model"], "gemini-4-argon-high")
+        self.assertEqual(chat.call_args.kwargs["model"], "claude-fable-5-2-op")
         self.assertEqual(chat.call_args.kwargs["effort"], "high")
         chat.assert_called_once()
 
@@ -93,11 +107,11 @@ class TestFullModelRuntime(unittest.TestCase):
         used = Mock()
         with self._stream_transport(fallback=True):
             events = list(llm_client.stream_chat_model(
-                "system", "user", "gpt-6-astra-cpa", effort="xhigh",
-                fallback_models=("claude-opus-5-5-high",), fallback_efforts=("high",),
+                "system", "user", "gpt-6.2-astra-cpa", effort="xhigh",
+                fallback_models=("gemini-4-neon-op",), fallback_efforts=("high",),
                 on_model_used=used))
         self.assertEqual([event[0] for event in events], ["delta", "done"])
-        used.assert_called_once_with("claude-opus-5-5-high", "high")
+        used.assert_called_once_with("gemini-4-neon-op", "high")
 
     def test_done_only_stream_still_tracks_actual_writer(self):
         used = Mock()
@@ -105,13 +119,14 @@ class TestFullModelRuntime(unittest.TestCase):
             llm_client, "_stream_one", return_value=iter([("done", _report())])
         ):
             events = list(llm_client.stream_chat_model(
-                "system", "user", "gpt-6-astra-cpa", effort="xhigh",
-                fallback_models=("claude-opus-5-5-high",), fallback_efforts=("high",),
+                "system", "user", "gpt-6.2-astra-cpa", effort="xhigh",
+                fallback_models=("gemini-4-neon-op",), fallback_efforts=("high",),
                 on_model_used=used))
         self.assertEqual([event[0] for event in events], ["done"])
-        used.assert_called_once_with("claude-opus-5-5-high", "high")
+        used.assert_called_once_with("gemini-4-neon-op", "high")
 
     def test_post_match_review_uses_same_actual_writer_exclusion(self):
+        self.snapshot.side_effect = _defaults_with_writer_first_audit
         with self._stream_transport(fallback=True, review=True), patch.object(
             llm_client, "collect_model", return_value='{"ok":true,"issues":[]}'
         ) as chat:
@@ -119,38 +134,40 @@ class TestFullModelRuntime(unittest.TestCase):
                 "csv", "immutable forecast", "actual result", "fund", "Home", "Away", "League")
         self.assertTrue(report)
         self.assertEqual(summary["profile"], "review")
-        self.assertEqual(summary["synthesis"]["model"], "claude-opus-5-5-high")
-        self.assertEqual(summary["audit"]["route"]["model"], "gemini-4-argon-high")
+        self.assertEqual(summary["synthesis"]["model"], "gemini-4-neon-op")
+        self.assertEqual(summary["audit"]["route"]["model"], "claude-fable-5-2-op")
         chat.assert_called_once()
 
     def test_repair_writers_are_excluded_in_addition_to_initial_writer(self):
+        self.snapshot.side_effect = _defaults_with_writer_first_audit
         calls = []
 
         def chat(system, user, model, **kwargs):
             if "最终报告审计员" in system:
                 calls.append(("audit", model))
                 return ('{"ok":false,"issues":[{"severity":"blocker","problem":"fix"}]}'
-                        if model == "claude-opus-5-5-high" else '{"ok":true,"issues":[]}')
+                        if model == "gemini-4-neon-op" else '{"ok":true,"issues":[]}')
             calls.append(("repair", model))
-            return "LLM 请求失败（offline）" if model == "gpt-6-astra-cpa" else _report() + "\n修复标记"
+            return "LLM 请求失败（offline）" if model == "gpt-6.2-astra-cpa" else _report() + "\n修复标记"
 
         with self._stream_transport(), patch.object(llm_client, "collect_model", side_effect=chat):
             report, summary = multi_analyzer.run("csv", "fund", "Home", "Away", "League")
         self.assertIn("修复标记", report)
         self.assertEqual(calls, [
-            ("audit", "claude-opus-5-5-high"), ("repair", "gpt-6-astra-cpa"),
-            ("repair", "claude-opus-5-5-high"), ("audit", "gemini-4-argon-high"),
+            ("audit", "gemini-4-neon-op"), ("repair", "gpt-6.2-astra-cpa"),
+            ("repair", "gemini-4-neon-op"), ("audit", "claude-fable-5-2-op"),
         ])
-        self.assertEqual(set(summary["writers"]), {"gpt-6-astra-cpa", "claude-opus-5-5-high"})
+        self.assertEqual(set(summary["writers"]), {"gpt-6.2-astra-cpa", "gemini-4-neon-op"})
 
-    def test_cpa_and_ik_names_of_same_model_are_not_independent_auditors(self):
+    def test_provider_aliases_of_same_model_are_not_independent_auditors(self):
+        # 写手记为标准名 claude-fable-5-2，OP 别名 claude-fable-5-2-op 也不能审
         with patch.object(llm_client, "collect_model", return_value='{"ok":true}') as chat:
             result, route = multi_analyzer._call_route(
                 "audit", "report", config.FULL_CONSULT_AUDIT, parse_json=True,
-                phase="audit", excluded_models={"claude-opus-5-5"})
+                phase="audit", excluded_models={"claude-fable-5-2"})
         self.assertTrue(result["ok"])
-        self.assertEqual(route["model"], "gemini-4-argon-high")
-        self.assertEqual(chat.call_args.kwargs["model"], "gemini-4-argon-high")
+        self.assertEqual(route["model"], "gemini-4-carbon-op")
+        self.assertEqual(chat.call_args.kwargs["model"], "gemini-4-carbon-op")
 
     def test_no_independent_auditor_is_explicit_failure_without_self_request(self):
         spec = deepcopy(config.FULL_CONSULT_AUDIT)
@@ -158,7 +175,7 @@ class TestFullModelRuntime(unittest.TestCase):
         with patch.object(llm_client, "collect_model") as chat:
             result, route = multi_analyzer._call_route(
                 "audit", "report", spec, parse_json=True, phase="audit",
-                excluded_models={"claude-opus-5-5-high"})
+                excluded_models={"claude-fable-5-2-op", "claude-opus-5-5-high"})
         self.assertIsNone(result)
         self.assertIn("无独立审计模型", route["error"])
         self.assertEqual(route["model"], "")
@@ -171,7 +188,7 @@ class TestFullModelRuntime(unittest.TestCase):
         with patch.object(llm_client, "collect_model", side_effect=["invalid json", '{"ok":true}']) as chat:
             result, route = multi_analyzer._call_route(
                 "audit", "report", spec, parse_json=True, phase="audit",
-                excluded_models={"claude-opus-5-5-high"})
+                excluded_models={"claude-fable-5-2-op"})
         self.assertTrue(result["ok"])
         self.assertEqual(route["model"], "gpt-6-sol")
         self.assertEqual([call.kwargs["model"] for call in chat.call_args_list], ["gpt-6.1-sol-cpa", "gpt-6-sol"])
@@ -194,7 +211,7 @@ class TestFullModelRuntime(unittest.TestCase):
             _, summary = multi_analyzer.run("csv", "fund", "Home", "Away", "League",
                                              settings=snapshot, progress=progress)
         actual = next(result for result in summary["results"] if result["id"] == "market_primary")
-        self.assertEqual(actual["model"], "gpt-6.1-sol-cpa")
+        self.assertEqual(actual["model"], "gpt-6.2-sol-cpa")
         self.assertEqual(db.get_full_model_profile(conn, "analyze")["market_primary"]["model"], "grok-4.7")
         self.snapshot.assert_not_called()
 

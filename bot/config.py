@@ -1136,82 +1136,86 @@ FULL_CONSULT_MODEL_GRADES: dict[str, str] = {
     "grok-4.5-op": "specialized_fast",
 }
 
+# 2026-12-06 按 Artificial Analysis 智能指数 v5.0.2 重定：只用 CPA 的 GPT 与 OpenRouter
+# （其他家族一律走 OP）。读整份 CSV 的大输入职责优先 CPA（包月）；主分析与其复核/反方分属
+# 不同家族；复核类偏向不乱编比例高的 Gemini；审计不读 CSV，用最高分的 Fable。
+# 每个职责的第一有效回退都离开主模型授权组，多数第一/第二回退落 CPA，OP 余额耗尽时仍能接住。
 FULL_CONSULT_TASKS: tuple[dict, ...] = (
-    {"id": "data_audit", "label": "数据审计", "model": "gpt-6-luna",
+    {"id": "data_audit", "label": "数据审计", "model": "gpt-6.1-terra-cpa",
      "effort": "low", "max_tokens": 0,
      "fallbacks": (
-          {"model": "glm-5.3-flash", "effort": "low"},
-          {"model": "deepseek-v4.1-flash", "effort": "low"},
+         {"model": "claude-haiku-5-5-op", "effort": "low"},
+         {"model": "gpt-6-luna", "effort": "low"},
      )},
-    {"id": "fundamentals", "label": "基本面主分析", "model": "claude-sonnet-5-5-high",
+    {"id": "fundamentals", "label": "基本面主分析", "model": "claude-opus-5-5-op",
      "effort": "high", "max_tokens": 0,
      "fallbacks": (
-         {"model": "gpt-6.1-sol-cpa", "effort": "high"},
-          {"model": "gemini-4-argon-high", "effort": "high"},
+         {"model": "gpt-6.2-sol-cpa", "effort": "high"},
+         {"model": "gemini-4-neon-op", "effort": "high"},
      )},
-    {"id": "fundamentals_review", "label": "基本面复核", "model": "gemini-4-argon-high",
+    {"id": "fundamentals_review", "label": "基本面复核", "model": "gemini-4-carbon-op",
      "effort": "high", "max_tokens": 0,
      "fallbacks": (
-         {"model": "deepseek-v4-pro", "effort": "high"},
-          {"model": "gpt-6.1-sol-cpa", "effort": "high"},
+         {"model": "gpt-6.2-sol-cpa", "effort": "high"},
+         {"model": "claude-sonnet-5-5-op", "effort": "high"},
      )},
-    {"id": "market_primary", "label": "盘口主分析", "model": "gpt-6.1-sol-cpa",
+    {"id": "market_primary", "label": "盘口主分析", "model": "gpt-6.2-sol-cpa",
      "effort": "xhigh", "max_tokens": 0,
      "fallbacks": (
-         {"model": "deepseek-v4-pro", "effort": "max"},
-         {"model": "gemini-4-argon-high", "effort": "high"},
+         {"model": "gemini-4-neon-op", "effort": "high"},
+         {"model": "claude-opus-5-5-op", "effort": "high"},
      )},
-    {"id": "market_challenge", "label": "盘口反方分析", "model": "grok-4.7",
+    {"id": "market_challenge", "label": "盘口反方分析", "model": "gemini-4-neon-op",
      "effort": "high", "max_tokens": 0,
      "fallbacks": (
-         {"model": "claude-opus-5-5-high", "effort": "high"},
-          {"model": "gpt-6.1-sol-cpa", "effort": "high"},
+         {"model": "gpt-6.2-astra-cpa", "effort": "xhigh"},
+         {"model": "claude-opus-5-5-op", "effort": "high"},
      )},
-    {"id": "numeric_summary", "label": "数字整理", "model": "deepseek-v4.1-flash",
+    {"id": "numeric_summary", "label": "数字整理", "model": "gpt-6.1-terra-cpa",
      "effort": "high", "max_tokens": 0,
      "fallbacks": (
-         {"model": "glm-5.3-flash", "effort": "high"},
+         {"model": "claude-haiku-5-5-op", "effort": "high"},
          {"model": "gpt-6-luna", "effort": "medium"},
      )},
-    {"id": "risk_review", "label": "风险复核", "model": "deepseek-v4-pro",
+    {"id": "risk_review", "label": "风险复核", "model": "gpt-6.2-astra-cpa",
+     "effort": "xhigh", "max_tokens": 0,
+     "fallbacks": (
+         {"model": "claude-opus-5-5-op", "effort": "high"},
+         {"model": "gemini-4-carbon-op", "effort": "high"},
+     )},
+    {"id": "cross_market", "label": "跨市场检查", "model": "gemini-4-hydrogen-op",
+     "effort": "xhigh", "max_tokens": 0,
+     "fallbacks": (
+         {"model": "gpt-6.2-sol-cpa", "effort": "xhigh"},
+         {"model": "claude-sonnet-5-5-op", "effort": "high"},
+     )},
+    {"id": "lesson_match", "label": "教训匹配", "model": "claude-sonnet-5-5-op",
      "effort": "max", "max_tokens": 0,
      "fallbacks": (
-         {"model": "claude-opus-5-5-high", "effort": "high"},
-          {"model": "gemini-4-argon-high", "effort": "high"},
-     )},
-    {"id": "cross_market", "label": "跨市场检查", "model": "gemini-4-argon-high",
-     "effort": "high", "max_tokens": 0,
-     "fallbacks": (
-         {"model": "deepseek-v4-pro", "effort": "max"},
-         {"model": "gpt-6.1-sol-cpa", "effort": "xhigh"},
-     )},
-    {"id": "lesson_match", "label": "教训匹配", "model": "claude-sonnet-5-5-high",
-     "effort": "high", "max_tokens": 0,
-     "fallbacks": (
-         {"model": "gpt-6.1-sol-cpa", "effort": "high"},
-          {"model": "gemini-4-argon-high", "effort": "high"},
+         {"model": "gpt-6.2-sol-cpa", "effort": "high"},
+         {"model": "gemini-4-neon-op", "effort": "high"},
      )},
 )
 
 FULL_CONSULT_SYNTHESIS = {
-    "model": "gpt-6-astra-cpa", "effort": "xhigh", "max_tokens": 0,
+    "model": "gpt-6.2-astra-cpa", "effort": "xhigh", "max_tokens": 0,
     "fallbacks": (
-        {"model": "claude-opus-5-5-high", "effort": "high"},
-        {"model": "deepseek-v4-pro", "effort": "max"},
+        {"model": "gemini-4-neon-op", "effort": "high"},
+        {"model": "gpt-6.2-sol-cpa", "effort": "xhigh"},
     ),
 }
 FULL_CONSULT_AUDIT = {
-    "model": "claude-opus-5-5-high", "effort": "high", "max_tokens": 0,
+    "model": "claude-fable-5-2-op", "effort": "high", "max_tokens": 0,
     "fallbacks": (
-        {"model": "gemini-4-argon-high", "effort": "high"},
-        {"model": "deepseek-v4-pro", "effort": "max"},
+        {"model": "gemini-4-carbon-op", "effort": "high"},
+        {"model": "gpt-6.2-sol-cpa", "effort": "xhigh"},
     ),
 }
 # Only after a role's normal chain is exhausted; a group pin is mandatory.
 # These are initial values, independently overridable for analysis and review.
 FULL_CONSULT_RESCUE_DEFAULTS = {
-    "analyze": {"model": "gpt-6.1-sol-cpa", "effort": "high", "route_group": "cpa_gpt"},
-    "review": {"model": "gpt-6.1-sol-cpa", "effort": "high", "route_group": "cpa_gpt"},
+    "analyze": {"model": "gpt-6.2-sol-cpa", "effort": "high", "route_group": "cpa_gpt"},
+    "review": {"model": "gpt-6.2-sol-cpa", "effort": "high", "route_group": "cpa_gpt"},
 }
 FULL_CONSULT_MAX_WORKERS = 9          # 原为 4；实际并发由 LLM_GROUP_MAX_CONCURRENT 把关
 FULL_CONSULT_TIMEOUT = 300            # 已不被全模型使用（改流式）；保留定义避免外部引用报错

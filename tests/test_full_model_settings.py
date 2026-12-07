@@ -19,17 +19,17 @@ from bot import config, db, full_model_settings as settings, full_model_ui, tgbo
 
 
 _APPROVED = {
-    "data_audit": "gpt-6-luna/low glm-5.3-flash/low deepseek-v4.1-flash/low",
-    "fundamentals": "claude-sonnet-5-5-high/high gpt-6.1-sol-cpa/high gemini-4-argon-high/high",
-    "fundamentals_review": "gemini-4-argon-high/high deepseek-v4-pro/high gpt-6.1-sol-cpa/high",
-    "market_primary": "gpt-6.1-sol-cpa/xhigh deepseek-v4-pro/max gemini-4-argon-high/high",
-    "market_challenge": "grok-4.7/high claude-opus-5-5-high/high gpt-6.1-sol-cpa/high",
-    "numeric_summary": "deepseek-v4.1-flash/high glm-5.3-flash/high gpt-6-luna/medium",
-    "risk_review": "deepseek-v4-pro/max claude-opus-5-5-high/high gemini-4-argon-high/high",
-    "cross_market": "gemini-4-argon-high/high deepseek-v4-pro/max gpt-6.1-sol-cpa/xhigh",
-    "lesson_match": "claude-sonnet-5-5-high/high gpt-6.1-sol-cpa/high gemini-4-argon-high/high",
-    "synthesis": "gpt-6-astra-cpa/xhigh claude-opus-5-5-high/high deepseek-v4-pro/max",
-    "audit": "claude-opus-5-5-high/high gemini-4-argon-high/high deepseek-v4-pro/max",
+    "data_audit": "gpt-6.1-terra-cpa/low claude-haiku-5-5-op/low gpt-6-luna/low",
+    "fundamentals": "claude-opus-5-5-op/high gpt-6.2-sol-cpa/high gemini-4-neon-op/high",
+    "fundamentals_review": "gemini-4-carbon-op/high gpt-6.2-sol-cpa/high claude-sonnet-5-5-op/high",
+    "market_primary": "gpt-6.2-sol-cpa/xhigh gemini-4-neon-op/high claude-opus-5-5-op/high",
+    "market_challenge": "gemini-4-neon-op/high gpt-6.2-astra-cpa/xhigh claude-opus-5-5-op/high",
+    "numeric_summary": "gpt-6.1-terra-cpa/high claude-haiku-5-5-op/high gpt-6-luna/medium",
+    "risk_review": "gpt-6.2-astra-cpa/xhigh claude-opus-5-5-op/high gemini-4-carbon-op/high",
+    "cross_market": "gemini-4-hydrogen-op/xhigh gpt-6.2-sol-cpa/xhigh claude-sonnet-5-5-op/high",
+    "lesson_match": "claude-sonnet-5-5-op/max gpt-6.2-sol-cpa/high gemini-4-neon-op/high",
+    "synthesis": "gpt-6.2-astra-cpa/xhigh gemini-4-neon-op/high gpt-6.2-sol-cpa/xhigh",
+    "audit": "claude-fable-5-2-op/high gemini-4-carbon-op/high gpt-6.2-sol-cpa/xhigh",
 }
 
 
@@ -108,7 +108,7 @@ class TestFullModelSettings(_ProfileFixture):
             ("analyze", "market_primary", 0, "", ""),
             ("analyze", "market_primary", 1, "grok-4.6", "high"),
             ("analyze", "market_primary", 1, "deepseek-v4.1-flash", "high"),
-            ("analyze", "market_primary", 2, "deepseek-v4-pro", "high"),
+            ("analyze", "market_primary", 2, "gemini-4-neon-op", "high"),  # 与回退 1 重复
         ]
         for args in invalid:
             with self.subTest(args=args):

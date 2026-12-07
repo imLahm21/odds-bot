@@ -40,7 +40,6 @@ class TestFullModelExclusions(unittest.TestCase):
             models = {pair["model"] for spec in settings.defaults(profile).values()
                       for pair in settings.slots(spec)}
             self.assertNotIn(_BLOCKED, models)
-            self.assertIn(_FLASH, models)
             self.assertEqual(multi.validate_full_consult_routes(settings.defaults(profile)), [])
 
     def test_model_menus_hide_only_blocked_id_without_reindexing_callbacks(self):
@@ -115,7 +114,7 @@ class TestFullModelExclusions(unittest.TestCase):
         self._save_legacy("fundamentals_review", [{"model": _BLOCKED, "effort": "high"}, _EMPTY, _EMPTY])
         with self.assertLogs(db.log, level="WARNING"):
             role = db.get_full_model_profile(self.conn, "analyze")["fundamentals_review"]
-        self.assertEqual(role["model"], "gemini-4-argon-high")
+        self.assertEqual(role["model"], "gemini-4-carbon-op")
         self.assertEqual(settings.slots(role)[1:], [_EMPTY, _EMPTY])
 
     def test_legacy_excluded_rescue_uses_safe_default_and_retains_original_archive(self):
