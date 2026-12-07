@@ -45,12 +45,23 @@ bot/
 ├── parser.py        # JSON→行解析 + 凯利计算（亚盘文本解析含完整 1/4 盘）
 ├── scheduler.py     # apscheduler 五档定时任务 A/B/C/D/E
 ├── fundamentals.py  # 基本面采集：事实表 + 近况/交锋/赛程/积分榜（主客场分项）/赛季统计/伤停/首发，全部截至开球前 → 文本喂 /analyze
+├── market_facts.py  # 市场层事实：热门方、欧亚差、水位走势形状等机械定义（纯函数）
+├── hypotheses.py    # 假设触发判定：只覆盖能用盘口事实机判的假设（纯函数）
+├── hypothesis_settle.py # 假设按比分结算，复盘与 /hypstats 共用
+├── goals_model.py   # 从大小球盘口反推 λ，给出比分与净胜球分布
+├── candidates.py    # 第 8 节候选表：取价、去抽水、五态 edge 全部由代码计算
+├── focus.py         # 自定义侧重：按钮模式与补充文字的编码、解析
 ├── analyzer.py      # 读全量 SOP 规则 + 调 LLM 跑精算/复盘/基本面预分析
 ├── multi_analyzer.py # 全模型交叉精算/复盘、独立审计与 Jev 定稿
 ├── full_model_settings.py # 模型分工默认值及回退/强度校验
 ├── full_model_ui.py # /llm 两套独立的全模型配置面板
+├── typesafe_decisions.py # TypeSafe/Jev 有界决策：第 8 节定稿 / 串关抽取 / 教训路由
+├── parlay.py        # 3串1 串关确定性裁判（Beta）
 ├── llm_client.py    # 多 LLM 端点故障转移 + 熔断器 + 三档模型路由
+├── report_display.py # 展示层：TG 与发布时隐藏机器字段，归档保留原文
+├── report_paths.py  # 报告归档目录（年 / 月 / 开球日期）
 ├── ghost_publish.py # 精算报告 → Ghost 博客发布（含付费墙）
+├── wechat_publish.py # 精算报告 → 合规基本面文章 → 微信公众号草稿（只存草稿）
 ├── lesson_archive.py# 赛后复盘 → 实战教训归档（确定性落盘，不碰 LLM）
 ├── tgbot.py         # Telegram bot 命令与内联面板
 └── daemon.py        # 入口：初始化→拉赛程→启动调度器(+bot)
@@ -105,6 +116,7 @@ scripts/             # 本地维护、校准和 API/LLM 探针工具；清单见
 | `/add <关键词>｜<id> <season>` | 按关键词搜索或按 league_id 新增关注联赛 **（管理员）** |
 | `/remove <id>` | 删除关注联赛 **（管理员）** |
 | `/publish` | 把历史归档报告发布到 Ghost 博客 **（管理员）** |
+| `/wxpublish` | 把报告改写成纯基本面的合规文章，存为微信公众号草稿（只存草稿，不群发）**（管理员）** |
 | `/lesson` | 把历史复盘归档为实战教训 **（管理员）** |
 | `/llm` | LLM 端点测试 / 故障转移 / 熔断参数 / 三档模型及全模型精算、复盘设置 **（管理员）** |
 | `/hypstats` | 补取比分并统计假设登记后的样本命中率、给出状态建议（不写登记表）**（管理员）** |
@@ -127,22 +139,26 @@ scripts/             # 本地维护、校准和 API/LLM 探针工具；清单见
 - `TELEGRAM_ALLOWED_CHAT_IDS` — 能用 bot 的全体（管理员 + 访客）。**访客**只能
   查询与分析：`/fixtures` `/coverage` `/export` `/analyze` `/review` `/live` `/unlive` `/lives` `/status`。
 - `TELEGRAM_ADMIN_CHAT_IDS` — **管理员**，在访客权限之上额外可改配置与运维：
-  `/leagues` `/bookmakers` `/add` `/remove` `/publish` `/lesson` `/llm`（及对应的开关按钮）。
+  `/leagues` `/bookmakers` `/add` `/remove` `/publish` `/wxpublish` `/lesson` `/llm` `/hypstats`（及对应的开关按钮）。
 - 向后兼容：不配 `TELEGRAM_ADMIN_CHAT_IDS` 时，`ALLOWED` 全员视为管理员（旧行为）。
 - 给别人开放用：把对方 chat_id 加进 `TELEGRAM_ALLOWED_CHAT_IDS`（**不要**加进 ADMIN），
   他即成访客——能选比赛跑 `/analyze`、`/review`、订阅走地，但碰不到你的联赛/庄家配置。
   注意：访客跑精算会消耗你的 LLM/API 额度；各人与 bot 的私聊互相独立、互不可见。
+- 访客的三档模型默认**留空**：要让访客能跑 `/analyze`、`/review` 和走地研判，先在 `/llm`
+  给对应的访客槽选模型（见下节）。
 
 ### 三档模型、密钥授权组与回退
 
 LLM 精算按**档位**（而非写死模型名）路由，每档分管理员/访客两个角色，每个角色各有
 **主模型 + 回退模型**，共 12 个槽位，运行时可在 `/llm` 面板随时切换、免重启：
 
-| 档位 | 用途 | 可选模型池（CPA 变体见下表） | 管理员主模型 | 访客主模型 |
-|------|------|------------------------|--------------|------------|
-| 重档 heavy | 主 SOP 精算（`/analyze` `/review` `/parlay`）| `gpt-6-astra` `gpt-6-sol` `gpt-6.1-sol` `claude-opus-5-5` `claude-sonnet-5-5` `gemini-3.8-flash` `gemini-4-argon` `glm-5.3` `grok-4.6` `grok-4.7` `deepseek-v4-pro` `deepseek-v4.1-flash` `gpt-5.6-terra` `glm-5.3-flash` | `gpt-6.2-astra-cpa`（回退 `gemini-4-carbon-op`） | 留空 |
-| 平衡 balanced | 基本面预分析 + SEO/科普段 + 教训提炼 | `gpt-6-sol` `gpt-6.1-sol` `claude-sonnet-5-5` `grok-4.6` `grok-4.7` `gemini-3.8-flash` `gemini-4-argon` `gpt-5.6-terra` `deepseek-v4.1-flash` `glm-5.3-flash` `grok-4.5` | `gpt-6.2-sol-cpa`（回退 `gemini-4-hydrogen-op`） | 留空 |
-| 轻档 light | 走地实时研判 | `deepseek-v4.1-flash` `gpt-5.6-luna` `gpt-6-luna` | `gpt-6-luna`（回退 `deepseek-v4.1-flash`） | 留空 |
+| 档位 | 用途 | 可选池（按供应商） | 管理员主模型（回退） | 访客 |
+|------|------|------------------|--------------------|------|
+| 重档 heavy | 主 SOP 精算（`/analyze` `/review` `/parlay`）、教训路由与归档 | IK 18 个、CPA 10 个、OpenRouter 14 个 | `gpt-6.2-astra-cpa`（`gemini-4-carbon-op`） | 留空 |
+| 平衡 balanced | 基本面预分析、SEO/科普段、公众号文章、教训提炼、串关抽取 | IK 14 个、CPA 7 个、OpenRouter 12 个 | `gpt-6.2-sol-cpa`（`gemini-4-hydrogen-op`） | 留空 |
+| 轻档 light | 走地实时研判（low 强度、30 秒超时） | IK `deepseek-v4.1-flash`；CPA `gpt-5.6-luna` `gpt-6-luna`；OpenRouter `gpt-6-luna-op` `claude-haiku-5-5-op` | `gpt-6-luna`（`deepseek-v4.1-flash`） | 留空 |
+
+各档完整模型列表以 `bot/config.py` 的 `LLM_MODELS` 与 `/llm` 选择器为准。
 
 表中是「✨ 恢复模型默认」写回的值（2026-12-06 按 Artificial Analysis 智能指数 v5.0.2 重定）。
 访客三档主模型与回退默认**留空**＝不开放：访客调用直接报「未配置模型」，管理员在 `/llm`
@@ -168,7 +184,8 @@ LLM 精算按**档位**（而非写死模型名）路由，每档分管理员/�
 上游真实模型名（去掉 `-cpa`）；别名未单列 token 预算时沿用上游同名模型的配置。
 IK 也提供 GPT-6.2：标准名 `gpt-6.2-sol`（heavy / balanced）、`gpt-6.2-astra`（仅 heavy）只走 `ik_gpt`，
 强度与 CPA 别名相同（low~max），面板显示为 `-ikun`；两边共用 `.env` 里 `gpt-6.2-*` 的预算。
-Claude / Gemini 按真实模型 ID 分开：标准名只走 IK；以下四个 `-high` 变体仅走 CPA。
+Claude / Gemini 按真实模型 ID 分开：标准名只走 IK（IK 的 Gemini 4 有 `gemini-4-argon`、
+`gemini-4-carbon`、`gemini-4-hydrogen`）；以下五个变体仅走 CPA。
 
 | CPA 专用模型 ID | 密钥组 | 可选档位 | 输出预算示例 | 输入预警线示例 |
 |---|---|---|---:|---:|
@@ -176,13 +193,14 @@ Claude / Gemini 按真实模型 ID 分开：标准名只走 IK；以下四个 `-
 | `claude-sonnet-5-5-high` | `cpa_claude` | heavy / balanced | 128000 | 700000 |
 | `gemini-4-argon-high` | `cpa_gemini` | heavy / balanced | 65536 | 700000 |
 | `gemini-3.8-flash-high` | `cpa_gemini` | heavy / balanced | 65536 | 700000 |
+| `gemini-4-hydrogen-xhigh` | `cpa_gemini` | heavy / balanced | 65536 | 700000 |
 
 选中哪个 ID，请求就原样发送该 ID，不剥离或自动追加后缀。推理强度仍独立传入 `reasoning_effort`；
 新变体暂沿用基础模型的本地强度选项，CPA 实际是否接受并落实各档需独立探针验证。
 预算数值是配置示例，不代表已验证的上游模型上限。新增选项追加到菜单末尾，保留原编号及已有槽位选择。
 仅启用 CPA 时，请在 `/llm` 手动把需要的 Claude / Gemini 主模型和回退模型改选为对应 `-high` 项；
 密钥组测试菜单也会分别列出 IK 标准名和 CPA 变体。
-`xhgj-v1-flash` / `xhgj-v1-pro` 不登记。管理员的轻档默认和全模型数据审计使用 `gpt-6-luna`。
+`xhgj-v1-flash` / `xhgj-v1-pro` 不登记。管理员的轻档默认使用 `gpt-6-luna`。
 部署后首次启动仅把轻档主/回退槽位中保存的 `gpt-5.6-luna` 一次性迁移为 `gpt-6-luna`，
 保留其他模型选择及空回退；之后再手动选择模型，重启不会重复覆盖。
 
@@ -204,13 +222,20 @@ Fable 5.2 仅重档，Haiku 5.5 与 GPT-6 Luna 仅轻档。Gemini 4 Neon（`gemi
 
 **Claude 接入**：`ik_claude` 使用 IK 的 OpenAI 兼容接口 `/v1/chat/completions`，
 复用现有阻塞/流式客户端。Base URL 填 `https://api.ikuncode.ai/v1`，不要填完整 `/messages`
-地址。Opus 5.5 开放重档，Sonnet 5.5 开放重档和平衡档；默认主模型和回退槽不变。
+地址。Opus 5.5 开放重档，Sonnet 5.5 开放重档和平衡档。
 管理员提供五档，访客仍只提供 low/medium/high。全模型精算、复盘采用下述独立配置。
 
 **回退模型**默认刻意选与主模型**不同密钥组**的同档模型（如重档管理员主 `gpt-6.2-astra-cpa`
 走 `cpa_gpt`、回退 `gemini-4-carbon-op` 走 `op_gemini`），这样主组整组挂掉（限流/密钥失效/熔断）
 时才有逃生价值。轻档管理员回退 `deepseek-v4.1-flash` 走 `ik_deepseek`。
 OP 回退依赖 OpenRouter 账户余额，余额不足时回退会报 402。
+
+**并发、错峰与输入缓存**：重档与全模型请求按授权组限并发（`LLM_GROUP_MAX_CONCURRENT`，默认
+`cpa_gpt` 3、`cpa_gemini` 3、`cpa_claude` 2，其他组按每条 key 2 路），超出的排队，不直接撞上游限流；
+轻档与平衡档不占名额。连点多场精算时，若重档主模型在 CPA / OpenRouter 组，第一场立即发，其余等第一场发出
+`LLM_CACHE_WARMUP_SECONDS`（默认 25 秒，设 0 关闭）后再发，以吃到第一场写入的规则库前缀缓存；IK 组按递增错峰。
+经 OpenRouter 调 Claude 时在规则库 system 末尾打缓存断点，5 分钟内再次使用按 0.1 倍输入价读缓存
+（首次写入为 1.25 倍）。`/review` 复盘单线排队（每人最多排 20 个），有精算在跑时先让路。
 
 **全模型交叉精算**：管理员在 `/analyze` 中可选择 `🧪 全模型交叉精算`，再选择标准精算或
 自定义侧重。共 9 个专家职责、最终合并、最终审计；不是强制调用所有已注册型号。
@@ -259,8 +284,7 @@ OP 回退依赖 OpenRouter 账户余额，余额不足时回退会报 402。
 
 **全模型专用排除**：因本工作流出现内容拒绝，标准 `glm-5.3` 不再进入全模型精算/复盘的默认、
 职责选择器、公共兜底选择器或执行链；旧按钮也不能重新选入。仅按完整模型 ID 排除，
-`glm-5.3-flash` 仍保留，普通三档模型注册和配置不变。基本面复核默认改为 `gemini-4-argon-high`，
-教训匹配改为 `claude-sonnet-5-5-high`；其余受影响回退位由现有 GPT/Gemini 候选补齐。
+`glm-5.3-flash` 仍保留，普通三档模型注册和配置不变（2026-12-06 起的全模型默认已不含任何 IK 模型）。
 旧存档中的禁用回退会清空；禁用主模型优先由原可用回退晋升，没有时使用该职责的新默认主模型。
 若晋升使第一有效回退与主模型同组，则清理冲突回退。其他有效手动选择和空槽尽量保留，
 原始数据库行与历史报告不覆盖；旧的禁用兜底会改读安全默认值。
@@ -286,6 +310,11 @@ OP 回退依赖 OpenRouter 账户余额，余额不足时回退会报 402。
   | `grok-4.5` | `low` `medium` `high` |
   | DeepSeek V4 系列 | `none` `low` `high` `max` |
   | `gemini-3.8-flash` | `low` `medium` `high` |
+  | `gpt-6.2-sol` / `gpt-6.2-astra`（IK 标准名与 CPA `-cpa` 别名） | `low` `medium` `high` `xhigh` `max` |
+  | `gpt-6.1-terra-cpa` | `none` `low` `medium` `high` `xhigh` `max` |
+  | `gemini-4-argon` / `gemini-4-carbon`（含 CPA `-high`） | `low` `medium` `high` |
+  | `gemini-4-hydrogen` / `gemini-4-hydrogen-xhigh` | `low` `medium` `high` `xhigh` |
+  | OpenRouter `-op` 别名 | 取自 OpenRouter 元数据：Claude `low`~`max`（Haiku 另有 `none`）；Gemini `low`~`high`，Hydrogen / Neon 到 `xhigh`；GPT 与标准名一致但无 `ultra`；Grok 4.7 / 4.6 到 `xhigh`，4.5 到 `high` |
 
   可运行 `python -m scripts.probe_llm_efforts --models <模型ID>` 逐档发送最小真实请求；
   如需核对同组每条 key，追加 `--all-endpoints`。输出仅含端点标签、HTTP状态、延迟、
@@ -297,7 +326,8 @@ OP 回退依赖 OpenRouter 账户余额，余额不足时回退会报 402。
   恢复，熔断/恢复会 TG 告警管理员。
 - **面板操作**：管理员发 `/llm` 可先选密钥组、再选一个模型测试（每条 key 一次最小请求），
   也可开关端点、调熔断参数，
-  并给 12 个槽位分别选主/回退模型（点「🎚️主」/「🛟退」进选择器）；
+  并给 12 个槽位分别选主/回退模型（点「🎚️主」/「🛟退」进选择器；选择器先按 IK / CPA / OP
+  分组折叠，点开供应商再选模型）；
   「🛟 一键切到回退模型」把当前回退值批量搬进主槽，「✨ 恢复模型默认」还原。
 
 ---
@@ -400,10 +430,13 @@ bot 会**现场把三场各跑一遍单场精算**，逐腿抽出 edge，再做�
 
 - **「⛔ 该命令仅管理员可用」**：你点到了 `/leagues`、`/publish` 等管理/运维命令，访客用不了，不影响做分析。
 - **「fixture xxx 暂无盘口数据」**：这场太早或冷门，还没抓到盘口。过一阵再试。
+- **「未配置模型」**：管理员还没给访客开放这一档的模型，请联系管理员。
 - **「未找到 fixture」**：编号打错了，先 `/fixtures` 重新确认行首的数字。
 - **报告跑得慢**：推理模型 1~3 分钟正常，进度条会动，耐心等。
 
-> 一句话速记：`/fixtures` 挑场记编号 → `/analyze 编号` 看数据点按钮跑预测；已结束的用 `/review 编号` 复盘；进行中的用 `/live 编号` 盯盘。---
+> 一句话速记：`/fixtures` 挑场记编号 → `/analyze 编号` 看数据点按钮跑预测；已结束的用 `/review 编号` 复盘；进行中的用 `/live 编号` 盯盘。
+
+---
 
 ## 服务器部署
 
@@ -439,8 +472,9 @@ TELEGRAM_ADMIN_CHAT_IDS=你的chat_id
 
 # LLM 密钥按授权组配置；逗号分隔，格式：group|key|base_url|标签
 # 同一组可重复多条 key，bot 只在组内轮转；一条 key 不得重复放进多个组。
-LLM_ROUTE_ENDPOINTS=ik_gpt|<IK_GPT_KEY>|https://api.ikuncode.cc/v1|IK-GPT,ik_grok|<IK_GROK_KEY>|https://api.ikuncode.cc/v1|IK-Grok,ik_deepseek|<IK_DEEPSEEK_KEY>|https://api.ikuncode.cc/v1|IK-DeepSeek,ik_glm|<IK_GLM_KEY>|https://api.ikuncode.cc/v1|IK-GLM,ik_gemini|<IK_GEMINI_KEY>|https://api.ikuncode.cc/v1|IK-Gemini,ik_claude|<IK_CLAUDE_KEY>|https://api.ikuncode.ai/v1|IK-Claude,cpa_gpt|<CPA_GPT_KEY>|https://cpa.example.com:8443/v1|CPA-GPT,cpa_claude|<CPA_CLAUDE_KEY>|https://cpa.example.com:8443/v1|CPA-CLAUDE,cpa_gemini|<CPA_GEMINI_KEY>|https://cpa.example.com:8443/v1|CPA-GEMINI
+LLM_ROUTE_ENDPOINTS=ik_gpt|<IK_GPT_KEY>|https://api.ikuncode.cc/v1|IK-GPT,ik_grok|<IK_GROK_KEY>|https://api.ikuncode.cc/v1|IK-Grok,ik_deepseek|<IK_DEEPSEEK_KEY>|https://api.ikuncode.cc/v1|IK-DeepSeek,ik_glm|<IK_GLM_KEY>|https://api.ikuncode.cc/v1|IK-GLM,ik_gemini|<IK_GEMINI_KEY>|https://api.ikuncode.cc/v1|IK-Gemini,ik_claude|<IK_CLAUDE_KEY>|https://api.ikuncode.ai/v1|IK-Claude,cpa_gpt|<CPA_GPT_KEY>|https://cpa.example.com:8443/v1|CPA-GPT,cpa_claude|<CPA_CLAUDE_KEY>|https://cpa.example.com:8443/v1|CPA-CLAUDE,cpa_gemini|<CPA_GEMINI_KEY>|https://cpa.example.com:8443/v1|CPA-GEMINI,op_gpt|<OP_GPT_KEY>|https://openrouter.ai/api/v1|OP-GPT,op_gemini|<OP_GEMINI_KEY>|https://openrouter.ai/api/v1|OP-Gemini,op_claude|<OP_CLAUDE_KEY>|https://openrouter.ai/api/v1|OP-Claude,op_grok|<OP_GROK_KEY>|https://openrouter.ai/api/v1|OP-Grok
 # CPA 地址换成自己的地址，三组分别填不同 Key；未使用的组整条删除。
+# OpenRouter 四组各用一条独立 Key（可用 scripts/set_openrouter_keys.ps1 隐藏输入写入）。
 # 使用英文逗号分隔，不要把 Markdown 链接的 []() 复制进 .env。
 # 重档报告输出预算（推理 token + 可见正文），不写时默认 32000。
 LLM_MAX_TOKENS=64000
@@ -450,6 +484,9 @@ LLM_MAX_TOKENS=64000
 LLM_INPUT_WARN_TOKENS=240000
 # 可选：按模型设置预警线。
 # LLM_MODEL_INPUT_WARN_TOKENS=gpt-6.1-sol:700000,glm-5.3-flash:700000,claude-opus-5-5:700000,claude-sonnet-5-5:700000,claude-opus-5-5-high:700000,claude-sonnet-5-5-high:700000,gemini-4-argon-high:700000,gemini-3.8-flash-high:700000
+# 可选：重档/全模型按授权组的并发上限，与缓存预热错峰秒数（0 关闭）。
+# LLM_GROUP_MAX_CONCURRENT=cpa_gpt:3,cpa_gemini:3,cpa_claude:2
+# LLM_CACHE_WARMUP_SECONDS=25
 # 旧 LLM_BASE_URL/LLM_API_KEY/LLM_ENDPOINTS 已彻底不参与路由（无论是否设置这个新变量都一样）；
 # 留着不会报错，但 /llm 面板会提示删除，避免误以为它们仍生效。
 # 管理员发 /llm 可按密钥组测试、开关端点并实时调整熔断参数。
@@ -472,6 +509,11 @@ TYPESAFE_DECISION_MODE=off
 # GHOST_ADMIN_API_KEY=id:secret     # Ghost 后台 Integrations 里生成
 # GHOST_ADMIN_API_URL=https://<your-ghost-blog>
 # GHOST_DEFAULT_VISIBILITY=paid     # public / members / paid（付费墙：第7节结论付费解锁）
+
+# 可选：/wxpublish 把报告改写成合规基本面文章存公众号草稿（服务器公网 IP 须加入公众号 IP 白名单）
+# WECHAT_APPID=
+# WECHAT_APPSECRET=
+# WECHAT_DEFAULT_COVER=/path/to/cover.jpg   # 草稿必填封面，用它兜底
 EOF
 ```
 
