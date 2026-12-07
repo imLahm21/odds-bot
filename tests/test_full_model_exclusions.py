@@ -36,7 +36,6 @@ class TestFullModelExclusions(unittest.TestCase):
         self.assertTrue(settings.model_allowed(_FLASH))
         self.assertIn(_BLOCKED, config.LLM_MODELS)
         self.assertIn(_BLOCKED, config.llm_tier_eligible_models("heavy"))
-        self.assertEqual(config.LLM_FALLBACK_TIER_MODELS["heavy"]["visitor"], _BLOCKED)
         for profile in settings.PROFILES:
             models = {pair["model"] for spec in settings.defaults(profile).values()
                       for pair in settings.slots(spec)}

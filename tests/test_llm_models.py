@@ -66,7 +66,20 @@ _OP_BALANCED = (frozenset(_OP_MODELS) - _OP_LIGHT
                 - {"gpt-6-astra-op", "claude-fable-5-2-op", "claude-opus-5-5-op"})
 
 
+# 当前「恢复模型默认」的主模型方案（2026-12-06 按 Artificial Analysis 重定）：
+# 访客三档默认留空，由管理员在 /llm 面板按需开放。
 PRIMARY = {
+    "model_heavy": "gpt-6.2-astra-cpa",
+    "model_heavy_visitor": "",
+    "model_balanced": "gpt-6.2-sol-cpa",
+    "model_balanced_visitor": "",
+    "model_light": "gpt-6-luna",
+    "model_light_visitor": "",
+}
+
+# 版本化迁移（LLM_TIER_MODEL_PROFILE_UPGRADES + GPT 分离）把 v1 旧方案改写成的主模型方案。
+# 迁移目标不随「恢复默认」变化，只有新装库才直接拿到 PRIMARY。
+MIGRATED_PRIMARY = {
     "model_heavy": "gpt-6-astra-cpa",
     "model_heavy_visitor": "deepseek-v4-pro",
     "model_balanced": "gpt-5.6-terra",
@@ -125,13 +138,13 @@ V1_FALLBACK_UPGRADED = {
 }
 
 # 回退槽（fallback_*）的 seed 默认值。db 现在存 12 个键 = 6 主 + 6 回退。
-# 轻型池只有 luna 一个模型，故轻档无同档回退可选，初值为空串。
+# 管理员回退与主模型分属不同密钥组；访客回退随访客主模型一起留空。
 FALLBACK_SLOTS = {
-    "fallback_heavy": "grok-4.6",
-    "fallback_heavy_visitor": "glm-5.3",
-    "fallback_balanced": "grok-4.5",
-    "fallback_balanced_visitor": "glm-5.3-flash",
-    "fallback_light": "",
+    "fallback_heavy": "gemini-4-carbon-op",
+    "fallback_heavy_visitor": "",
+    "fallback_balanced": "gemini-4-hydrogen-op",
+    "fallback_balanced_visitor": "",
+    "fallback_light": "deepseek-v4.1-flash",
     "fallback_light_visitor": "",
 }
 
@@ -176,11 +189,11 @@ class TestModelProfile(unittest.TestCase):
             actual[f"model_{tier}_visitor"] = config.llm_tier_default(tier, True)
         self.assertEqual(actual, PRIMARY)
         self.assertEqual(config.LLM_FALLBACK_TIER_MODELS, {
-            "heavy": {"admin": "grok-4.6", "visitor": "glm-5.3"},
-            "balanced": {"admin": "grok-4.5", "visitor": "glm-5.3-flash"},
-            "light": {"admin": "", "visitor": ""},
+            "heavy": {"admin": "gemini-4-carbon-op", "visitor": ""},
+            "balanced": {"admin": "gemini-4-hydrogen-op", "visitor": ""},
+            "light": {"admin": "deepseek-v4.1-flash", "visitor": ""},
         })
-        self.assertEqual(config.LLM_MODEL, "gpt-6-astra-cpa")
+        self.assertEqual(config.LLM_MODEL, "gpt-6.2-astra-cpa")
         self.assertEqual(config.LLM_LIVE_MODEL, "gpt-6-luna")
         self.assertEqual(
             {model: config.llm_route_groups_for_model(model)
@@ -278,7 +291,7 @@ class TestModelProfile(unittest.TestCase):
                                     "gemini-3.8-flash-high", "gemini-4-argon-high",
                                     "gemini-4-hydrogen-xhigh", "gemini-4-carbon",
                                     "gemini-4-hydrogen"})
-        self.assertEqual(light, {"gpt-5.6-luna", "gpt-6-luna",
+        self.assertEqual(light, {"deepseek-v4.1-flash", "gpt-5.6-luna", "gpt-6-luna",
                                  "gpt-6-luna-op", "claude-haiku-5-5-op"})
         self.assertNotIn("gpt-5.6-sol", heavy | balanced | light)
         self.assertEqual(heavy & balanced,
@@ -291,8 +304,10 @@ class TestModelProfile(unittest.TestCase):
                           "gemini-3.8-flash-high", "gemini-4-argon-high",
                           "gemini-4-hydrogen-xhigh", "gemini-4-carbon",
                           "gemini-4-hydrogen"})
-        self.assertEqual(heavy & light, set())
-        self.assertEqual(balanced & light, set())
+        # 唯一刻意的跨轻档模型：DeepSeek V4.1 Flash 作走地回退（关思考首字最快）。
+        # 走地调用的强度/超时由轻档调用方决定，与它在重档的用法互不影响。
+        self.assertEqual(heavy & light, {"deepseek-v4.1-flash"})
+        self.assertEqual(balanced & light, {"deepseek-v4.1-flash"})
 
     def test_cpa_models_are_appended_without_reordering_existing_menu_indices(self):
         new_models = (
@@ -314,8 +329,10 @@ class TestModelProfile(unittest.TestCase):
         ):
             self.assertEqual(tuple(config.llm_tier_eligible_models(tier))[-len(expected):],
                              expected)
+        # 2026-12-06 DeepSeek V4.1 Flash 加入轻档作走地回退：它登记得早，排在轻档首位，
+        # 轻档选择菜单序号整体后移一位（部署前发出的轻档选择菜单需重新打开）。
         self.assertEqual(config.llm_tier_eligible_models("light"),
-                         ["gpt-5.6-luna", "gpt-6-luna",
+                         ["deepseek-v4.1-flash", "gpt-5.6-luna", "gpt-6-luna",
                           "gpt-6-luna-op", "claude-haiku-5-5-op"])
 
     def test_effort_labels_and_per_model_capabilities(self):
@@ -959,6 +976,7 @@ class TestModelProfile(unittest.TestCase):
             self._group_endpoint("DeepSeek", "ik_deepseek"),
             self._group_endpoint("GLM", "ik_glm"),
             self._group_endpoint("CPA", "cpa_gpt"),
+            self._group_endpoint("OP-Gemini", "op_gemini"),
         ]
         breakers = [_FakeBreaker() for _ in endpoints]
         with (
@@ -998,14 +1016,16 @@ class TestModelProfile(unittest.TestCase):
             patch.object(llm_client, "_legacy_env_present", return_value=[]),
         ):
             issues = llm_client.routing_issues()
-        # 缺 ik_glm → 命中两个回退槽：重档访客回退 glm-5.3、平衡访客回退 glm-5.3-flash
+        # 缺 op_gemini → 命中两个管理员回退槽：重档 Carbon、平衡 Hydrogen；
+        # 访客槽默认留空，不算问题。
         self.assertEqual(len(issues), 2)
         for item in issues:
-            self.assertIn("ik_glm", item)
-            self.assertIn("回退", item)
+            self.assertIn("op_gemini", item)
+            self.assertIn("管理员·回退", item)
         joined = "\n".join(issues)
-        self.assertIn("glm-5.3", joined)
-        self.assertIn("glm-5.3-flash", joined)
+        self.assertIn("gemini-4-carbon-op", joined)
+        self.assertIn("gemini-4-hydrogen-op", joined)
+        self.assertNotIn("访客", joined)
 
     def test_routing_issues_flags_leftover_legacy_env(self):
         with (
@@ -1129,9 +1149,11 @@ class TestModelProfile(unittest.TestCase):
         self.assertNotIn("lt:all:heavy", callbacks)
         # 槽位按钮与面板文字带供应商后缀；回调仍只用档位/序号，不含显示名
         texts = [button["text"] for row in keyboard["inline_keyboard"] for button in row]
-        self.assertIn("🎚️访客主 deepseek-v4-pro-ikun", texts)
+        self.assertIn("🎚️访客主 未设", texts)
+        self.assertIn("🛟访客退 未设", texts)
         self.assertIn("🎚️管理主 gpt-6-luna-cpa", texts)
-        self.assertIn("🛟管理退 grok-4.6-ikun", texts)
+        self.assertIn("🛟管理退 gemini-4-carbon-op", texts)
+        self.assertIn("🛟管理退 deepseek-v4.1-flash-ikun", texts)
         self.assertIn("模型：deepseek-v4-pro-ikun, deepseek-v4.1-flash-ikun", panel)
         self.assertIn("gpt-5.6-luna-cpa, gpt-6-luna-cpa, gpt-6-astra-cpa", panel)
         self.assertFalse(any("-ikun" in cb for cb in callbacks))
@@ -1149,9 +1171,10 @@ class TestModelProfile(unittest.TestCase):
             fallback = tgbot._llm_slot_keyboard("heavy", "a", "f")
             light = tgbot._llm_slot_keyboard("light", "a", "p")
         top_rows = [row[0] for row in top["inline_keyboard"]]
+        # 访客主模型可留空（不开放）；管理员主模型没有这个选项
         self.assertEqual([b["callback_data"] for b in top_rows],
                          ["lms:heavy:v:p:ikuncode", "lms:heavy:v:p:cpa",
-                          "lms:heavy:v:p:openrouter", "lm:"])
+                          "lms:heavy:v:p:openrouter", "lmv:heavy:v:p:x", "lm:"])
         self.assertTrue(top_rows[1]["text"].startswith("📂 CPA"))
         self.assertIn("· 当前", top_rows[1]["text"])
         self.assertNotIn("· 当前", top_rows[0]["text"])
@@ -1976,7 +1999,7 @@ class TestModelProfile(unittest.TestCase):
                 list(OLD_PRIMARY.items()))
             db.seed_config(conn)
             self.assertEqual(
-                db.get_llm_runtime_state(conn), full_state(PRIMARY))
+                db.get_llm_runtime_state(conn), full_state(MIGRATED_PRIMARY))
             version = conn.execute(
                 "SELECT value FROM llm_runtime_state WHERE key=?",
                 (db._LLM_MODEL_PROFILE_KEY,)).fetchone()
@@ -2136,7 +2159,7 @@ class TestModelProfile(unittest.TestCase):
             conn.commit()
             db.seed_config(conn)
             self.assertEqual(
-                db.get_llm_runtime_state(conn)["model_heavy"], "gpt-6-astra-cpa")
+                db.get_llm_runtime_state(conn)["model_heavy"], "gpt-6.2-astra-cpa")
         finally:
             conn.close()
 
@@ -2144,7 +2167,7 @@ class TestModelProfile(unittest.TestCase):
         """两条完整旧方案各自被精确识别（解决 deepseek-v4-flash 同时可能表示
         主轻档或回退轻档的歧义），分别迁到主方案 / 回退方案的新值。"""
         for old_profile, expected in (
-                (OLD_PRIMARY, PRIMARY),
+                (OLD_PRIMARY, MIGRATED_PRIMARY),
                 (V1_FALLBACK_PROFILE, V1_FALLBACK_UPGRADED)):
             with self.subTest(old_profile=old_profile):
                 conn = sqlite3.connect(":memory:")
@@ -2173,43 +2196,71 @@ class TestModelProfile(unittest.TestCase):
             conn.close()
 
     def test_fallback_button_backend_and_reset(self):
-        """「一键切到回退模型」把 6 个回退值写进主槽；恢复默认把 12 槽位复原。
-        轻档回退留空（池内无第二模型），不做主/回退切换。"""
+        """「一键切到回退模型」把回退值写进主槽；恢复默认把 12 槽位复原。
+        访客回退默认留空，访客主槽保持留空。"""
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "odds.db")
             db.init_db(path)
             with patch.object(config, "DB_PATH", path):
                 llm_client.apply_fallback_models()
-                self.assertEqual(llm_client.get_tier_model("heavy"), "grok-4.6")
                 self.assertEqual(
-                    llm_client.get_tier_model("heavy", visitor=True), "glm-5.3")
+                    llm_client.get_tier_model("heavy"), "gemini-4-carbon-op")
                 self.assertEqual(
-                    llm_client.get_tier_model("balanced"), "grok-4.5")
+                    llm_client.get_tier_model("balanced"), "gemini-4-hydrogen-op")
                 self.assertEqual(
-                    llm_client.get_tier_model("balanced", visitor=True),
-                    "glm-5.3-flash")
-                # 轻档回退为空，apply_fallback 仍写入但写的是空串，
-                # get_tier_model 空串等价于未设置、返回档位默认 luna
-                self.assertEqual(
-                    llm_client.get_tier_model("light"), "gpt-6-luna")
+                    llm_client.get_tier_model("light"), "deepseek-v4.1-flash")
+                for tier in config.LLM_TIER_MODELS:
+                    self.assertEqual(
+                        llm_client.get_tier_model(tier, visitor=True), "")
                 # 回退槽本身不动（幂等，可反复点）
                 self.assertEqual(
-                    llm_client.get_fallback_model("heavy"), "grok-4.6")
-                self.assertEqual(
-                    llm_client.get_fallback_model("light"), "")
+                    llm_client.get_fallback_model("heavy"), "gemini-4-carbon-op")
 
+                # 管理员给访客开放后，恢复默认把访客重新清空
+                self.assertTrue(llm_client.set_tier_model(
+                    "heavy", "gpt-6.2-sol", visitor=True))
                 llm_client.reset_runtime_models()
                 self.assertEqual(
-                    llm_client.get_tier_model("heavy"), "gpt-6-astra-cpa")
+                    llm_client.get_tier_model("heavy"), "gpt-6.2-astra-cpa")
                 self.assertEqual(
-                    llm_client.get_tier_model("heavy", visitor=True),
-                    "deepseek-v4-pro")
-                self.assertEqual(
-                    llm_client.get_tier_model("balanced"), "gpt-5.6-terra")
+                    llm_client.get_tier_model("balanced"), "gpt-6.2-sol-cpa")
                 self.assertEqual(
                     llm_client.get_tier_model("light"), "gpt-6-luna")
                 self.assertEqual(
-                    llm_client.get_fallback_model("heavy"), "grok-4.6")
+                    llm_client.get_fallback_model("heavy"), "gemini-4-carbon-op")
+                self.assertEqual(
+                    llm_client.get_fallback_model("balanced"), "gemini-4-hydrogen-op")
+                self.assertEqual(
+                    llm_client.get_fallback_model("light"), "deepseek-v4.1-flash")
+                for tier in config.LLM_TIER_MODELS:
+                    self.assertEqual(
+                        llm_client.get_tier_model(tier, visitor=True), "")
+                    self.assertEqual(
+                        llm_client.get_fallback_model(tier, visitor=True), "")
+
+    def test_visitor_primary_can_be_cleared_but_admin_primary_cannot(self):
+        """访客主模型允许留空（= 不开放），面板「🚫 访客留空」写的就是空串；
+        管理员主模型留空会让所有功能停摆，db 层拒绝。"""
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(db.SCHEMA)
+            db.seed_config(conn)
+            self.assertTrue(db.set_llm_runtime_state(
+                conn, "model_heavy_visitor", "gpt-6.2-sol"))
+            self.assertTrue(db.set_llm_runtime_state(conn, "model_heavy_visitor", ""))
+            self.assertFalse(db.set_llm_runtime_state(conn, "model_heavy", ""))
+            self.assertEqual(db._unregistered_runtime_models(conn), [])
+        finally:
+            conn.close()
+
+    def test_empty_visitor_slot_reports_unconfigured_not_missing_key(self):
+        """访客槽留空时报「未配置模型」，不误导去 .env 补密钥。"""
+        with patch.object(llm_client, "_runtime_models", dict(RUNTIME_MODELS)):
+            self.assertEqual(llm_client.resolve_model_chain("heavy", visitor=True), [])
+            msg = llm_client.chain_error("heavy", visitor=True)
+        self.assertTrue(msg.startswith("LLM 请求失败"))
+        self.assertIn("未配置模型", msg)
+        self.assertNotIn(".env", msg)
 
 
 if __name__ == "__main__":

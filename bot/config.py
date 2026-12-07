@@ -415,7 +415,7 @@ CLEANUP_LIVE_DAYS = 7         # 走地快照(live_odds_history)保留 N 天。�
 # LLM_MODEL 是【重档默认模型】的兼容常量：等于 LLM_TIER_MODELS["heavy"]["default"]。
 # 运行时实际用哪个重档模型由 db.llm_runtime_state 决定（/llm 面板可切 astra/grok），
 # llm_client 按【档位 tier】而非模型名路由（见 _resolve_model）。此常量供 probe_llm 等直读兜底。
-LLM_MODEL = "gpt-6-astra-cpa"
+LLM_MODEL = "gpt-6.2-astra-cpa"
 LLM_TIMEOUT = 300             # 秒，重档推理 + 长报告，给足超时
 def _positive_env_int(name: str, default: int) -> int:
     """读取正整数环境变量；空值、非整数或非正数均安全回退默认值。"""
@@ -567,7 +567,7 @@ LLM_MODELS: dict[str, dict] = {
     "gemini-3.8-flash": {"label": "IK · Gemini 3.8 Flash", "tiers": ("heavy", "balanced"),
                            "efforts": _EFFORT_GEMINI_38},
     "deepseek-v4.1-flash": {
-        "label": "IK · DeepSeek V4.1 Flash", "tiers": ("heavy", "balanced"),
+        "label": "IK · DeepSeek V4.1 Flash", "tiers": ("heavy", "balanced", "light"),
         "efforts": _EFFORT_DEEPSEEK,
     },
     # ── 中型池：基本面预分析 + SEO/科普 + 教训提炼 ──
@@ -782,18 +782,21 @@ def llm_model_supports_effort(model: str, effort: str) -> bool:
 # 每档两个角色（管理员 / 访客 visitor=True）各存【主模型 + 回退模型】两个值，共 12 个槽位。
 # 本表只提供**初值**（db seed 与「恢复默认」读它）；可选池来自 llm_tier_eligible_models，
 # 运行时真值在 db.llm_runtime_state，用户可在 /llm 面板自由改，免重启。
-# ⚠️ 每个 default/visitor_default 必须落在该档的 LLM_MODELS 池内；不属于目标档的
+# ⚠️ 每个 default 必须落在该档的 LLM_MODELS 池内；不属于目标档的
 #    取值会被 db 的档位校验拒掉、并被 _sanitize 拉回本档默认。
+# visitor_default 留空 = 默认不给访客配模型（访客调用直接报「未配置模型」），
+#    由管理员在 /llm 面板按需开放。2026-12-06 按 Artificial Analysis 指数 v5.0.2 重定：
+#    重档 GPT-6.2 Astra（62）、平衡 GPT-6.2 Sol（57），轻档保持 Luna（首字最快）。
 LLM_TIER_MODELS: dict[str, dict] = {
     "heavy":    {"label": "重档·主精算",
-                 "default": "gpt-6-astra-cpa",
-                 "visitor_default": "deepseek-v4-pro"},
+                 "default": "gpt-6.2-astra-cpa",
+                 "visitor_default": ""},
     "balanced": {"label": "平衡·基本面/SEO",
-                 "default": "gpt-5.6-terra",
-                 "visitor_default": "deepseek-v4.1-flash"},
+                 "default": "gpt-6.2-sol-cpa",
+                 "visitor_default": ""},
     "light":    {"label": "轻档·走地",
                  "default": "gpt-6-luna",
-                 "visitor_default": "gpt-6-luna"},
+                 "visitor_default": ""},
 }
 
 
@@ -804,7 +807,8 @@ def llm_tier_choices(tier: str, visitor: bool = False) -> list[str]:
 
 
 def llm_tier_default(tier: str, visitor: bool = False) -> str:
-    """取某档某角色的默认主模型。访客用 visitor_default（缺则回退 default）。"""
+    """取某档某角色的默认主模型。访客用 visitor_default（缺键才回退 default；
+    显式空串 = 访客默认不配模型）。"""
     spec = LLM_TIER_MODELS.get(tier, {})
     if visitor:
         return spec.get("visitor_default", spec.get("default", ""))
@@ -815,18 +819,17 @@ def llm_tier_default(tier: str, visitor: bool = False) -> str:
 # ⚠️ 回退模型同样必须落在【本档】池内——回退是「换模型不换档」，
 #    跨档回退会让走地档跑起重档推理（几十秒）或让主精算掉到轻档模型。
 #    刻意选与主模型【不同密钥组】的模型：主组整组挂掉（限流/密钥失效）时才有逃生价值。
-# Both light models share one key group; leave fallback unset by default.
 LLM_FALLBACK_TIER_MODELS: dict[str, dict[str, str]] = {
     "heavy": {
-        "admin": "grok-4.6",        # 主 astra 走 cpa_gpt → 回退落 ik_grok
-        "visitor": "glm-5.3",       # 主 deepseek-v4-pro → 回退落 ik_glm
+        "admin": "gemini-4-carbon-op",     # 主 6.2 astra 走 cpa_gpt → 回退落 op_gemini
+        "visitor": "",
     },
     "balanced": {
-        "admin": "grok-4.5",        # 主 terra 走 ik_gpt → 回退落 ik_grok
-        "visitor": "glm-5.3-flash",  # 主 deepseek-v4.1-flash → 回退落 ik_glm
+        "admin": "gemini-4-hydrogen-op",   # 主 6.2 sol 走 cpa_gpt → 回退落 op_gemini
+        "visitor": "",
     },
     "light": {
-        "admin": "",
+        "admin": "deepseek-v4.1-flash",    # 主 luna 走 cpa_gpt → 回退落 ik_deepseek
         "visitor": "",
     },
 }

@@ -312,8 +312,8 @@ def _supports_model(ep: dict, model: str) -> bool:
 def resolve_model_chain(tier: str, visitor: bool = False) -> list[str]:
     """某槽位的模型尝试顺序：[主模型, 回退模型]。
 
-    去重去空后，丢掉「所在密钥组在 .env 里一条端点都没配」的模型——只买了 GPT 密钥时
-    访客重档默认的 deepseek 就属于这种，靠回退模型自动兜住。全丢完返回 []，
+    去重去空后，丢掉「所在密钥组在 .env 里一条端点都没配」的模型——主模型那组
+    没买密钥时，靠回退模型自动兜住。访客槽默认留空，此时链为空。全丢完返回 []，
     由调用方报出缺哪个组（**不静默替换成用户没选的模型**——静默替换正是这次故障
     难以察觉的原因）。
 
@@ -350,7 +350,10 @@ def chain_error(tier: str, visitor: bool = False) -> str:
         groups = config.llm_route_groups_for_model(model)
         why = ("缺密钥组 " + "/".join(groups)) if groups else "未登记密钥组"
         parts.append(f"{config.llm_model_display_id(model)}（{why}）")
-    detail = "；".join(parts) or "未选定任何模型"
+    if not parts:
+        return (f"LLM 请求失败（{label}·{role} 未配置模型："
+                "管理员尚未在 /llm 面板为该槽位选择模型）")
+    detail = "；".join(parts)
     return (f"LLM 请求失败（{label}·{role} 无可用模型：{detail}。"
             "请在 .env 的 LLM_ROUTE_ENDPOINTS 补该组密钥，或用 /llm 面板改选模型）")
 

@@ -484,8 +484,9 @@ def _unregistered_runtime_models(conn: sqlite3.Connection) -> list[str]:
     out = []
     for key, default in _runtime_defaults().items():
         value = str(current.get(key, default))
-        if key.startswith("fallback_") and value == "":
-            continue
+        if value == "" and (key.startswith("fallback_")
+                            or key.endswith("_visitor")):
+            continue                    # 留空的回退 / 访客槽合法
         if not config.llm_model_registered(value):
             out.append(f"{key}={value}")
     return out
@@ -502,7 +503,7 @@ def _sanitize_llm_runtime_models(conn: sqlite3.Connection,
         （子菜单只列本档池、db 写入也按档校验），所以重置不会覆盖任何有效的
         人工选择，只是补上配置迁移的欠账。
 
-    留空的回退槽合法（= 不做跨组逃生），跳过。
+    留空的回退槽合法（= 不做跨组逃生）、留空的访客槽合法（= 不给访客配模型），跳过。
     """
     current = dict(conn.execute(
         "SELECT key, value FROM llm_runtime_state").fetchall())
@@ -817,7 +818,7 @@ def set_llm_runtime_state(conn: sqlite3.Connection, key: str, value: str,
     默认校验 value ∈ 该档可选池（config.llm_tier_eligible_models），
     allow_any=True 时豁免（一键回退等内部调用）。非法返回 False。
 
-    回退槽额外允许空串（= 清空回退，不做跨组逃生）。
+    回退槽与访客主模型槽额外允许空串（= 清空回退 / 不给访客配模型）。
     ⚠️ 这里【不】校验「该模型的组有没有配密钥」——那是 .env 决定的运行时状态，
     db 层不能 import llm_client（会与 llm_client → db 成环）。该校验在
     llm_client / tgbot 调用前完成。
@@ -825,11 +826,11 @@ def set_llm_runtime_state(conn: sqlite3.Connection, key: str, value: str,
     parsed = _parse_runtime_key(key)
     if parsed is None:
         return False
-    tier, _visitor, kind = parsed
+    tier, visitor, kind = parsed
     value = str(value).strip()
     if not allow_any:
-        if kind == "fallback" and value == "":
-            pass                      # 清空回退，合法
+        if value == "" and (kind == "fallback" or visitor):
+            pass                      # 清空回退 / 访客不配模型，合法
         elif value not in config.llm_tier_eligible_models(tier):
             return False
     conn.execute(

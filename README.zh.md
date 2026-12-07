@@ -140,13 +140,17 @@ LLM 精算按**档位**（而非写死模型名）路由，每档分管理员/�
 
 | 档位 | 用途 | 可选模型池（CPA 变体见下表） | 管理员主模型 | 访客主模型 |
 |------|------|------------------------|--------------|------------|
-| 重档 heavy | 主 SOP 精算（`/analyze` `/review` `/parlay`）| `gpt-6-astra` `gpt-6-sol` `gpt-6.1-sol` `claude-opus-5-5` `claude-sonnet-5-5` `gemini-3.8-flash` `gemini-4-argon` `glm-5.3` `grok-4.6` `grok-4.7` `deepseek-v4-pro` `deepseek-v4.1-flash` `gpt-5.6-terra` `glm-5.3-flash` | `gpt-6-astra` | `deepseek-v4-pro` |
-| 平衡 balanced | 基本面预分析 + SEO/科普段 + 教训提炼 | `gpt-6-sol` `gpt-6.1-sol` `claude-sonnet-5-5` `grok-4.6` `grok-4.7` `gemini-3.8-flash` `gemini-4-argon` `gpt-5.6-terra` `deepseek-v4.1-flash` `glm-5.3-flash` `grok-4.5` | `gpt-5.6-terra` | `deepseek-v4.1-flash` |
-| 轻档 light | 走地实时研判 | `gpt-5.6-luna` `gpt-6-luna` | `gpt-6-luna` | `gpt-6-luna` |
+| 重档 heavy | 主 SOP 精算（`/analyze` `/review` `/parlay`）| `gpt-6-astra` `gpt-6-sol` `gpt-6.1-sol` `claude-opus-5-5` `claude-sonnet-5-5` `gemini-3.8-flash` `gemini-4-argon` `glm-5.3` `grok-4.6` `grok-4.7` `deepseek-v4-pro` `deepseek-v4.1-flash` `gpt-5.6-terra` `glm-5.3-flash` | `gpt-6.2-astra-cpa`（回退 `gemini-4-carbon-op`） | 留空 |
+| 平衡 balanced | 基本面预分析 + SEO/科普段 + 教训提炼 | `gpt-6-sol` `gpt-6.1-sol` `claude-sonnet-5-5` `grok-4.6` `grok-4.7` `gemini-3.8-flash` `gemini-4-argon` `gpt-5.6-terra` `deepseek-v4.1-flash` `glm-5.3-flash` `grok-4.5` | `gpt-6.2-sol-cpa`（回退 `gemini-4-hydrogen-op`） | 留空 |
+| 轻档 light | 走地实时研判 | `deepseek-v4.1-flash` `gpt-5.6-luna` `gpt-6-luna` | `gpt-6-luna`（回退 `deepseek-v4.1-flash`） | 留空 |
+
+表中是「✨ 恢复模型默认」写回的值（2026-12-06 按 Artificial Analysis 智能指数 v5.0.2 重定）。
+访客三档主模型与回退默认**留空**＝不开放：访客调用直接报「未配置模型」，管理员在 `/llm`
+面板给访客槽选了模型才开放；访客主模型菜单里的「🚫 访客留空」可再次关闭。
 
 **按用途分池**：`/llm` 面板的模型选择器只列目标档允许的模型。为保留现有 balanced
 默认/回退，`gpt-5.6-terra`、`deepseek-v4.1-flash` 与 `glm-5.3-flash` 同时开放给 heavy 和 balanced；light
-仍严格隔离，不会把重档推理模型塞进走地 1min 循环。加新模型 / 调整分档只改 `bot/config.py` 的
+除 `deepseek-v4.1-flash`（走地回退，三档都开放）外严格隔离，不会把重档推理模型塞进走地 1min 循环。加新模型 / 调整分档只改 `bot/config.py` 的
 `LLM_MODELS`（改完需重启一次；之后面板内切换免重启）。新增模型同时在部署 `.env` 的
 `LLM_MODEL_MAX_TOKENS` 和 `LLM_MODEL_INPUT_WARN_TOKENS` 两个映射中登记；模型 ID 必须完全一致。
 输出预算是 reasoning token 与正文的合计上限，输入预警线只做提醒；显式传入的任务输出预算优先。
@@ -178,7 +182,7 @@ Claude / Gemini 按真实模型 ID 分开：标准名只走 IK；以下四个 `-
 预算数值是配置示例，不代表已验证的上游模型上限。新增选项追加到菜单末尾，保留原编号及已有槽位选择。
 仅启用 CPA 时，请在 `/llm` 手动把需要的 Claude / Gemini 主模型和回退模型改选为对应 `-high` 项；
 密钥组测试菜单也会分别列出 IK 标准名和 CPA 变体。
-`xhgj-v1-flash` / `xhgj-v1-pro` 不登记。管理员、访客的轻档默认和全模型数据审计使用 `gpt-6-luna`。
+`xhgj-v1-flash` / `xhgj-v1-pro` 不登记。管理员的轻档默认和全模型数据审计使用 `gpt-6-luna`。
 部署后首次启动仅把轻档主/回退槽位中保存的 `gpt-5.6-luna` 一次性迁移为 `gpt-6-luna`，
 保留其他模型选择及空回退；之后再手动选择模型，重启不会重复覆盖。
 
@@ -203,9 +207,10 @@ Fable 5.2 仅重档，Haiku 5.5 与 GPT-6 Luna 仅轻档。Gemini 4 Neon（`gemi
 地址。Opus 5.5 开放重档，Sonnet 5.5 开放重档和平衡档；默认主模型和回退槽不变。
 管理员提供五档，访客仍只提供 low/medium/high。全模型精算、复盘采用下述独立配置。
 
-**回退模型**默认刻意选与主模型**不同密钥组**的同档模型（如重档管理员主 `gpt-6-astra`
-走 `ik_gpt`、回退 `grok-4.6` 走 `ik_grok`），这样主组整组挂掉（限流/密钥失效/熔断）
-时才有逃生价值。轻型池的两款 Luna 共用 `cpa_gpt` 授权组，轻档回退默认留空（不做跨档逃生）。
+**回退模型**默认刻意选与主模型**不同密钥组**的同档模型（如重档管理员主 `gpt-6.2-astra-cpa`
+走 `cpa_gpt`、回退 `gemini-4-carbon-op` 走 `op_gemini`），这样主组整组挂掉（限流/密钥失效/熔断）
+时才有逃生价值。轻档管理员回退 `deepseek-v4.1-flash` 走 `ik_deepseek`。
+OP 回退依赖 OpenRouter 账户余额，余额不足时回退会报 402。
 
 **全模型交叉精算**：管理员在 `/analyze` 中可选择 `🧪 全模型交叉精算`，再选择标准精算或
 自定义侧重。共 9 个专家职责、最终合并、最终审计；不是强制调用所有已注册型号。

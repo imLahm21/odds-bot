@@ -2346,7 +2346,8 @@ def _tier_model_label(chat_id: int, tier: str = "heavy") -> str:
     """该 chat 身份下某档【当前选定模型名】，供进度提示动态显示。
     显示的是档位选定模型（主力端点跟随面板即用它）；若某次故障转移落到端点映射钉死的
     兜底端点，实际模型可能不同，但对跟随面板的主力端点这就是准确值。"""
-    return llm_client.get_tier_model(tier, visitor=not _is_admin(chat_id))
+    return (llm_client.get_tier_model(tier, visitor=not _is_admin(chat_id))
+            or "未配置模型")
 
 
 def _effort_keyboard(chat_id: int, mode: str, fid: int) -> dict:
@@ -2456,6 +2457,8 @@ def _effort_prompt(chat_id: int) -> str:
     """当前身份重档主模型及其可选强度，供三个入口统一展示。"""
     visitor = not _is_admin(chat_id)
     model = llm_client.get_tier_model("heavy", visitor=visitor)
+    if not model:
+        return "当前模型：未配置（管理员尚未开放，精算会失败）"
     labels = [config.LLM_EFFORT_LABELS[eff]
               for eff in config.llm_model_efforts(model)
               if not visitor or eff in config.LLM_EFFORT_VISITOR_ALLOWED]
@@ -3617,8 +3620,9 @@ def _llm_panel_text(budget: int = _TG_PANEL_BUDGET) -> str:
                             slot["primary"])
         f_mark = _slot_mark(slot["fallback_ready"], slot["fallback_retired"],
                             slot["fallback"])
+        primary = config.llm_model_display_id(slot["primary"]) or "未设"
         lines.append(f"· {slot['label']} · {role}\n"
-                     f"　主：{p_mark} <b>{config.llm_model_display_id(slot['primary'])}</b>\n"
+                     f"　主：{p_mark} <b>{primary}</b>\n"
                      f"　回退：{f_mark} <b>{fb}</b>")
 
     lines.append("\n<b>⚙️ 可调参数</b>（点按钮改，即时生效免重启）")
@@ -3701,7 +3705,7 @@ def _llm_panel_keyboard(expand_test: int | None = None) -> dict:
             role = "访客" if vis else "管理"
             r = "v" if vis else "a"
             primary = config.llm_model_display_id(
-                llm_client.get_tier_model(tier, visitor=vis))
+                llm_client.get_tier_model(tier, visitor=vis)) or "未设"
             fallback = config.llm_model_display_id(
                 llm_client.get_fallback_model(tier, visitor=vis)) or "未设"
             rows.append([
@@ -3757,7 +3761,7 @@ def _llm_slot_keyboard(tier: str, r: str, kind: str,
     provider 为空：先列 IK / CPA / OP 分组（可选池只有一家时直接列模型）；
     provider 有值：只列该供应商的模型，标 ✅/❌ 是否已配密钥组。
     回调 lms:<tier>:<a|v>:<p|f>[:<provider>] 开分组；lmv:<tier>:<a|v>:<p|f>:<i> 写值，
-    i 仍是整个可选池的序号（i=x 表示清空回退），旧消息里的按钮照常可用。"""
+    i 仍是整个可选池的序号（i=x 表示清空回退 / 访客主模型留空），旧消息里的按钮照常可用。"""
     models = config.llm_tier_eligible_models(tier)
     cur = _llm_slot_current(tier, r, kind)
     groups = _llm_slot_groups(models)
@@ -3785,6 +3789,9 @@ def _llm_slot_keyboard(tier: str, r: str, kind: str,
     if kind == "f" and provider is None:
         rows.append([{"text": "🚫 不设回退",
                       "callback_data": f"lmv:{tier}:{r}:f:x"}])
+    elif kind == "p" and r == "v" and provider is None:
+        rows.append([{"text": "🚫 访客留空（不开放）",
+                      "callback_data": f"lmv:{tier}:v:p:x"}])
     if folded and provider is not None:
         rows.append([{"text": "⬅️ 返回分组",
                       "callback_data": f"lms:{tier}:{r}:{kind}"}])
@@ -3834,7 +3841,7 @@ def _handle_llm_model_callback(cb_id: str, data: str, chat_id: int,
     """处理模型槽位回调：
       lms:<tier>:<a|v>:<p|f>        打开该槽位的模型选择子菜单（按供应商分组）
       lms:<tier>:<a|v>:<p|f>:<prov> 展开某供应商（ikuncode / cpa / openrouter）的模型
-      lmv:<tier>:<a|v>:<p|f>:<i>    设为该档可选池第 i 个（i=x 清空回退）
+      lmv:<tier>:<a|v>:<p|f>:<i>    设为该档可选池第 i 个（i=x 清空回退 / 访客主模型留空）
       lmt:legacy                    一键把各槽位的回退模型切成主模型
       lmt:reset                     恢复 12 槽位默认
       lmt:<tier>:<idx>[:v]          旧面板按钮（已发出的消息还在，点了不能报错）
@@ -3884,7 +3891,7 @@ def _handle_llm_model_callback(cb_id: str, data: str, chat_id: int,
             return
         tier, r, kind, raw = parts[1], parts[2], parts[3], parts[4]
         visitor = r == "v"
-        if kind == "f" and raw == "x":
+        if raw == "x" and (kind == "f" or visitor):
             model = ""
         else:
             pool = config.llm_tier_eligible_models(tier)
@@ -3901,7 +3908,7 @@ def _handle_llm_model_callback(cb_id: str, data: str, chat_id: int,
         if not ok:
             answer_callback(cb_id, "切换失败（模型不在该档可选池）")
         elif not model:
-            answer_callback(cb_id, f"{label}·{role} 已清空回退")
+            answer_callback(cb_id, f"{label}·{role} 已清空{what}模型")
         elif llm_client.configured_count_for_model(model):
             answer_callback(cb_id, f"{label}·{role}·{what} → "
                                    f"{config.llm_model_display_id(model)}")
