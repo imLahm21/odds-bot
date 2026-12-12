@@ -50,20 +50,20 @@ from scripts import probe_llm_efforts                       # noqa: E402
 
 # OpenRouter 本地别名（-op），按授权组与追加顺序列出。
 _OP_GPT = ("gpt-6-astra-op", "gpt-6.1-sol-op", "gpt-6.1-terra-op",
-           "gpt-6-sol-op", "gpt-6-luna-op")
+           "gpt-6-sol-op", "gpt-6-luna-op", "gpt-6.3-astra-op")
 _OP_GEMINI = ("gemini-4-carbon-op", "gemini-4-argon-op", "gemini-4-hydrogen-op",
               "gemini-3.8-flash-op", "gemini-4-neon-op")
 _OP_CLAUDE = ("claude-fable-5-2-op", "claude-opus-5-5-op", "claude-sonnet-5-5-op",
               "claude-haiku-5-5-op")
 _OP_GROK = ("grok-4.7-op", "grok-4.6-op", "grok-4.5-op")
 _OP_MODELS = _OP_GPT + _OP_GEMINI + _OP_CLAUDE + _OP_GROK
-# 首批之后单独追加的 -op 模型（排在 CPA GPT-6.2 之后）
-_OP_LATE = ("gemini-4-neon-op",)
-_OP_FIRST_BATCH = tuple(m for m in _OP_MODELS if m not in _OP_LATE)
+# 首批之后单独追加的 -op 模型不参与首批菜单顺序。
+_OP_FIRST_BATCH = tuple(m for m in _OP_MODELS
+                        if m not in {"gemini-4-neon-op", "gpt-6.3-astra-op"})
 _OP_LIGHT = frozenset({"gpt-6-luna-op", "claude-haiku-5-5-op"})
 _OP_HEAVY = frozenset(_OP_MODELS) - _OP_LIGHT - {"grok-4.5-op"}
 _OP_BALANCED = (frozenset(_OP_MODELS) - _OP_LIGHT
-                - {"gpt-6-astra-op", "claude-fable-5-2-op", "claude-opus-5-5-op"})
+                - {"gpt-6-astra-op", "gpt-6.3-astra-op", "claude-fable-5-2-op", "claude-opus-5-5-op"})
 
 
 # 当前「恢复模型默认」的主模型方案（2026-12-06 按 Artificial Analysis 重定）：
@@ -233,6 +233,7 @@ class TestModelProfile(unittest.TestCase):
                 **{model: ("op_grok",) for model in _OP_GROK},
                 "gpt-6.2-sol-cpa": ("cpa_gpt",),
                 "gpt-6.2-astra-cpa": ("cpa_gpt",),
+                "gpt-6.3-astra-cpa": ("cpa_gpt",),
                 "gpt-6.2-sol": ("ik_gpt",),
                 "gpt-6.2-astra": ("ik_gpt",),
             })
@@ -280,6 +281,7 @@ class TestModelProfile(unittest.TestCase):
             "gpt-6-astra-cpa", "gpt-6.1-sol-cpa", "gpt-6.1-terra-cpa",
             "gemini-4-hydrogen-xhigh", "gemini-4-carbon", "gemini-4-hydrogen",
             *_OP_HEAVY, "gpt-6.2-sol-cpa", "gpt-6.2-astra-cpa", "gpt-6.2-sol", "gpt-6.2-astra",
+            "gpt-6.3-astra-cpa",
         })
         self.assertEqual(balanced, {*_OP_BALANCED, "gpt-5.6-terra", "deepseek-v4.1-flash",
                                     "gpt-6.1-sol-cpa", "gpt-6.1-terra-cpa", "gpt-6.2-sol-cpa",
@@ -317,15 +319,17 @@ class TestModelProfile(unittest.TestCase):
             "gemini-4-hydrogen-xhigh", "gemini-4-carbon", "gemini-4-hydrogen",
         )
         cpa_62 = ("gpt-6.2-sol-cpa", "gpt-6.2-astra-cpa")
+        neon = ("gemini-4-neon-op",)
         ik_62 = ("gpt-6.2-sol", "gpt-6.2-astra")
-        appended = new_models + _OP_FIRST_BATCH + cpa_62 + _OP_LATE + ik_62
+        astra_63 = ("gpt-6.3-astra-cpa", "gpt-6.3-astra-op")
+        appended = new_models + _OP_FIRST_BATCH + cpa_62 + neon + ik_62 + astra_63
         self.assertEqual(tuple(config.LLM_MODELS)[-len(appended):], appended)
         for tier, expected in (
             ("heavy", new_models + tuple(m for m in _OP_FIRST_BATCH if m in _OP_HEAVY)
-             + cpa_62 + _OP_LATE + ik_62),
+             + cpa_62 + neon + ik_62 + astra_63),
             ("balanced", new_models[1:4] + new_models[5:]
              + tuple(m for m in _OP_FIRST_BATCH if m in _OP_BALANCED)
-             + cpa_62[:1] + _OP_LATE + ik_62[:1]),
+             + cpa_62[:1] + neon + ik_62[:1]),
         ):
             self.assertEqual(tuple(config.llm_tier_eligible_models(tier))[-len(expected):],
                              expected)
@@ -720,7 +724,7 @@ class TestModelProfile(unittest.TestCase):
     def test_cpa_routes_and_payloads_use_exact_provider_model_names(self):
         expected = {
             "cpa_gpt": {"gpt-6-astra-cpa", "gpt-6.1-sol-cpa", "gpt-6.1-terra-cpa",
-                        "gpt-6.2-sol-cpa", "gpt-6.2-astra-cpa",
+                        "gpt-6.2-sol-cpa", "gpt-6.2-astra-cpa", "gpt-6.3-astra-cpa",
                         "gpt-5.6-luna", "gpt-6-luna"},
             "cpa_claude": {"claude-opus-5-5-high", "claude-sonnet-5-5-high"},
             "cpa_gemini": {"gemini-3.8-flash-high", "gemini-4-argon-high",
@@ -757,10 +761,11 @@ class TestModelProfile(unittest.TestCase):
         self.assertFalse(config.llm_model_registered("xhgj-v1-flash"))
         self.assertFalse(config.llm_model_registered("xhgj-v1-pro"))
 
-    def test_cpa_gpt_62_models_follow_cpa_probe(self):
-        """6.2 Sol 进重档 + 平衡档，6.2 Astra 只进重档；档位按 2026-11-17 CPA 探针。"""
+    def test_cpa_gpt_62_and_63_model_specs(self):
+        """6.2 Sol 进重档和平衡档，6.2 与 6.3 Astra 只进重档。"""
         cases = {"gpt-6.2-sol-cpa": ("gpt-6.2-sol", ("heavy", "balanced")),
-                 "gpt-6.2-astra-cpa": ("gpt-6.2-astra", ("heavy",))}
+                 "gpt-6.2-astra-cpa": ("gpt-6.2-astra", ("heavy",)),
+                 "gpt-6.3-astra-cpa": ("gpt-6.3-astra", ("heavy",))}
         for alias, (upstream, tiers) in cases.items():
             with self.subTest(alias=alias):
                 spec = config.LLM_MODELS[alias]
@@ -829,6 +834,8 @@ class TestModelProfile(unittest.TestCase):
         self.assertEqual(config.llm_upstream_model("claude-opus-5-5-op"),
                          "anthropic/claude-opus-5.5")
         self.assertEqual(config.llm_upstream_model("gpt-6.1-sol-op"), "openai/gpt-6.1-sol")
+        self.assertEqual(config.llm_upstream_model("gpt-6.3-astra-op"), "openai/gpt-6.3-astra")
+        self.assertEqual(config.FULL_CONSULT_MODEL_GRADES["gpt-6.3-astra-op"], "flagship")
 
     def test_openrouter_claude_marks_system_prompt_for_caching(self):
         """OpenRouter 上的 Claude 必须显式打缓存断点；其它组合保持纯字符串 system。"""
@@ -861,6 +868,7 @@ class TestModelProfile(unittest.TestCase):
             "gpt-6.1-terra-op": ("none", "low", "medium", "high", "xhigh", "max"),
             "gpt-6-sol-op": ("none", "low", "medium", "high", "xhigh", "max"),
             "gpt-6-luna-op": ("none", "low", "medium", "high", "xhigh", "max"),
+            "gpt-6.3-astra-op": ("low", "medium", "high", "xhigh", "max"),
             "gemini-4-carbon-op": ("low", "medium", "high"),
             "gemini-4-argon-op": ("low", "medium", "high"),
             "gemini-4-hydrogen-op": ("low", "medium", "high", "xhigh"),
@@ -882,8 +890,8 @@ class TestModelProfile(unittest.TestCase):
 
     def test_openrouter_aliases_inherit_base_budgets_and_identity(self):
         budgets = {"gpt-6.1-sol": 128000, "claude-opus-5-5": 96000,
-                   "grok-4.7-op": 50000}
-        warnings = {"gpt-6.1-sol": 700000, "claude-opus-5-5": 500000}
+                   "grok-4.7-op": 50000, "gpt-6.3-astra": 128000}
+        warnings = {"gpt-6.1-sol": 700000, "claude-opus-5-5": 500000, "gpt-6.3-astra": 700000}
         with (
             patch.object(config, "LLM_MAX_TOKENS", 32000),
             patch.object(config, "LLM_INPUT_WARN_TOKENS", 240000),
@@ -900,6 +908,11 @@ class TestModelProfile(unittest.TestCase):
             self.assertEqual(config.llm_max_tokens_for_model("claude-fable-5-2-op"), 32000)
             self.assertEqual(
                 config.llm_input_warn_tokens_for_model("claude-fable-5-2-op"), 240000)
+            for alias in ("gpt-6.3-astra-cpa", "gpt-6.3-astra-op"):
+                with self.subTest(alias=alias):
+                    self.assertEqual(config.llm_max_tokens_for_model(alias), 128000)
+                    self.assertEqual(config.llm_input_warn_tokens_for_model(alias), 700000)
+                    self.assertEqual(full_model_settings.model_identity(alias), "gpt-6.3-astra")
         for alias, base in (("gpt-6.1-sol-op", "gpt-6.1-sol"),
                             ("claude-opus-5-5-op", "claude-opus-5-5"),
                             ("gpt-6.1-sol-cpa", "gpt-6.1-sol")):

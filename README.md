@@ -110,6 +110,10 @@ scripts/                 # Maintenance, calibration and API/LLM probe tools; see
 
 When `TELEGRAM_BOT_TOKEN` is set, the daemon also runs a Telegram bot with inline-button controls:
 
+| `/fixtures` · Upcoming matches | `/llm` · Endpoint pool | `/status` · Enabled leagues and bookmakers |
+|:------------------------------:|:----------------------:|:------------------------------------------:|
+| [<img src="docs/screenshots/telegram-fixtures.png" width="260" alt="Upcoming matches with buttons to analyze a fixture">](docs/screenshots/telegram-fixtures.png) | [<img src="docs/screenshots/telegram-llm.png" width="260" alt="LLM key groups, models and endpoint health">](docs/screenshots/telegram-llm.png) | [<img src="docs/screenshots/telegram-status.png" width="260" alt="Enabled leagues and bookmakers">](docs/screenshots/telegram-status.png) |
+
 | Command | Purpose |
 |---------|---------|
 | `/fixtures` | Fixtures from 3 days ago to 3 days ahead (✅ started → `/review`, 🔵 upcoming → `/analyze`) |
@@ -151,7 +155,7 @@ each with a **primary + fallback** model: 12 slots, switchable live in `/llm`.
 
 | Tier | Used for | Pool (by provider) | Admin primary (fallback) | Visitor |
 |------|----------|--------------------|--------------------------|---------|
-| heavy | SOP projection (`/analyze` `/review` `/parlay`), lesson routing/archiving | IK 18, CPA 10, OpenRouter 14 | `gpt-6.2-astra-cpa` (`gemini-4-carbon-op`) | empty |
+| heavy | SOP projection (`/analyze` `/review` `/parlay`), lesson routing/archiving | IK 18, CPA 11, OpenRouter 15 | `gpt-6.2-astra-cpa` (`gemini-4-carbon-op`) | empty |
 | balanced | Fundamentals preview, SEO/explainer text, WeChat article, lesson distilling, parlay extraction | IK 14, CPA 7, OpenRouter 12 | `gpt-6.2-sol-cpa` (`gemini-4-hydrogen-op`) | empty |
 | light | In-play read (low effort, 30 s timeout) | IK `deepseek-v4.1-flash`; CPA `gpt-5.6-luna` `gpt-6-luna`; OpenRouter `gpt-6-luna-op` `claude-haiku-5-5-op` | `gpt-6-luna` (`deepseek-v4.1-flash`) | empty |
 
@@ -165,13 +169,15 @@ OpenRouter fallbacks need account credit; with no credit they fail with HTTP 402
 - IK (IKuncode): `ik_gpt` `ik_grok` `ik_deepseek` `ik_glm` `ik_gemini` `ik_claude`. Standard model names
   (`gpt-6.2-sol`, `claude-opus-5-5`, `gemini-4-carbon`, …) route only to IK.
 - CPA: `cpa_gpt` `cpa_claude` `cpa_gemini`. GPT uses local aliases `gpt-6-astra-cpa`, `gpt-6.1-sol-cpa`,
-  `gpt-6.1-terra-cpa`, `gpt-6.2-sol-cpa`, `gpt-6.2-astra-cpa` (the `-cpa` suffix is stripped upstream);
-  both Luna models use `cpa_gpt`. Claude/Gemini on CPA use the full IDs `claude-opus-5-5-high`,
+  `gpt-6.1-terra-cpa`, `gpt-6.2-sol-cpa`, `gpt-6.2-astra-cpa` and `gpt-6.3-astra-cpa`. The `-cpa` suffix
+  is stripped upstream. Both Luna models use `cpa_gpt`. Claude/Gemini on CPA use the full IDs `claude-opus-5-5-high`,
   `claude-sonnet-5-5-high`, `gemini-4-argon-high`, `gemini-3.8-flash-high` and `gemini-4-hydrogen-xhigh`.
 - OpenRouter: `op_gpt` `op_gemini` `op_claude` `op_grok`, base URL `https://openrouter.ai/api/v1`,
-  one key per group. Models are `<standard name>-op` aliases (17 in total, e.g. `claude-fable-5-2-op`,
-  `gemini-4-neon-op`) sent upstream as OpenRouter IDs; they inherit the standard name's token budgets.
+  one key per group. Models are `<standard name>-op` aliases (18 in total, e.g. `claude-fable-5-2-op`,
+  `gemini-4-neon-op` and `gpt-6.3-astra-op`). Requests use OpenRouter IDs such as `openai/gpt-6.3-astra`.
   Write the keys with `scripts/set_openrouter_keys.ps1` (hidden input, backups, atomic replace).
+
+Both GPT-6.3 Astra aliases are heavy-tier choices. They share the `gpt-6.3-astra` token settings in `.env`.
 
 In Telegram, IK standard names are displayed as `xxx-ikun` and the two CPA-only Luna models as
 `-cpa`; stored IDs, logs, `.env` keys and upstream names are unchanged.
@@ -264,11 +270,11 @@ LLM_ROUTE_ENDPOINTS=ik_gpt|<IK_GPT_KEY>|https://api.ikuncode.cc/v1|IK-GPT,ik_gro
 # Replace the CPA address and use a different key for each CPA and OpenRouter group.
 # Heavy-report output budget (reasoning + visible answer). Default: 32000.
 LLM_MAX_TOKENS=64000
-# Optional per-model overrides; register every new model ID here and below.
-# LLM_MODEL_MAX_TOKENS=gpt-6.2-sol:128000,gpt-6.2-astra:128000,claude-opus-5-5:128000,gemini-4-carbon:65536,gemini-4-neon-op:65536
+# Optional per-model overrides. Both GPT-6.3 Astra aliases inherit the base ID's settings.
+# LLM_MODEL_MAX_TOKENS=gpt-6.2-sol:128000,gpt-6.2-astra:128000,gpt-6.3-astra:128000,claude-opus-5-5:128000,gemini-4-carbon:65536,gemini-4-neon-op:65536
 # Warn-only estimated input threshold; requests are never truncated or blocked.
 LLM_INPUT_WARN_TOKENS=240000
-# LLM_MODEL_INPUT_WARN_TOKENS=gpt-6.2-sol:700000,gpt-6.2-astra:700000,claude-opus-5-5:700000,gemini-4-carbon:700000
+# LLM_MODEL_INPUT_WARN_TOKENS=gpt-6.2-sol:700000,gpt-6.2-astra:700000,gpt-6.3-astra:700000,claude-opus-5-5:700000,gemini-4-carbon:700000
 # Optional: per-group heavy concurrency and cache warm-up stagger (0 disables).
 # LLM_GROUP_MAX_CONCURRENT=cpa_gpt:3,cpa_gemini:3,cpa_claude:2
 # LLM_CACHE_WARMUP_SECONDS=25

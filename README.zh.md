@@ -99,6 +99,10 @@ scripts/             # 本地维护、校准和 API/LLM 探针工具；清单见
 
 配置了 `TELEGRAM_BOT_TOKEN` 时，守护进程会同时跑一个 TG bot，用内联按钮实时操控：
 
+| `/fixtures` · 未来赛程 | `/llm` · 端点池 | `/status` · 已启用的联赛和庄家 |
+|:---------------------:|:---------------:|:----------------------------:|
+| [<img src="docs/screenshots/telegram-fixtures.png" width="260" alt="未来赛程与一键精算按钮">](docs/screenshots/telegram-fixtures.png) | [<img src="docs/screenshots/telegram-llm.png" width="260" alt="LLM 密钥授权组、模型与端点状态">](docs/screenshots/telegram-llm.png) | [<img src="docs/screenshots/telegram-status.png" width="260" alt="当前启用的联赛和庄家">](docs/screenshots/telegram-status.png) |
+
 | 命令 | 作用 |
 |------|------|
 | `/fixtures` | 过去 3 天 ~ 未来 3 天赛程（✅已开赛可 `/review` / 🔵未来可 `/analyze`）|
@@ -154,7 +158,7 @@ LLM 精算按**档位**（而非写死模型名）路由，每档分管理员/�
 
 | 档位 | 用途 | 可选池（按供应商） | 管理员主模型（回退） | 访客 |
 |------|------|------------------|--------------------|------|
-| 重档 heavy | 主 SOP 精算（`/analyze` `/review` `/parlay`）、教训路由与归档 | IK 18 个、CPA 10 个、OpenRouter 14 个 | `gpt-6.2-astra-cpa`（`gemini-4-carbon-op`） | 留空 |
+| 重档 heavy | 主 SOP 精算（`/analyze` `/review` `/parlay`）、教训路由与归档 | IK 18 个、CPA 11 个、OpenRouter 15 个 | `gpt-6.2-astra-cpa`（`gemini-4-carbon-op`） | 留空 |
 | 平衡 balanced | 基本面预分析、SEO/科普段、公众号文章、教训提炼、串关抽取 | IK 14 个、CPA 7 个、OpenRouter 12 个 | `gpt-6.2-sol-cpa`（`gemini-4-hydrogen-op`） | 留空 |
 | 轻档 light | 走地实时研判（low 强度、30 秒超时） | IK `deepseek-v4.1-flash`；CPA `gpt-5.6-luna` `gpt-6-luna`；OpenRouter `gpt-6-luna-op` `claude-haiku-5-5-op` | `gpt-6-luna`（`deepseek-v4.1-flash`） | 留空 |
 
@@ -166,9 +170,10 @@ LLM 精算按**档位**（而非写死模型名）路由，每档分管理员/�
 
 **按用途分池**：`/llm` 面板的模型选择器只列目标档允许的模型。为保留现有 balanced
 默认/回退，`gpt-5.6-terra`、`deepseek-v4.1-flash` 与 `glm-5.3-flash` 同时开放给 heavy 和 balanced；light
-除 `deepseek-v4.1-flash`（走地回退，三档都开放）外严格隔离，不会把重档推理模型塞进走地 1min 循环。加新模型 / 调整分档只改 `bot/config.py` 的
-`LLM_MODELS`（改完需重启一次；之后面板内切换免重启）。新增模型同时在部署 `.env` 的
-`LLM_MODEL_MAX_TOKENS` 和 `LLM_MODEL_INPUT_WARN_TOKENS` 两个映射中登记；模型 ID 必须完全一致。
+除 `deepseek-v4.1-flash`（走地回退，三档都开放）外严格隔离，不会把重档推理模型塞进走地 1min 循环。
+在 `bot/config.py` 的 `LLM_MODELS` 登记新模型及档位，供应商别名还需在 `LLM_MODEL_GROUP_OVERRIDES` 登记授权组。
+在部署 `.env` 的 `LLM_MODEL_MAX_TOKENS` 和 `LLM_MODEL_INPUT_WARN_TOKENS` 中可用基础模型 ID 为多个别名统一配置。
+代码更新后重启进程加载模型清单，之后可在面板内免重启切换模型。
 输出预算是 reasoning token 与正文的合计上限，输入预警线只做提醒；显式传入的任务输出预算优先。
 
 **密钥按授权组隔离**：不同模型家族（GPT/Grok/DeepSeek/GLM/Gemini/Claude）通常需要不同的密钥——
@@ -180,7 +185,7 @@ LLM 精算按**档位**（而非写死模型名）路由，每档分管理员/�
 **CPA 接入**：供应商按模型名分离，一个模型名只属于一个授权组。两款 Luna 统一走 `cpa_gpt`，
 旧 `openai_gpt` 组已移除。GPT 的标准名（`gpt-6-astra`、`gpt-6.1-sol` 等）只走 IK；CPA 的 GPT
 用本地别名 `gpt-6-astra-cpa`、`gpt-6.1-sol-cpa`、`gpt-6.1-terra-cpa`、`gpt-6.2-sol-cpa`
-（heavy / balanced）、`gpt-6.2-astra-cpa`（仅 heavy），只走 `cpa_gpt`，请求时自动换回
+（heavy / balanced）、`gpt-6.2-astra-cpa` 和 `gpt-6.3-astra-cpa`（均仅 heavy），只走 `cpa_gpt`，请求时自动换回
 上游真实模型名（去掉 `-cpa`）；别名未单列 token 预算时沿用上游同名模型的配置。
 IK 也提供 GPT-6.2：标准名 `gpt-6.2-sol`（heavy / balanced）、`gpt-6.2-astra`（仅 heavy）只走 `ik_gpt`，
 强度与 CPA 别名相同（low~max），面板显示为 `-ikun`；两边共用 `.env` 里 `gpt-6.2-*` 的预算。
@@ -210,11 +215,13 @@ Claude / Gemini 按真实模型 ID 分开：标准名只走 IK（IK 的 Gemini 4
 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\set_openrouter_keys.ps1 -SshTarget ubuntu@<服务器IP> -SshPort <端口>`（仓库在 Google Drive 盘上时 RemoteSigned 会拒绝直接运行，`-ExecutionPolicy Bypass` 只对这一次进程生效、不改系统设置）。模型用本地别名「标准名 + `-op`」（如 `gpt-6.1-sol-op`、`claude-opus-5-5-op`），
 只走对应 `op_*` 组，请求时换成 OpenRouter 的 ID（如 `openai/gpt-6.1-sol`、`anthropic/claude-opus-5.5`）。
 别名未单列 token 预算/预警线时，沿用标准名（去掉 `-op`）的配置；全模型防自审也把它与 IK/CPA 同款视为同一模型。
-强度选项取自 OpenRouter 模型元数据 `reasoning.supported_efforts`（2026-11-15）。共 17 个：
-GPT-6 Astra / 6.1 Sol / 6.1 Terra / 6 Sol / 6 Luna，Gemini 4 Carbon / Argon / Hydrogen / Neon、3.8 Flash，
+强度选项取自 OpenRouter 模型元数据 `reasoning.supported_efforts`。共 18 个，涵盖
+GPT-6 Astra / 6.1 Sol / 6.1 Terra / 6 Sol / 6 Luna / 6.3 Astra，Gemini 4 Carbon / Argon / Hydrogen / Neon、3.8 Flash，
 Claude Fable 5.2 / Opus 5.5 / Sonnet 5.5 / Haiku 5.5，Grok 4.7 / 4.6 / 4.5。档位沿用标准名；
 Fable 5.2 仅重档，Haiku 5.5 与 GPT-6 Luna 仅轻档。Gemini 4 Neon（`gemini-4-neon-op`，2026-11-22 追加）
 只有 OpenRouter 提供，开放重档和平衡档，强度 low~xhigh。
+
+`gpt-6.3-astra-op` 仅开放重档，发送 `openai/gpt-6.3-astra`。它与 CPA 别名共用 `.env` 中 `gpt-6.3-astra` 的 token 预算和预警线。
 
 **面板显示名**：TG 的 `/llm` 面板、全模型配置和密钥组测试里，IK 标准名显示为 `xxx-ikun`
 （如 `gemini-3.8-flash-ikun`），CPA 独有的两款 Luna 显示为 `gpt-6-luna-cpa` / `gpt-5.6-luna-cpa`。
@@ -479,11 +486,11 @@ LLM_ROUTE_ENDPOINTS=ik_gpt|<IK_GPT_KEY>|https://api.ikuncode.cc/v1|IK-GPT,ik_gro
 # 重档报告输出预算（推理 token + 可见正文），不写时默认 32000。
 LLM_MAX_TOKENS=64000
 # 可选：按模型覆盖；没有列出的模型继续使用 LLM_MAX_TOKENS。
-# LLM_MODEL_MAX_TOKENS=gpt-6.1-sol:128000,glm-5.3-flash:131072,claude-opus-5-5:128000,claude-sonnet-5-5:128000,claude-opus-5-5-high:128000,claude-sonnet-5-5-high:128000,gemini-4-argon-high:65536,gemini-3.8-flash-high:65536
+# LLM_MODEL_MAX_TOKENS=gpt-6.1-sol:128000,gpt-6.3-astra:128000,glm-5.3-flash:131072,claude-opus-5-5:128000,claude-sonnet-5-5:128000,claude-opus-5-5-high:128000,claude-sonnet-5-5-high:128000,gemini-4-argon-high:65536,gemini-3.8-flash-high:65536
 # 输入 token 估算预警线；仅提醒和记录，绝不截断、压缩或阻止请求。
 LLM_INPUT_WARN_TOKENS=240000
 # 可选：按模型设置预警线。
-# LLM_MODEL_INPUT_WARN_TOKENS=gpt-6.1-sol:700000,glm-5.3-flash:700000,claude-opus-5-5:700000,claude-sonnet-5-5:700000,claude-opus-5-5-high:700000,claude-sonnet-5-5-high:700000,gemini-4-argon-high:700000,gemini-3.8-flash-high:700000
+# LLM_MODEL_INPUT_WARN_TOKENS=gpt-6.1-sol:700000,gpt-6.3-astra:700000,glm-5.3-flash:700000,claude-opus-5-5:700000,claude-sonnet-5-5:700000,claude-opus-5-5-high:700000,claude-sonnet-5-5-high:700000,gemini-4-argon-high:700000,gemini-3.8-flash-high:700000
 # 可选：重档/全模型按授权组的并发上限，与缓存预热错峰秒数（0 关闭）。
 # LLM_GROUP_MAX_CONCURRENT=cpa_gpt:3,cpa_gemini:3,cpa_claude:2
 # LLM_CACHE_WARMUP_SECONDS=25

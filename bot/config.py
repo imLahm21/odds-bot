@@ -515,6 +515,8 @@ _EFFORT_OPENAI_61_SOL = ("low", "medium", "high", "xhigh", "max")
 # 2026-12-07 IK 三条 GPT 端点：除 ultra 外全部 200（含 none/minimal），HTTP 200 不代表真被执行，
 # IK 同样只开放上游列出的这五档。
 _EFFORT_OPENAI_62 =("low", "medium", "high", "xhigh", "max")
+# GPT-6.3 Astra 按 OpenAI 模型文档登记固定推理强度。
+_EFFORT_OPENAI_63 = ("low", "medium", "high", "xhigh", "max")
 _EFFORT_OPENAI_TERRA = ("none", "low", "medium", "high", "xhigh", "max")
 # Luna max 在当前 OpenAI 端点实测返回 400，但按管理员明确要求保留。
 _EFFORT_OPENAI_LUNA = ("none", "low", "medium", "high", "xhigh", "max")
@@ -732,6 +734,14 @@ LLM_MODELS: dict[str, dict] = {
                     "efforts": _EFFORT_OPENAI_62},
     "gpt-6.2-astra": {"label": "IK · GPT-6.2 Astra", "tiers": ("heavy",),
                       "efforts": _EFFORT_OPENAI_62},
+    "gpt-6.3-astra-cpa": {
+        "label": "CPA · GPT-6.3 Astra", "tiers": ("heavy",),
+        "efforts": _EFFORT_OPENAI_63, "upstream": "gpt-6.3-astra",
+    },
+    "gpt-6.3-astra-op": {
+        "label": "OP · GPT-6.3 Astra", "tiers": ("heavy",), "efforts": _EFFORT_OR_LOW_MAX,
+        "upstream": "openai/gpt-6.3-astra", "base": "gpt-6.3-astra",
+    },
 }
 
 
@@ -899,6 +909,7 @@ LLM_MODEL_GROUP_OVERRIDES: dict[str, tuple[str, ...]] = {
     "gpt-6.1-terra-cpa": ("cpa_gpt",),
     "gpt-6.2-sol-cpa": ("cpa_gpt",),
     "gpt-6.2-astra-cpa": ("cpa_gpt",),
+    "gpt-6.3-astra-cpa": ("cpa_gpt",),
     "gpt-5.6-luna": ("cpa_gpt",),
     "gpt-6-luna": ("cpa_gpt",),
     "claude-opus-5-5-high": ("cpa_claude",),
@@ -912,6 +923,7 @@ LLM_MODEL_GROUP_OVERRIDES: dict[str, tuple[str, ...]] = {
     "gpt-6.1-terra-op": ("op_gpt",),
     "gpt-6-sol-op": ("op_gpt",),
     "gpt-6-luna-op": ("op_gpt",),
+    "gpt-6.3-astra-op": ("op_gpt",),
     "gemini-4-carbon-op": ("op_gemini",),
     "gemini-4-argon-op": ("op_gemini",),
     "gemini-4-hydrogen-op": ("op_gemini",),
@@ -1092,6 +1104,7 @@ FULL_CONSULT_MODEL_GRADES: dict[str, str] = {
     "gpt-6.1-sol-cpa": "flagship",
     "gpt-6.2-sol-cpa": "flagship",
     "gpt-6.2-astra-cpa": "flagship",
+    "gpt-6.3-astra-cpa": "flagship",
     "gpt-6.2-sol": "flagship",
     "gpt-6.2-astra": "flagship",
     "gpt-5.6-sol": "flagship",
@@ -1118,6 +1131,7 @@ FULL_CONSULT_MODEL_GRADES: dict[str, str] = {
     "gemini-3.8-flash-high": "specialized_fast",
     # OpenRouter -op 别名沿用标准名的等级；Fable 归旗舰，Haiku 归快速。
     "gpt-6-astra-op": "flagship",
+    "gpt-6.3-astra-op": "flagship",
     "gpt-6.1-sol-op": "flagship",
     "gpt-6-sol-op": "flagship",
     "gemini-4-carbon-op": "flagship",
