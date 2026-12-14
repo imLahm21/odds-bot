@@ -553,10 +553,17 @@ class TestFormSnapshot(_Case):
             "home_team_id, away_team_id, commence_utc) VALUES (?,?,?,?,?,?,?,?)",
             [(i, 39, 2026, "H", "A", tid, None, KICKOFF) for i, tid in enumerate(ALL_TEAMS)])
         standings = {"response": [{"league": {"standings": _league_table()}}]}
-        with (patch.object(db, "get_fixture_meta", return_value=EPL_META),
-              patch.object(fundamentals.api_client, "api_get",
-                           side_effect=_dispatch({"/standings": standings}))):
-            text, flags = fundamentals.build_fundamentals_ex(conn, 1557428, now=NOW)
+
+        def build(overrides):
+            with (patch.object(db, "get_fixture_meta", return_value=EPL_META),
+                  patch.object(fundamentals.api_client, "api_get",
+                               side_effect=_dispatch(overrides))):
+                return fundamentals.build_fundamentals_ex(conn, 1557428, now=NOW)
+        # 录制的 Brentford 赛季统计与这张合成表主场数字冲突：模型输入不混用两表
+        _, conflict = build({"/standings": standings})
+        self.assertEqual((conflict["form_snapshot"], conflict["form_status"]),
+                         (None, "source_conflict"))
+        text, flags = build({"/standings": standings, "/teams/statistics": {"response": {}}})
         self.assertEqual(flags["form_status"], "ok")
         self.assertEqual(flags["form_snapshot"]["captured_utc"], "2026-10-17T13:30:00.000000Z")
         block = text.split("【积分榜（完整排名", 1)[1].split("\n【", 1)[0]
@@ -831,6 +838,60 @@ class TestLineupsAndRotation(_Case):
         self.assertEqual(flags["blocks"]["lineups"]["status"], "empty")
         self.assertIn("截至采集时未返回首发", text)
         self.assertNotIn("尚未公布首发", text)
+
+
+class TestSeasonStats(_Case):
+    """F08：同一份 /teams/statistics 的分项场均、比率与积分榜核对。"""
+
+    def test_recorded_numbers(self):
+        s = fundamentals.season_stats_summary(_load("stats_brentford.json")["response"])
+        home, away, total = s["home"], s["away"], s["total"]
+        self.assertEqual((home["played"], home["gf"], home["ga"]), (4, 9, 3))
+        self.assertAlmostEqual(home["gf_pg"], 2.25)
+        self.assertAlmostEqual(home["ga_pg"], 0.75)
+        self.assertAlmostEqual(home["cs_rate"], 0.5)          # 录制样本主场零封 2 次
+        self.assertAlmostEqual(away["gf_pg"], 1.0)
+        self.assertAlmostEqual(away["ga_pg"], 1.4)
+        self.assertAlmostEqual(away["fts_rate"], 0.4)
+        self.assertAlmostEqual(total["gf_pg"], 14 / 9)
+        self.assertAlmostEqual(total["ga_pg"], 10 / 9)
+        self.assertAlmostEqual(home["ppg"], 2.5)
+        self.assertEqual(total["summed"], [])
+
+    def test_missing_fields_are_not_zero_and_totals_can_be_summed(self):
+        stats = _load("stats_brentford.json")["response"]
+        del stats["fixtures"]["loses"]
+        del stats["fixtures"]["played"]["total"]
+        del stats["goals"]["for"]["total"]["total"]
+        s = fundamentals.season_stats_summary(stats)
+        self.assertIsNone(s["home"]["l"])
+        self.assertEqual((s["total"]["played"], s["total"]["gf"]), (9, 14))
+        self.assertEqual(s["total"]["summed"], ["played", "gf"])
+        text = fundamentals._team_stats_text(stats, "Brentford", s)
+        self.assertIn("主场 4场 3胜1平未提供负 进9失3｜场均进 2.25 失 0.75", text)
+        self.assertIn("合计 9场", text)
+        self.assertIn("（由主客汇总）", text)
+        self.assertNotIn("0负", text)
+
+    def test_build_shows_rates_and_checks_standings(self):
+        text, flags = _build(EPL_META)
+        block = text.split("【赛季统计（", 1)[1].split("\n【", 1)[0]
+        self.assertIn("主场 4场 3胜1平0负 进9失3｜场均进 2.25 失 0.75｜胜率 75%｜场均积分 2.50"
+                      "｜零封 2/4（50%）｜未进球 0/4（0%）", block)
+        self.assertIn("客场 5场 1胜2平2负 进5失7｜场均进 1.00 失 1.40", block)
+        self.assertIn("未进球 2/5（40%）", block)
+        self.assertIn("与积分榜主客场次、进失球一致", block)
+        # 近况里同赛事的主场：2-1、0-1、1-0 → 3 场进 3 失 2
+        self.assertIn("近况同赛事主场 3 场场均进 1.00 失 0.67（较赛季主场 -1.25 / -0.08）", block)
+        self.assertEqual(flags["blocks"]["stats"]["home"]["check"], "consistent")
+
+    def test_conflict_with_standings_is_flagged(self):
+        stats = _load("stats_brentford.json")
+        stats["response"]["goals"]["for"]["total"]["home"] = 10
+        text, flags = _build(EPL_META, {("/teams/statistics", None, HOME_ID): stats})
+        self.assertIn("与积分榜不一致，待核实（两表分列，不混用）：主场 统计 4场进10失3 / "
+                      "积分榜 4场进9失3", text)
+        self.assertEqual(flags["blocks"]["stats"]["home"]["check"], "conflict")
 
 
 def _at(hh, mm, ss=0):

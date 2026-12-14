@@ -976,25 +976,121 @@ def _fetch_team_stats(team_id: int, league_id: int,
     return resp, BlockStatus("ok", None, 1)
 
 
-def _team_stats_text(stats: dict, label: str) -> str:
+_STAT_SIDES = (("home", "主场"), ("away", "客场"), ("total", "合计"))
+
+
+def season_stats_summary(stats: dict) -> dict:
+    """/teams/statistics 的分项汇总（未格式化数值，便于验算）。
+
+    每个分项（home / away / total）给出场数、胜平负、进失球、场均进失球、胜率、场均积分、
+    零封与未进球的次数和比率。缺字段记 None（不当 0）；合计缺失而主客两侧都有时
+    由主客相加并记 summed。比率只除同一分项的场数，0 场为 None（暂无样本）。"""
     fx = stats.get("fixtures") or {}
     goals = stats.get("goals") or {}
+    sources = {
+        "played": fx.get("played"), "w": fx.get("wins"), "d": fx.get("draws"),
+        "l": fx.get("loses"),
+        "gf": (goals.get("for") or {}).get("total"),
+        "ga": (goals.get("against") or {}).get("total"),
+        "cs": stats.get("clean_sheet"), "fts": stats.get("failed_to_score"),
+    }
 
-    def g(path: dict, side: str):
-        return ((path.get("total") or {}).get(side)) if isinstance(path, dict) else None
+    def pick(src, side):
+        value = (src or {}).get(side) if isinstance(src, dict) else None
+        return value if isinstance(value, int) else None
 
-    def side(s: str) -> str:
-        played = (fx.get("played") or {}).get(s)
-        return (f"{played}场 {(fx.get('wins') or {}).get(s)}胜{(fx.get('draws') or {}).get(s)}平"
-                f"{(fx.get('loses') or {}).get(s)}负 进{g(goals.get('for') or {}, s)}"
-                f"失{g(goals.get('against') or {}, s)}")
+    out: dict = {}
+    for side, _ in _STAT_SIDES:
+        row, summed = {}, []
+        for key, src in sources.items():
+            value = pick(src, side)
+            if value is None and side == "total":
+                parts = [pick(src, "home"), pick(src, "away")]
+                if all(p is not None for p in parts):
+                    value = sum(parts)
+                    summed.append(key)
+            row[key] = value
+        played = row["played"]
 
-    cs = stats.get("clean_sheet") or {}
-    fts = stats.get("failed_to_score") or {}
-    form = stats.get("form") or "—"
-    return (f"  {label}：form {form[-10:]}；主场 {side('home')}；客场 {side('away')}；"
-            f"零封 {cs.get('total')}（主{cs.get('home')}/客{cs.get('away')}）；"
-            f"未进球 {fts.get('total')}（主{fts.get('home')}/客{fts.get('away')}）")
+        def rate(num):
+            return num / played if played and num is not None else None
+        row.update(gf_pg=rate(row["gf"]), ga_pg=rate(row["ga"]), win_rate=rate(row["w"]),
+                   ppg=rate(3 * row["w"] + row["d"]
+                            if row["w"] is not None and row["d"] is not None else None),
+                   cs_rate=rate(row["cs"]), fts_rate=rate(row["fts"]), summed=summed)
+        out[side] = row
+    return out
+
+
+def _num(value, fmt="{}") -> str:
+    return "未提供" if value is None else fmt.format(value)
+
+
+def _ratio(count, played, rate) -> str:
+    if not played:
+        return "暂无样本"
+    return f"{_num(count)}/{played}" + ("" if rate is None else f"（{rate:.0%}）")
+
+
+def _stats_side_text(row: dict) -> str:
+    if not row["played"]:
+        return "暂无样本" if row["played"] == 0 else "场数未提供"
+    note = "（由主客汇总）" if row["summed"] else ""
+    return (f"{row['played']}场 {_num(row['w'])}胜{_num(row['d'])}平{_num(row['l'])}负 "
+            f"进{_num(row['gf'])}失{_num(row['ga'])}｜场均进 {_num(row['gf_pg'], '{:.2f}')} "
+            f"失 {_num(row['ga_pg'], '{:.2f}')}｜胜率 {_num(row['win_rate'], '{:.0%}')}｜"
+            f"场均积分 {_num(row['ppg'], '{:.2f}')}｜零封 {_ratio(row['cs'], row['played'], row['cs_rate'])}"
+            f"｜未进球 {_ratio(row['fts'], row['played'], row['fts_rate'])}{note}")
+
+
+def stats_vs_standings(summary: dict, row: dict | None) -> dict:
+    """赛季统计与积分榜同一球队的场次、进失球核对：consistent / conflict / no_standings。
+    冲突时两边分列、标待核实，不混用。"""
+    if not row:
+        return {"status": "no_standings", "sides": []}
+    conflicts = []
+    for side in ("home", "away"):
+        part = _venue_numbers(row.get(side))
+        mine = summary[side]
+        if part is None or None in (mine["played"], mine["gf"], mine["ga"]):
+            continue
+        theirs = (part["played"], part["gf"], part["ga"])
+        if (mine["played"], mine["gf"], mine["ga"]) != theirs:
+            conflicts.append({"side": side, "stats": [mine["played"], mine["gf"], mine["ga"]],
+                              "standings": list(theirs)})
+    return {"status": "conflict" if conflicts else "consistent", "sides": conflicts}
+
+
+def _recent_vs_season(recent: list | None, team_id: int, venue: str, league_id: int | None,
+                      summary: dict) -> str:
+    """近况与赛季的差值：只在同场地、同赛事范围内直接相减，跨赛事不比较。"""
+    same = [m for m in recent or [] if (m.get("league") or {}).get("id") == league_id]
+    rec = team_record(same, team_id, venue)
+    season = summary[venue]
+    if not rec["played"] or season["gf_pg"] is None or season["ga_pg"] is None:
+        return ""
+    gf, ga = rec["gf"] / rec["played"], rec["ga"] / rec["played"]
+    label = "主场" if venue == "home" else "客场"
+    return (f"；近况同赛事{label} {rec['played']} 场场均进 {gf:.2f} 失 {ga:.2f}"
+            f"（较赛季{label} {gf - season['gf_pg']:+.2f} / {ga - season['ga_pg']:+.2f}）")
+
+
+def _team_stats_text(stats: dict, label: str, summary: dict | None = None,
+                     check: dict | None = None, recent_note: str = "") -> str:
+    summary = summary or season_stats_summary(stats)
+    form = stats.get("form")
+    lines = [f"  {label}：form {form[-10:] if form else '未提供'}"
+             f"（/teams/statistics 原顺序，末 10 位）{recent_note}"]
+    lines += [f"    {name} {_stats_side_text(summary[side])}" for side, name in _STAT_SIDES]
+    if check and check["status"] == "conflict":
+        diffs = "；".join(
+            f"{'主场' if c['side'] == 'home' else '客场'} 统计 {c['stats'][0]}场进{c['stats'][1]}"
+            f"失{c['stats'][2]} / 积分榜 {c['standings'][0]}场进{c['standings'][1]}"
+            f"失{c['standings'][2]}" for c in check["sides"])
+        lines.append(f"    与积分榜不一致，待核实（两表分列，不混用）：{diffs}")
+    elif check and check["status"] == "consistent":
+        lines.append("    与积分榜主客场次、进失球一致")
+    return "\n".join(lines)
 
 
 def _fetch_lineups(fixture_id: int) -> tuple[list, BlockStatus]:
@@ -1756,14 +1852,23 @@ def build_fundamentals_ex(conn, fixture_id: int, now=None, *,
         parts.append("【积分榜】接口成功，无数据（国家队赛事/杯赛通常无积分榜）"
                      + ("（联赛覆盖未确认）" if coverage["standings"] == "unknown" else ""))
     stats_lines = []
-    for stats, st, label in ((home_stats, home_stats_st, home),
-                             (away_stats, away_stats_st, away)):
+    for stats, st, label, tid, venue in ((home_stats, home_stats_st, home, home_id, "home"),
+                                         (away_stats, away_stats_st, away, away_id, "away")):
         if st.status == "ok":
-            stats_lines.append(_team_stats_text(stats, label))
+            summary = season_stats_summary(stats)
+            check = stats_vs_standings(summary, standings_rows.get(tid))
+            blocks["stats"]["home" if tid == home_id else "away"]["check"] = check["status"]
+            recent = home_recent if tid == home_id else away_recent
+            stats_lines.append(_team_stats_text(
+                stats, label, summary, check,
+                _recent_vs_season(recent, tid, venue, league_id, summary)))
         elif st.status == "empty":
             stats_lines.append(f"  {label}：接口成功，无本赛季统计")
     if stats_lines:
-        parts.append(f"【赛季统计（{league_name} {season}）】\n" + "\n".join(stats_lines))
+        stamp = requested.get(f"{home} 赛季统计") or requested.get(f"{away} 赛季统计")
+        stand = requested.get("积分榜")
+        parts.append(f"【赛季统计（{league_name} {season}；统计采集 {stamp or '—'}，"
+                     f"积分榜采集 {stand or '—'}）】\n" + "\n".join(stats_lines))
     if injuries["status"] == "ok":
         parts.append(_injuries_text(injuries_by_team, home_id, away_id, home, away,
                                     previous_xi, lineup_map))
@@ -1791,6 +1896,12 @@ def build_fundamentals_ex(conn, fixture_id: int, now=None, *,
         tables, fixture_id=fixture_id, league_id=league_id, league_name=league_name,
         season=season, home_id=home_id, away_id=away_id,
         captured_utc=db.snapshot_time(captured), expected_team_ids=expected_teams)
+    # 赛季统计与积分榜在模型所用场地（主队主场 / 客队客场）冲突时，F0 不混用两表
+    for tid, venue, stats in ((home_id, "home", home_stats), (away_id, "away", away_stats)):
+        if flags["form_status"] == "ok" and stats:
+            check = stats_vs_standings(season_stats_summary(stats), standings_rows.get(tid))
+            if any(c["side"] == venue for c in check["sides"]):
+                flags["form_snapshot"], flags["form_status"] = None, "source_conflict"
     flags["snapshot"] = {"status": "preview", "id": None}
     if purpose in _SNAPSHOT_PURPOSES:
         if kickoff is None:
