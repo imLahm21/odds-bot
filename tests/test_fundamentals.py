@@ -44,22 +44,38 @@ def _dispatch(overrides: dict | None = None):
             "next" if "next" in params else None)
         team = params.get("team")
         key = (endpoint, mode, team)
+        exact = key                      # overrides 也可按 (endpoint, mode, team) 精确覆盖单队
         if key not in recorded:
             key = (endpoint, None, team) if (endpoint, None, team) in recorded else (endpoint, None, None)
-        value = overrides.get(endpoint, recorded.get(key, {"response": []}))
+        if exact in overrides:
+            value = overrides[exact]
+        else:
+            value = overrides.get(endpoint, recorded.get(key, {"response": []}))
         if isinstance(value, Exception):
             raise value
         return value
     return fake
 
 
-def _build(meta, overrides=None, now=None):
+# 默认采集时刻放在开球前 30 分钟（赛前路径）；不要用开球后的时刻，F03 起那会走历史回放
+NOW = datetime(2026, 10, 17, 13, 30, tzinfo=timezone.utc)
+
+
+def _build(meta, overrides=None, now=None, reply=None):
     with (
         patch.object(db, "get_fixture_meta", return_value=meta),
-        patch.object(fundamentals.api_client, "api_get", side_effect=_dispatch(overrides)),
+        patch.object(fundamentals.api_client, "api_get",
+                     side_effect=reply or _dispatch(overrides)),
     ):
-        return fundamentals.build_fundamentals_ex(
-            None, 1557428, now=now or datetime(2026, 11, 11, tzinfo=timezone.utc))
+        return fundamentals.build_fundamentals_ex(None, 1557428, now=now or NOW)
+
+
+def _facts(text: str) -> str:
+    return text.split("【事实表】", 1)[1].split("\n【", 1)[0]
+
+
+def _missing_line(text: str) -> str:
+    return next((l for l in text.splitlines() if l.startswith("基本面缺块：")), "")
 
 
 EPL_META = (1557428, 39, "Premier League", 2026, "Brentford", "Liverpool",
@@ -117,16 +133,139 @@ class TestBlockIsolation(unittest.TestCase):
         self.assertTrue(flags["has_h2h"])
         self.assertIn("【伤停】", text)
         self.assertIn("积分榜", flags["missing"])
-        self.assertIn("基本面缺块：积分榜", text)
+        self.assertIn("积分榜", _missing_line(text))
+        self.assertEqual(flags["blocks"]["standings"],
+                         {"status": "error", "reason": "exception:RuntimeError", "count": None})
+
+    def test_injuries_none_is_request_failure(self):
+        text, flags = _build(EPL_META, {"/injuries": None})
+        inj = flags["blocks"]["injuries"]
+        self.assertEqual((inj["status"], inj["reason"], inj["count"]),
+                         ("error", "request_failed", None))
+        self.assertFalse(flags["has_injuries"])
+        self.assertIn("伤停", flags["missing"])
+        self.assertIn("【伤停】拉取失败（请求失败）", text)
+        self.assertIn("伤停：拉取失败（请求失败）", _facts(text))
+        self.assertNotIn("0 人", text)
+        self.assertNotIn("健康", text)
+        self.assertNotIn("【伤停】（", text)
+
+    def test_injuries_empty_is_success_without_records(self):
+        text, flags = _build(EPL_META, {"/injuries": {"response": []}})
+        inj = flags["blocks"]["injuries"]
+        self.assertEqual((inj["status"], inj["reason"], inj["count"], inj["coverage"]),
+                         ("empty", "empty_response", 0, "unknown"))
+        # F02 接入联赛覆盖前，覆盖未知 + 空列表不能当作伤停齐全
+        self.assertFalse(flags["has_injuries"])
+        self.assertIn("伤停：接口成功，无记录", _facts(text))
+        self.assertIn("健康情况未知", text)
+        self.assertNotIn("【伤停】拉取失败", text)
+        self.assertNotIn("0 人", text)
+
+    def test_empty_injuries_complete_only_when_coverage_confirmed(self):
+        empty = fundamentals.BlockStatus("empty", "empty_response", 0, 0)
+        block, by_team, complete = fundamentals._injury_block(
+            [], empty, HOME_ID, AWAY_ID, coverage=True)
+        self.assertTrue(complete)
+        self.assertEqual((block["status"], block["coverage"]), ("empty", "true"))
+        self.assertEqual(by_team, {HOME_ID: [], AWAY_ID: []})
+        _, _, unknown = fundamentals._injury_block([], empty, HOME_ID, AWAY_ID)
+        self.assertFalse(unknown)
+
+    def test_injuries_of_another_fixture_are_an_error(self):
+        foreign = {"response": [{"fixture": {"id": 999}, "team": {"id": HOME_ID},
+                                 "player": {"name": "Other"}}]}
+        text, flags = _build(EPL_META, {"/injuries": foreign})
+        self.assertEqual(flags["blocks"]["injuries"]["reason"], "foreign_fixture")
+        self.assertFalse(flags["has_injuries"])
+        self.assertNotIn("Other", text)
+
+    def test_one_side_recent_failure_keeps_the_other_side(self):
+        text, flags = _build(EPL_META, {("/fixtures", "last", AWAY_ID): None})
+        form = flags["blocks"]["form"]
+        self.assertEqual(form["status"], "partial")
+        self.assertEqual(form["home"]["status"], "ok")
+        self.assertEqual((form["away"]["status"], form["away"]["reason"], form["away"]["count"]),
+                         ("error", "request_failed", None))
+        self.assertFalse(flags["has_form"])
+        self.assertIn("近况", flags["missing"])
+        facts = _facts(text)
+        self.assertIn("主队 Brentford 近5场 3胜1平1负 进8失4", facts)
+        self.assertIn("客队 Liverpool 近况：未获得（请求失败）", facts)
+        self.assertIn("客队 未获得", facts)            # 休息天数不得写成 0
+        self.assertNotIn("近0场", text)
+        self.assertIn("\n【近况可用侧】主\n", text)
+        # 完整度为 False，但已有主队近况仍应加载近况规则
+        self.assertEqual(analyzer.fund_has(text), (True, True))
+
+    def test_both_schedules_failing_is_one_missing_block(self):
+        text, flags = _build(EPL_META, {("/fixtures", "next", HOME_ID): None,
+                                        ("/fixtures", "next", AWAY_ID): None})
+        self.assertEqual(flags["blocks"]["schedule"]["status"], "error")
+        self.assertFalse(flags["has_schedule"])
+        self.assertEqual(flags["missing"].count("赛程"), 1)
+        self.assertIn("本场扣 3 分", _missing_line(text))
+        self.assertIn("未来 14 天赛程：主队 拉取失败（请求失败） / 客队 拉取失败（请求失败）",
+                      _facts(text))
+        self.assertNotIn("0 场", text)
+
+    def test_standings_matching_only_home_is_partial(self):
+        table = _load("standings_epl.json")
+        rows = table["response"][0]["league"]["standings"][0]
+        table["response"][0]["league"]["standings"][0] = [
+            r for r in rows if r["team"]["id"] != AWAY_ID]
+        text, flags = _build(EPL_META, {"/standings": table})
+        st = flags["blocks"]["standings"]
+        self.assertEqual((st["status"], st["away"]["status"], st["away"]["reason"]),
+                         ("partial", "empty", "not_found"))
+        self.assertFalse(flags["has_standings"])
+        self.assertIn("积分榜：主队 第8 积15 / 客队 未找到，不计算积分差", _facts(text))
+        self.assertNotIn("差 +", text)
+        self.assertNotIn("差 -", text)
+
+    def test_all_requests_returning_none(self):
+        text, flags = _build(EPL_META, reply=lambda *a, **k: None)
+        self.assertEqual(flags["missing"], ["近况", "交锋", "赛程", "积分榜", "伤停"])
+        for key in ("form", "h2h", "schedule", "standings", "injuries"):
+            self.assertEqual(flags["blocks"][key]["status"], "error", key)
+            self.assertIsNone(flags["blocks"][key]["count"], key)
+        self.assertIn("本场扣 15 分", _missing_line(text))
+        self.assertIn("【积分榜】拉取失败（请求失败）", text)
+        self.assertNotIn("近0场", text)
+        self.assertNotIn("0 人", text)
+        self.assertNotIn("Player A", text)
 
 
 class TestFlagsAndFacts(unittest.TestCase):
     def test_flag_line_round_trips(self):
         text, flags = _build(EPL_META)
         parsed = fundamentals.parse_flags(text)
-        self.assertEqual({k: parsed[k] for k in flags if k != "missing"},
-                         {k: flags[k] for k in flags if k != "missing"})
+        keys = [key for key, _ in fundamentals._BLOCK_KEYS] + ["missing"]
+        self.assertEqual({k: parsed[k] for k in keys}, {k: flags[k] for k in keys})
         self.assertEqual(analyzer.fund_has(text), (True, True))
+
+    def test_blocks_keep_counts_before_and_after_filtering(self):
+        _, flags = _build(EPL_META)
+        blocks = flags["blocks"]
+        # 近况：接口 8 行，开球前已完场 5 场
+        self.assertEqual(blocks["form"]["home"],
+                         {"status": "ok", "reason": None, "count": 5, "raw_count": 8})
+        self.assertEqual(blocks["h2h"], {"status": "ok", "reason": None, "count": 3, "raw_count": 4})
+        # 主队赛程只列到窗口内，客队成功返回空列表：都不能确认未来 14 天
+        self.assertEqual(blocks["schedule"]["home"],
+                         {"status": "partial", "reason": "window_unconfirmed", "count": 2,
+                          "raw_count": 3})
+        self.assertEqual(blocks["schedule"]["away"],
+                         {"status": "empty", "reason": "empty_response", "count": 0, "raw_count": 0})
+        self.assertFalse(flags["has_schedule"])
+        self.assertEqual((blocks["stats"]["home"]["status"], blocks["stats"]["away"]["status"]),
+                         ("ok", "empty"))
+        self.assertEqual(blocks["lineups"]["status"], "empty")
+
+    def test_schedule_window_wording(self):
+        text, _ = _build(EPL_META)
+        self.assertIn("未来 14 天赛程：主队 已知至少 2 场，窗口覆盖未确认（其中其他赛事 1 场）"
+                      " / 客队 没有可核对的后续赛程", _facts(text))
 
     def test_keyword_fallback_ignores_fixed_hints(self):
         # 无标志行、只有固定提示语的文本：旧判据会恒为真（F5）
@@ -136,7 +275,7 @@ class TestFlagsAndFacts(unittest.TestCase):
 
     def test_fact_table_numbers(self):
         text, _ = _build(EPL_META)
-        facts = text.split("【事实表】", 1)[1].split("\n【", 1)[0]
+        facts = _facts(text)
         # Brentford 开球前 5 场：W2-1, D2-2, L0-1, W3-0, W1-0（自新到旧）
         self.assertIn("主队 Brentford 近5场 3胜1平1负 进8失4", facts)
         self.assertIn("主场 3场 2胜0平1负 进3失2", facts)   # 2-1 胜、0-1 负、1-0 胜
@@ -162,6 +301,23 @@ class TestFlagsAndFacts(unittest.TestCase):
             fundamentals.build_fundamentals_ex(
                 None, 1, now=datetime(2026, 10, 17, 13, 0, tzinfo=timezone.utc))
             self.assertIn("/fixtures/lineups", calls)
+
+    def test_lineup_status_and_no_empty_formation_line(self):
+        _, far = _build(EPL_META, now=datetime(2026, 10, 16, tzinfo=timezone.utc))
+        self.assertEqual(far["blocks"]["lineups"]["status"], "not_due")
+        self.assertIsNone(far["blocks"]["lineups"]["count"])
+        lineups = {"response": [
+            {"team": {"id": HOME_ID}, "formation": "4-3-3",
+             "startXI": [{"player": {"name": f"H{i}"}} for i in range(11)]},
+            {"team": {"id": AWAY_ID}, "formation": None, "startXI": []},
+        ]}
+        text, flags = _build(EPL_META, {"/fixtures/lineups": lineups})
+        lu = flags["blocks"]["lineups"]
+        self.assertEqual((lu["status"], lu["home"]["count"], lu["away"]["status"]),
+                         ("partial", 11, "empty"))
+        self.assertIn("Brentford 阵型 4-3-3：H0", text)
+        self.assertNotIn("Liverpool 阵型", text)
+        self.assertNotIn("—：", text)
 
 
 if __name__ == "__main__":

@@ -352,13 +352,16 @@ def fund_has(fundamentals: str | None) -> tuple[bool, bool]:
     """(has_h2h, has_form)：决定是否加载 H2H / 近况主题文件。
 
     优先读 fundamentals.build_fundamentals 写入的结构化标志行（【基本面数据块】…）；
+    近况只有一侧可用时完整度为「无」，但仍按整行锚定的【近况可用侧】标志加载近况规则。
     旧文本或手动粘贴没有标志行时，退回关键词判据——但先剔除固定提示语，
     否则「交锋」「近 10 场」等词恒出现在提示语里，判据永远为真（F5）。"""
     from . import fundamentals as fundamentals_mod
     text = fundamentals or ""
     flags = fundamentals_mod.parse_flags(text)
     if flags is not None:
-        return flags.get("has_h2h", True), flags.get("has_form", True)
+        has_form = (flags.get("has_form", True)
+                    or fundamentals_mod.form_side(text) is not None)
+        return flags.get("has_h2h", True), has_form
     body = fundamentals_mod.strip_fixed_hints(text)
     has_h2h = any(k in body for k in ("交锋", "H2H", "h2h"))
     has_form = any(k in body for k in ("近10场", "近 10 场", "近况", "战绩"))
