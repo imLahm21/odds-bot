@@ -221,6 +221,7 @@ _REASON_TEXT = {
     "request_failed": "请求失败",
     "invalid_response": "响应结构异常",
     "foreign_fixture": "返回数据不属于本场",
+    "no_regular_score": "只有最终比分，缺少常规时间比分",
     "fixture_not_found": "无此比赛的元数据",
     "missing_ids": "缺少球队 ID",
     "missing_meta": "缺联赛或赛季元数据",
@@ -537,12 +538,24 @@ def _league_coverage(league_id: int | None, season: int | None) -> dict:
 # 各 _fetch_* 返回 (数据, BlockStatus)；接口失败抛 _Unavailable，由 _safe 记为 error，
 # 失败时不会把 None 传进过滤函数，也不会被当成「0 条记录」。
 
+def _record_status(raw: list, matches: list) -> BlockStatus:
+    if not matches:
+        return _kept_status(raw, matches)
+    count = sum(_regular_score(m) is not None for m in matches)
+    if not count:
+        return BlockStatus("partial", "no_regular_score", 0, len(raw))
+    return BlockStatus("ok", None, count, len(raw))
+
+
 def _fetch_recent(team_id: int, before: datetime | None,
                   fixture_id: int | None = None) -> tuple[list, BlockStatus]:
     raw = _resp(api_client.api_get(
         "/fixtures", {"team": team_id, "last": config.FUND_RECENT_N + _FETCH_PAD}))
-    kept = completed_before(raw, before, config.FUND_RECENT_N, fixture_id)
-    return kept, _kept_status(raw, kept)
+    own = [m for m in raw if _opponent(m, team_id) is not None]
+    if raw and not own:
+        raise _Unavailable("foreign_fixture")
+    kept = completed_before(own, before, config.FUND_RECENT_N, fixture_id)
+    return kept, _record_status(raw, kept)
 
 
 def _fetch_upcoming(team_id: int, after: datetime,
@@ -567,8 +580,11 @@ def _fetch_h2h(home_id: int, away_id: int, before: datetime | None,
     raw = _resp(api_client.api_get(
         "/fixtures/headtohead",
         {"h2h": f"{home_id}-{away_id}", "last": config.FUND_H2H_N + _FETCH_PAD}))
-    kept = completed_before(raw, before, config.FUND_H2H_N, fixture_id)
-    return kept, _kept_status(raw, kept)
+    paired = [m for m in raw if _opponent(m, home_id) == away_id]
+    if raw and not paired:
+        raise _Unavailable("foreign_fixture")
+    kept = completed_before(paired, before, config.FUND_H2H_N, fixture_id)
+    return kept, _record_status(raw, kept)
 
 
 def _list_block(title: str, matches: list, focus_id: int | None, empty: str,
@@ -700,7 +716,9 @@ def _standings_block(tables: list, fetched: BlockStatus,
                 if _team_id(r) in focus and r.get("rank") is not None
                 and r.get("points") is not None}
 
-    found = [valid(t) for t in tables]
+    # 分组赛的第三名汇总表也可能同时列出两队，积分差只能从原小组取得。
+    groups = [t for t in tables if len(t) <= 4 and any(_team_id(r) in focus for r in t)]
+    found = [valid(t) for t in groups or tables]
     shared = next((f for f in found if len(f) == 2), None)
     rows = dict(shared or {})
     for f in found:
@@ -781,7 +799,7 @@ def make_form_snapshot(tables: list | None, *, fixture_id: int, league_id: int |
 
 
 def _standings_text(tables: list, home_id: int, away_id: int) -> str:
-    """积分榜展示文本（分组赛制只列两队所在小组；常规联赛列两队及前 4）。"""
+    """积分榜展示文本（分组赛制列两队所在小组，常规联赛列完整排名）。"""
     focus = {home_id, away_id}
 
     def has(table, ids) -> bool:
@@ -899,9 +917,12 @@ def _injury_block(items: list | None, fetched: BlockStatus, home_id: int, away_i
     by_team: dict = {home_id: [], away_id: []}
     for item in items:
         tid = (item.get("team") or {}).get("id")
-        if tid in by_team:
-            by_team[tid].append(item.get("player") or {})
+        if tid in by_team and isinstance(item.get("player"), dict) and item["player"]:
+            by_team[tid].append(item["player"])
     listed = sum(len(v) for v in by_team.values())
+    if items and not listed:
+        reason = "invalid_response" if any(_team_id(i) in by_team for i in items) else "foreign_fixture"
+        return {**BlockStatus("error", reason).as_dict(), "coverage": cov}, None, False
     if listed:
         def side(tid) -> BlockStatus:
             n = len(by_team[tid])
@@ -1049,16 +1070,18 @@ def stats_vs_standings(summary: dict, row: dict | None) -> dict:
     if not row:
         return {"status": "no_standings", "sides": []}
     conflicts = []
+    status = "consistent"
     for side in ("home", "away"):
         part = _venue_numbers(row.get(side))
         mine = summary[side]
         if part is None or None in (mine["played"], mine["gf"], mine["ga"]):
+            status = "partial"
             continue
         theirs = (part["played"], part["gf"], part["ga"])
         if (mine["played"], mine["gf"], mine["ga"]) != theirs:
             conflicts.append({"side": side, "stats": [mine["played"], mine["gf"], mine["ga"]],
                               "standings": list(theirs)})
-    return {"status": "conflict" if conflicts else "consistent", "sides": conflicts}
+    return {"status": "conflict" if conflicts else status, "sides": conflicts}
 
 
 def _recent_vs_season(recent: list | None, team_id: int, venue: str, league_id: int | None,
@@ -1090,6 +1113,8 @@ def _team_stats_text(stats: dict, label: str, summary: dict | None = None,
         lines.append(f"    与积分榜不一致，待核实（两表分列，不混用）：{diffs}")
     elif check and check["status"] == "consistent":
         lines.append("    与积分榜主客场次、进失球一致")
+    elif check and check["status"] == "partial":
+        lines.append("    主客场次或进失球不全，无法完整核对积分榜")
     return "\n".join(lines)
 
 
@@ -1397,10 +1422,12 @@ def fact_table(*, home: str, away: str, home_id: int, away_id: int,
             return f"{label} 近况：无开球前已完场比赛" + (
                 f"（接口 {st['raw_count']} 场均不符合）" if st.get("raw_count") else "")
         all_rec = team_record(matches, tid)
+        if not all_rec["played"]:
+            return f"{label} 近况：{_why(st)}"
         v_rec = team_record(matches, tid, venue)
         extra = (f"（另 {all_rec['final_only']} 场加时/点球只有最终比分，未计入进失球）"
                  if all_rec["final_only"] else "")
-        return (f"{label} 近{len(matches)}场 {all_rec['w']}胜{all_rec['d']}平{all_rec['l']}负 "
+        return (f"{label} 近{all_rec['played']}场 {all_rec['w']}胜{all_rec['d']}平{all_rec['l']}负 "
                 f"进{all_rec['gf']}失{all_rec['ga']}；"
                 f"{venue_label} {_rec_text(v_rec)}；近5场 form {form_string(matches, tid)}（左旧右新）"
                 f"{extra}")
@@ -1442,10 +1469,12 @@ def fact_table(*, home: str, away: str, home_id: int, away_id: int,
         lines.append("交锋：" + _why(blocks["h2h"]))
     elif not h2h:
         lines.append("交锋：无开球前已完场交锋（接口成功）")
+    elif blocks["h2h"]["reason"] == "no_regular_score":
+        lines.append("交锋：" + _why(blocks["h2h"]))
     else:
         rec = team_record(h2h, home_id)
-        avg = (rec["gf"] + rec["ga"]) / rec["played"] if rec["played"] else 0.0
-        draws = rec["d"] / rec["played"] if rec["played"] else 0.0
+        avg = (rec["gf"] + rec["ga"]) / rec["played"]
+        draws = rec["d"] / rec["played"]
         lines.append(f"交锋 近{rec['played']}场（主队视角）{rec['w']}胜{rec['d']}平{rec['l']}负，"
                      f"场均总进球 {avg:.1f}，平局率 {draws:.0%}"
                      + (f"（另 {rec['final_only']} 场只有最终比分，未计入）"

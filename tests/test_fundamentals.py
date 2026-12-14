@@ -228,6 +228,19 @@ class TestBlockIsolation(_Case):
         self.assertFalse(flags["has_injuries"])
         self.assertNotIn("Other", text)
 
+    def test_unrelated_teams_cannot_supply_evidence(self):
+        wrong = {"response": [_fx(11, _days(-3), HOME_ID, 999, "FT", (3, 0))]}
+        _, flags = _build(SAUDI_META, {
+            "/leagues": {"response": [{"league": {"id": 307}, "seasons": [
+                {"year": 2026, "coverage": {"injuries": True}}]}]},
+            "/injuries": {"response": [{"team": {"id": 999}, "player": {"name": "Other"}}]},
+            "/fixtures/headtohead": wrong,
+            ("/fixtures", "last", AWAY_ID): wrong,
+        })
+        for key in ("form", "h2h", "injuries"):
+            self.assertFalse(flags["has_" + key], key)
+        self.assertEqual(flags["blocks"]["injuries"]["status"], "error")
+
     def test_one_side_recent_failure_keeps_the_other_side(self):
         text, flags = _build(EPL_META, {("/fixtures", "last", AWAY_ID): None})
         form = flags["blocks"]["form"]
@@ -256,6 +269,14 @@ class TestBlockIsolation(_Case):
         self.assertIn("未来 14 天赛程：主队 拉取失败（请求失败） / 客队 拉取失败（请求失败）",
                       _facts(text))
         self.assertNotIn("0 场", text)
+
+    def test_third_place_ranking_does_not_join_different_groups(self):
+        tables = [[{"rank": rank, "points": 6 - rank, "team": {"id": tid, "name": str(tid)}}
+                   for rank, tid in enumerate(ids, 1)]
+                  for ids in ((1, 2, HOME_ID, 3), (4, 5, AWAY_ID, 6), (HOME_ID, AWAY_ID, 7, 8, 9))]
+        text, flags = _build(EPL_META, {"/standings": {"response": [{"league": {"standings": tables}}]}})
+        self.assertFalse(flags["has_standings"])
+        self.assertIn("主队 第3 积3 / 客队 第3 积3，两队不在同一张积分榜，不计算积分差", _facts(text))
 
     def test_standings_matching_only_home_is_partial(self):
         table = _load("standings_epl.json")
@@ -684,6 +705,16 @@ class TestH2HOpponentsSchedule(_Case):
         self.assertIn("T55 2-1（常规时间 1-1） T40", text)
         self.assertIn("T40 3-3（只有最终比分） T55", text)
 
+    def test_no_regular_scores_do_not_imply_zero_draws(self):
+        final = {"response": [_fx(12, _days(-3), AWAY_ID, HOME_ID, "PEN", (3, 3))]}
+        text, flags = _build(EPL_META, {"/fixtures/headtohead": final,
+                                       ("/fixtures", "last", HOME_ID): final})
+        self.assertFalse(flags["has_h2h"])
+        self.assertFalse(flags["has_form"])
+        self.assertNotIn("平局率 0%", _facts(text))
+        self.assertNotIn("0胜0平0负", _facts(text))
+        self.assertIn("只有最终比分", text)
+
     def test_schedule_window_is_counted_on_the_full_list(self):
         calls = []
         nxt = {"response": [_fx(1557428, _days(0))] + [
@@ -893,6 +924,13 @@ class TestSeasonStats(_Case):
                       "积分榜 4场进9失3", text)
         self.assertEqual(flags["blocks"]["stats"]["home"]["check"], "conflict")
 
+    def test_incomplete_stats_cannot_confirm_both_venues(self):
+        stats = _load("stats_brentford.json")
+        del stats["response"]["goals"]["for"]["total"]["away"]
+        text, flags = _build(EPL_META, {("/teams/statistics", None, HOME_ID): stats})
+        self.assertNotIn("与积分榜主客场次、进失球一致", text)
+        self.assertEqual(flags["blocks"]["stats"]["home"]["check"], "partial")
+
 
 def _fund_text(missing: list) -> str:
     flags = {key: label not in missing for key, label in fundamentals._BLOCK_KEYS}
@@ -909,6 +947,16 @@ def _report(non_fund: str | None = "5", quality: str = "90 / 100（模型自算�
 
 
 class TestQualityLock(_Case):
+    def test_only_whole_deductions_can_rewrite_quality(self):
+        for amount in ("5+5=10", "5.5", "5\n- **非基本面扣分合计**：待核实"):
+            out, issue = analyzer.apply_fund_quality(_report(amount), _fund_text(["伤停"]))
+            self.assertIsNotNone(issue, amount)
+            self.assertIn("90 / 100", out)
+        report = _report("**5**").replace("**数据质量**：90", "**数据质量：**90")
+        out, issue = analyzer.apply_fund_quality(report, _fund_text(["伤停"]))
+        self.assertIsNone(issue)
+        self.assertIn("**数据质量**： 92 / 100", out)
+
     """F09：程序产生五项标志时，第 7 节数据质量 = 100 − 非基本面扣分 − 基本面缺块扣分。"""
 
     def test_examples_from_the_plan(self):

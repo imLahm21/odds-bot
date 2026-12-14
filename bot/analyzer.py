@@ -373,7 +373,7 @@ def fund_has(fundamentals: str | None) -> tuple[bool, bool]:
 # ─── 基本面扣分锁定（数据质量行由程序回写，不让模型猜）────────────────────────
 _NON_FUND_RE = re.compile(
     r"(?m)^[ \t]*[-*]?[ \t]*(?:\*\*)?非基本面扣分合计(?:\*\*)?[ \t]*[：:]"
-    r"[ \t]*(?:\*\*)?[ \t]*(\d{1,3})(?!\d)")
+    r"(.*)$")
 _QUALITY_LINE_RE = re.compile(
     r"(?m)^([ \t]*[-*]?[ \t]*(?:\*\*)?数据质量(?:\*\*)?[ \t]*[：:]).*$")
 QUALITY_UNVERIFIED = "⚠️ 质量分未核实"
@@ -418,12 +418,15 @@ def apply_fund_quality(report: str, fundamentals: str | None) -> tuple[str, str 
         return report, "缺第 7 节，质量分未核实"
     start = report.find(section)
     quality = list(_QUALITY_LINE_RE.finditer(section))
-    non_fund = [int(m.group(1)) for m in _NON_FUND_RE.finditer(section)]
+    deductions = _NON_FUND_RE.findall(section)
+    amount = (re.fullmatch(r"(\d{1,3})\s*分?(?:[（(][^）)]*[）)])?",
+                           deductions[0].replace("**", "").strip())
+              if len(deductions) == 1 else None)
     issue = None
     if len(quality) != 1:
         issue = "第 7 节「数据质量」行缺失或重复"
-    elif len(non_fund) != 1 or non_fund[0] > 100:
-        issue = "第 7 节「非基本面扣分合计」行缺失、重复或超出范围"
+    elif not amount or int(amount[1]) > 100:
+        issue = "第 7 节「非基本面扣分合计」行缺失、重复或不是 0～100 的整数"
     if issue:
         log.warning("基本面质量分未核实：%s", issue)
         warn = f"- {QUALITY_UNVERIFIED}：{issue}；保留原质量行，未按程序扣分核定"
@@ -432,9 +435,10 @@ def apply_fund_quality(report: str, fundamentals: str | None) -> tuple[str, str 
         anchor = quality[0].end() if len(quality) == 1 else len(section)
         section2 = section[:anchor] + "\n" + warn + section[anchor:]
         return report[:start] + section2 + report[start + len(section):], issue
-    score = max(0, 100 - non_fund[0] - ctx["penalty"])
+    non_fund = int(amount[1])
+    score = max(0, 100 - non_fund - ctx["penalty"])
     line = quality[0]
-    new_line = (f"{line.group(1)} {score} / 100（扣分构成：非基本面 {non_fund[0]}；"
+    new_line = (f"- **数据质量**： {score} / 100（扣分构成：非基本面 {non_fund}；"
                 f"基本面缺块 {len(ctx['missing'])} 块，扣 {ctx['penalty']}；程序核定）")
     section2 = section[:line.start()] + new_line + section[line.end():]
     return report[:start] + section2 + report[start + len(section):], None
