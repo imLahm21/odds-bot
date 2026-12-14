@@ -1472,6 +1472,9 @@ LIVE_RULE_FILES = [
 FUND_RECENT_N = 10            # 各队近 N 场
 FUND_H2H_N = 10               # 交锋近 N 场
 FUND_UPCOMING_N = 5           # 各队未来 N 场赛程（判赛程密度/双线/轮换风险）
+# 首发与上一场首发对照：默认关闭，显式 on 才允许额外请求（每场至多 +2 次 /fixtures/lineups，
+# 优先复用本库快照里已存的历史首发）。原始首发与伤停采集不受该开关影响。
+FUND_COMPARE_PREVIOUS_XI = os.getenv("FUND_COMPARE_PREVIOUS_XI", "off").strip().lower() == "on"
 
 # ─── /add 联赛搜索：中文→英文关键词映射 ──────────────────────────────────────
 # API-Football 的 /leagues?search= 只认英文，中文搜不到（如「足协杯」返回空）。

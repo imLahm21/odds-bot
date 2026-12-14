@@ -761,6 +761,17 @@ def get_last_prematch_h2h(conn: sqlite3.Connection, fixture_id: int,
                         {"fid": fixture_id, "kickoff": kickoff_utc}).fetchall()
 
 
+def get_saved_lineups(conn: sqlite3.Connection, fixture_id: int) -> list:
+    """本库赛前快照里为某场比赛保存过的首发响应（新到旧，取第一份非空）；没有返回 []。"""
+    for (body,) in conn.execute(
+            "SELECT payload_json FROM fundamental_snapshots WHERE fixture_id=? "
+            "ORDER BY captured_utc DESC, id DESC", (fixture_id,)):
+        lineups = ((json.loads(body).get("data") or {}).get("lineups"))
+        if lineups:
+            return lineups
+    return []
+
+
 def archive_old(conn: sqlite3.Connection, days: int = 30) -> tuple[int, int]:
     """把将被 cleanup_old 删除的比赛按精简口径写入 odds_archive / fixtures_archive。
     返回 (归档场数, 归档行数)。须在 cleanup_old 之前调用；失败时调用方不应继续清理。"""

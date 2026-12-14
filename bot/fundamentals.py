@@ -920,20 +920,42 @@ def _injury_block(items: list | None, fetched: BlockStatus, home_id: int, away_i
 _INJURY_TYPES = {"missing fixture": "缺阵", "questionable": "存疑"}
 
 
-def _injuries_text(by_team: dict, home_id: int, away_id: int,
-                   home: str, away: str) -> str:
-    """伤停名单（仅在有可归属记录时调用）。某队没有记录只写「未列记录」，不推断可用性。"""
+def injury_role(player: dict, previous_xi: set, current: dict | None) -> str:
+    """伤停球员与首发的关系（按球员 ID；没有 ID 只保留名单，不做姓名模糊合并）。"""
+    pid = player.get("id")
+    if not isinstance(pid, int):
+        return ""
+    kind = str(player.get("type") or "").lower()
+    roles = []
+    if pid in previous_xi:
+        roles.append("上场首发且本场列为缺阵" if kind == "missing fixture"
+                     else "上场首发但本场存疑" if kind == "questionable" else "上场首发")
+    if current:
+        if pid in {p["id"] for p in current["start"]}:
+            roles.append("本场首发名单也有此人，来源冲突待核实")
+        elif pid in {p["id"] for p in current["subs"]}:
+            roles.append("本场列入替补")
+    return "、".join(roles)
+
+
+def _injuries_text(by_team: dict, home_id: int, away_id: int, home: str, away: str,
+                   previous_xi: dict | None = None, lineups: dict | None = None) -> str:
+    """伤停名单（仅在有可归属记录时调用），按缺阵 / 存疑 / 其他分组。
+    某队没有记录只写「未列记录」，不推断可用性。"""
+    order = {"missing fixture": 0, "questionable": 1}
     lines = ["【伤停】（/injuries，开球前名单）"]
     for tid, label in ((home_id, home), (away_id, away)):
-        players = by_team[tid]
+        players = sorted(by_team[tid],
+                         key=lambda p: order.get(str(p.get("type") or "").lower(), 2))
         if not players:
             lines.append(f"  {label}：未列记录")
             continue
         parts = []
         for pl in players:
             kind = _INJURY_TYPES.get(str(pl.get("type") or "").lower(), pl.get("type") or "")
-            reason = pl.get("reason") or ""
-            detail = "·".join(x for x in (kind, reason) if x)
+            role = injury_role(pl, (previous_xi or {}).get(tid, set()),
+                               (lineups or {}).get(tid))
+            detail = "·".join(x for x in (kind, pl.get("reason") or "", role) if x)
             parts.append(f"{pl.get('name', '?')}（{detail}）" if detail else str(pl.get("name", "?")))
         lines.append(f"  {label}（{len(players)} 人）：" + "、".join(parts))
     return "\n".join(lines)
@@ -980,34 +1002,170 @@ def _fetch_lineups(fixture_id: int) -> tuple[list, BlockStatus]:
     return raw, _kept_status(raw, raw)
 
 
+def _players(entries) -> list[dict]:
+    out = []
+    for entry in entries or []:
+        pl = (entry or {}).get("player") or {}
+        out.append({"id": pl.get("id"), "name": pl.get("name"), "pos": pl.get("pos"),
+                    "grid": pl.get("grid")})
+    return out
+
+
+def parse_lineup(item: dict) -> dict:
+    """单队首发：姓名供展示，球员 ID 供比较；缺 grid 时不从名单顺序猜位置，替补不计入先发。"""
+    team = item.get("team") or {}
+    return {"team_id": team.get("id"), "formation": item.get("formation"),
+            "coach": (item.get("coach") or {}).get("name"),
+            "start": _players(item.get("startXI")), "subs": _players(item.get("substitutes"))}
+
+
 def _xi_names(item: dict) -> list[str]:
-    return [((p.get("player") or {}).get("name") or "?") for p in item.get("startXI") or []]
+    return [p["name"] or "?" for p in _players(item.get("startXI"))]
+
+
+def xi_status(lineup: dict | None) -> BlockStatus:
+    """首发完整 = 11 个唯一球员 ID 且姓名齐全；否则 partial，按实际人数记。"""
+    start = (lineup or {}).get("start") or []
+    if not start:
+        return BlockStatus("empty", "not_listed", 0)
+    ids = [p["id"] for p in start]
+    if (len(start) == 11 and all(isinstance(i, int) for i in ids) and len(set(ids)) == 11
+            and all(p["name"] for p in start)):
+        return BlockStatus("ok", None, 11)
+    return BlockStatus("partial", "incomplete_xi", len(start))
 
 
 def _lineup_block(items: list | None, fetched: BlockStatus,
-                  home_id: int, away_id: int) -> dict:
-    """首发块（扩展项，不计入五个核心块）：按队记首发人数，没有名单的一侧记 empty。"""
+                  home_id: int, away_id: int) -> tuple[dict, dict]:
+    """首发块（扩展项，不计入五个核心块），返回 (blocks 条目, {球队: 首发})。
+    成功但无名单记 empty（截至采集时未返回，不等于未公布）；人数不是 11、重复 ID 或缺姓名记 partial。"""
     if fetched.status != "ok":
-        return fetched.as_dict()
-    xi = {(item.get("team") or {}).get("id"): len(_xi_names(item)) for item in items}
-
-    def side(tid) -> BlockStatus:
-        return BlockStatus("ok", None, xi[tid]) if xi.get(tid) else (
-            BlockStatus("empty", "not_listed", 0))
-    return _pair(side(home_id), side(away_id))
-
-
-def _lineups_text(items: list, home_id: int, away_id: int,
-                  home: str, away: str) -> str | None:
-    labels = {home_id: home, away_id: away}
-    lines = ["【首发】（/fixtures/lineups）"]
+        return fetched.as_dict(), {}
+    parsed = {}
     for item in items:
-        tid = (item.get("team") or {}).get("id")
-        xi = _xi_names(item)
-        if tid not in labels or not xi:      # 没有名单不输出只剩阵型冒号的空行
+        lineup = parse_lineup(item)
+        if lineup["team_id"] in (home_id, away_id) and lineup["team_id"] not in parsed:
+            parsed[lineup["team_id"]] = lineup
+    return _pair(xi_status(parsed.get(home_id)), xi_status(parsed.get(away_id))), parsed
+
+
+_FRIENDLY_LEAGUE_IDS = {10, 667}
+
+
+def _previous_match(recent: list | None) -> dict | None:
+    """该队最近一场开球前已完场的比赛；已明确的友谊赛排除。"""
+    for m in recent or []:
+        league = m.get("league") or {}
+        name = str(league.get("name") or "").lower()
+        if league.get("id") in _FRIENDLY_LEAGUE_IDS or "friendl" in name:
             continue
-        lines.append(f"  {labels[tid]} 阵型 {item.get('formation') or '—'}：" + "、".join(xi))
-    return "\n".join(lines) if len(lines) > 1 else None
+        return m
+    return None
+
+
+def compare_lineups(previous: dict, current: dict) -> dict:
+    """两套首发都是 11 个唯一 ID 时才算变化人数；只说变化，不推断轮换或伤病原因。"""
+    if xi_status(previous).status != "ok" or xi_status(current).status != "ok":
+        return {"status": "partial", "reason": "incomplete_xi", "count": None}
+    prev = {p["id"]: p["name"] for p in previous["start"]}
+    cur = {p["id"]: p["name"] for p in current["start"]}
+    retained = len(prev.keys() & cur.keys())
+    return {"status": "ok", "reason": None, "count": retained, "retained": retained,
+            "changes": 11 - retained, "previous_ids": sorted(prev),
+            "new": sorted(cur.keys() - prev.keys()), "out": sorted(prev.keys() - cur.keys()),
+            "new_names": [cur[i] for i in sorted(cur.keys() - prev.keys())],
+            "out_names": [prev[i] for i in sorted(prev.keys() - cur.keys())]}
+
+
+def _previous_lineups(conn, team_recent: dict, current: dict, grab) -> dict:
+    """上一场首发对照（开关 FUND_COMPARE_PREVIOUS_XI 开启时由正式精算调用）。
+
+    先复用本库快照里已存的历史首发，否则每个不同的历史场次最多请求一次 lineups；
+    响应的球队 ID 必须与该侧一致。返回 {球队: 对照结果}。"""
+    from . import db
+    fetched: dict = {}
+    out = {}
+    for tid, recent in team_recent.items():
+        if xi_status(current.get(tid)).status != "ok":
+            out[tid] = {"status": "partial", "reason": "current_incomplete", "count": None}
+            continue
+        prev_match = _previous_match(recent)
+        if prev_match is None:
+            out[tid] = {"status": "empty", "reason": "no_previous_match", "count": 0}
+            continue
+        pid = prev_match["fixture"]["id"]
+        if pid not in fetched:
+            saved = db.get_saved_lineups(conn, pid) if conn is not None else []
+            if saved:
+                fetched[pid] = (saved, "snapshot")
+            else:
+                items, status = grab("上一场首发", _fetch_lineups, pid)
+                fetched[pid] = (items if status.status == "ok" else None,
+                                "api" if status.status != "error" else status.reason)
+        items, source = fetched[pid]
+        if items is None:
+            out[tid] = {"status": "error", "reason": source, "count": None,
+                        "previous_fixture_id": pid}
+            continue
+        prev = next((parse_lineup(i) for i in items
+                     if (i.get("team") or {}).get("id") == tid), None)
+        result = compare_lineups(prev, current[tid]) if prev else {
+            "status": "empty", "reason": "team_not_in_previous", "count": 0}
+        league = prev_match.get("league") or {}
+        out[tid] = {**result, "previous_fixture_id": pid, "source": source,
+                    "previous_date": (_fx_dt(prev_match) or _EPOCH).astimezone(_CST)
+                    .strftime("%Y-%m-%d"),
+                    "previous_league": league.get("name")}
+    return out
+
+
+def _lineups_text(parsed: dict, home_id: int, away_id: int, home: str, away: str,
+                  compare: dict | None = None, league_id: int | None = None) -> str:
+    """首发展示：阵型、教练、先发与替补；没有名单不输出只剩阵型冒号的空行。"""
+    lines = ["【首发】（/fixtures/lineups）"]
+    for tid, label in ((home_id, home), (away_id, away)):
+        lineup = parsed.get(tid)
+        status = xi_status(lineup)
+        if status.status == "empty":
+            lines.append(f"  {label}：截至采集时未返回首发（不代表球队尚未公布）")
+            continue
+        coach = f"（教练 {lineup['coach']}）" if lineup.get("coach") else ""
+        names = "、".join(p["name"] or "?" for p in lineup["start"])
+        note = "" if status.status == "ok" else f"（名单不完整：{status.count} 人或 ID 缺失/重复）"
+        subs = "、".join(p["name"] or "?" for p in lineup["subs"])
+        lines.append(f"  {label} 阵型 {lineup.get('formation') or '—'}{coach}：{names}{note}"
+                     + (f"；替补：{subs}" if subs else ""))
+        cmp_ = (compare or {}).get(tid)
+        if cmp_:
+            lines.append(f"  {label} 对比上一场：{_compare_text(cmp_, league_id)}")
+    return "\n".join(lines)
+
+
+def _compare_block(compare: dict, home_id: int, away_id: int) -> dict:
+    if not config.FUND_COMPARE_PREVIOUS_XI:
+        return {"status": "unsupported", "reason": "compare_off", "count": None}
+    if not compare:
+        return {"status": "not_due", "reason": "no_current_lineups", "count": None}
+    sides = [BlockStatus(compare[t]["status"], compare[t]["reason"], compare[t]["count"])
+             for t in (home_id, away_id)]
+    return {**_pair(*sides), "home": compare[home_id], "away": compare[away_id]}
+
+
+def _compare_text(cmp_: dict, league_id: int | None) -> str:
+    if cmp_.get("reason") == "no_previous_match":
+        return "无可对照比赛"
+    where = ""
+    if cmp_.get("previous_date"):
+        nature = "" if cmp_.get("previous_league") else "，赛事性质未确认"
+        where = f"{cmp_['previous_date']} [{cmp_.get('previous_league') or '未知赛事'}]{nature}，"
+    if cmp_["status"] == "ok":
+        return (f"{where}首发变化 {cmp_['changes']} 人"
+                + (f"；离开首发 {'、'.join(cmp_['out_names'])}" if cmp_["out_names"] else "")
+                + (f"；新进首发 {'、'.join(cmp_['new_names'])}" if cmp_["new_names"] else "")
+                + "（只说名单变化，不推断轮换或伤病原因）")
+    if cmp_["status"] == "error":
+        return f"{where}上一场首发{_why(cmp_)}"
+    return f"{where}名单不全或缺球员 ID，跳过变化人数"
 
 
 # ─── 历史比赛的赛前报价（F05，读本库，不发请求） ────────────────────────────
@@ -1505,17 +1663,24 @@ def build_fundamentals_ex(conn, fixture_id: int, now=None, *,
         f"{home} 赛季统计", _fetch_team_stats, home_id, league_id, season, needs_meta=True)
     away_stats, away_stats_st = grab(
         f"{away} 赛季统计", _fetch_team_stats, away_id, league_id, season, needs_meta=True)
-    lineups_raw = None
+    lineups_raw, lineup_map = None, {}
     if coverage["lineups"] == "false":
         lineups = BlockStatus("unsupported", "coverage_false").as_dict()
     elif kickoff is None:
         lineups = BlockStatus("not_due", "kickoff_unknown").as_dict()
     elif (kickoff - now).total_seconds() <= LINEUPS_WINDOW_MIN * 60:
         lineups_raw, lineups_st = grab("首发", _fetch_lineups, fixture_id)
-        lineups = _lineup_block(lineups_raw, lineups_st, home_id, away_id)
+        lineups, lineup_map = _lineup_block(lineups_raw, lineups_st, home_id, away_id)
     else:
         lineups = BlockStatus("not_due", "outside_window").as_dict()
 
+    # 上一场首发对照：开关开启、正式精算、本队当前首发齐全时才尝试（预览与回放不加请求）
+    compare: dict = {}
+    if config.FUND_COMPARE_PREVIOUS_XI and purpose in _SNAPSHOT_PURPOSES and lineup_map:
+        compare = _previous_lineups(conn, {home_id: home_recent, away_id: away_recent},
+                                    lineup_map, grab)
+    previous_xi = {tid: set(c["previous_ids"]) for tid, c in compare.items()
+                   if c["status"] == "ok"}
     standings, standings_rows = _standings_block(tables, tables_st, home_id, away_id)
     standings["coverage"] = coverage["standings"]
     expected_teams = _season_team_ids(conn, league_id, season)
@@ -1535,6 +1700,7 @@ def build_fundamentals_ex(conn, fixture_id: int, now=None, *,
         "stats": _pair(home_stats_st, away_stats_st),
         "lineups": lineups,
         "history_prices": history_block,
+        "previous_lineups": _compare_block(compare, home_id, away_id),
     }
     flags = {
         "has_form": blocks["form"]["status"] == "ok",
@@ -1599,15 +1765,17 @@ def build_fundamentals_ex(conn, fixture_id: int, now=None, *,
     if stats_lines:
         parts.append(f"【赛季统计（{league_name} {season}）】\n" + "\n".join(stats_lines))
     if injuries["status"] == "ok":
-        parts.append(_injuries_text(injuries_by_team, home_id, away_id, home, away))
+        parts.append(_injuries_text(injuries_by_team, home_id, away_id, home, away,
+                                    previous_xi, lineup_map))
     elif injuries["status"] == "unsupported":
         parts.append("【伤停】" + _unsupported_text("伤停", coverage) + "；健康情况未知")
     elif injuries["status"] == "empty":
         parts.append("【伤停】（/injuries，开球前名单）" + _block_why(injuries) + "；健康情况未知")
-    if lineups_raw:
-        lineup_block = _lineups_text(lineups_raw, home_id, away_id, home, away)
-        if lineup_block:
-            parts.append(lineup_block)
+    if lineups["status"] == "empty":
+        parts.append("【首发】截至采集时未返回首发（不代表球队尚未公布；官方常见在开球前 20~40 分钟）")
+    elif lineup_map:
+        parts.append(_lineups_text(lineup_map, home_id, away_id, home, away, compare,
+                                   league_id))
     parts.extend(errors)
 
     parts.append(_CONTEXT_HINT)

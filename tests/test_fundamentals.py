@@ -726,6 +726,113 @@ class TestH2HOpponentsSchedule(_Case):
                       "（上段 0 / 中段 1 / 下段 1）", _facts(text))
 
 
+def _lineup(team_id, ids, subs=(), coach="Coach"):
+    return {"team": {"id": team_id}, "formation": "4-3-3", "coach": {"name": coach},
+            "startXI": [{"player": {"id": i, "name": f"P{i}", "pos": "M", "grid": None}}
+                        for i in ids],
+            "substitutes": [{"player": {"id": i, "name": f"P{i}", "pos": "M"}} for i in subs]}
+
+
+class TestLineupsAndRotation(_Case):
+    """F07：首发按球员 ID 解析，上一场对照默认关闭，伤停与首发按 ID 关联。"""
+    PREV_HOME, PREV_AWAY = 7537342, 8449672         # 两队各自开球前最近一场已完场比赛
+
+    def setUp(self):
+        super().setUp()
+        self.conn = _mem_conn()
+        self.addCleanup(self.conn.close)
+        self.conn.execute(
+            "INSERT INTO fixtures (fixture_id, league_id, league_name, season, home_team, "
+            "away_team, home_team_id, away_team_id, commence_utc, status) VALUES "
+            "(1557428, 39, 'Premier League', 2026, 'Brentford', 'Liverpool', 55, 40, ?, 'NS')",
+            (KICKOFF,))
+        self.calls = []
+        self.lineups = {
+            1557428: {"response": [_lineup(HOME_ID, range(3, 14), subs=(40,)),
+                                   _lineup(AWAY_ID, range(23, 34))]},
+            self.PREV_HOME: {"response": [_lineup(HOME_ID, range(1, 12))]},
+            self.PREV_AWAY: None,                    # 客队上一场首发查询失败
+        }
+        self.injuries = {"response": [
+            {"team": {"id": HOME_ID}, "player": {"id": 1, "name": "Out", "type": "Missing Fixture"}},
+            {"team": {"id": HOME_ID}, "player": {"id": 2, "name": "Doubt", "type": "Questionable"}},
+            {"team": {"id": HOME_ID}, "player": {"id": 40, "name": "Bench", "type": "Questionable"}}]}
+
+    def run_build(self, compare=True, purpose="analyze", now=NOW):
+        inner = _dispatch({"/injuries": self.injuries})
+
+        def reply(endpoint, params=None, max_retries=3):
+            self.calls.append((endpoint, dict(params or {})))
+            if endpoint == "/fixtures/lineups":
+                return self.lineups[params["fixture"]]
+            return inner(endpoint, params, max_retries)
+        with (patch.object(fundamentals.config, "FUND_COMPARE_PREVIOUS_XI", compare),
+              patch.object(fundamentals.api_client, "api_get", side_effect=reply)):
+            return fundamentals.build_fundamentals_ex(self.conn, 1557428, now=now,
+                                                      purpose=purpose)
+
+    def lineup_requests(self):
+        return [p["fixture"] for e, p in self.calls if e == "/fixtures/lineups"]
+
+    def test_compare_with_previous_lineup(self):
+        text, flags = self.run_build()
+        cmp_ = flags["blocks"]["previous_lineups"]
+        home = cmp_["home"]
+        self.assertEqual((home["retained"], home["changes"], home["out"], home["new"]),
+                         (9, 2, [1, 2], [12, 13]))
+        self.assertEqual((cmp_["away"]["status"], cmp_["away"]["reason"]),
+                         ("error", "request_failed"))
+        self.assertEqual(cmp_["status"], "partial")
+        self.assertEqual(self.lineup_requests(), [1557428, self.PREV_HOME, self.PREV_AWAY])
+        self.assertIn("Brentford 对比上一场：2026-10-10 [Premier League]，首发变化 2 人；"
+                      "离开首发 P1、P2；新进首发 P12、P13", text)
+        self.assertIn("Liverpool 对比上一场：", text)
+        self.assertIn("Brentford 阵型 4-3-3（教练 Coach）：P3、", text)
+        self.assertIn("；替补：P40", text)
+        self.assertIn("Out（缺阵·上场首发且本场列为缺阵）", text)
+        self.assertIn("Doubt（存疑·上场首发但本场存疑）", text)
+        self.assertIn("Bench（存疑·本场列入替补）", text)
+        self.assertTrue(flags["has_form"])                 # 上一场失败不影响其他数据
+
+    def test_duplicate_player_makes_the_lineup_incomplete(self):
+        ids = list(range(3, 13)) + [12]
+        self.lineups[1557428] = {"response": [_lineup(HOME_ID, ids), _lineup(AWAY_ID, range(23, 34))]}
+        text, flags = self.run_build()
+        self.assertEqual(flags["blocks"]["lineups"]["home"]["status"], "partial")
+        self.assertEqual(flags["blocks"]["previous_lineups"]["home"]["reason"],
+                         "current_incomplete")
+        self.assertIn("名单不完整：11 人或 ID 缺失/重复", text)
+        self.assertNotIn(self.PREV_HOME, self.lineup_requests())
+
+    def test_switch_off_adds_no_requests(self):
+        _, flags = self.run_build(compare=False)
+        self.assertEqual(self.lineup_requests(), [1557428])
+        self.assertEqual(flags["blocks"]["previous_lineups"]["reason"], "compare_off")
+        self.calls.clear()
+        self.run_build(purpose="preview")                 # 预览不加请求
+        self.assertEqual(self.lineup_requests(), [1557428])
+
+    def test_saved_previous_lineup_is_reused(self):
+        db.save_fundamental_snapshot(
+            self.conn, fixture_id=self.PREV_HOME, kickoff_utc="2026-10-10T14:00:00.000000Z",
+            captured_utc="2026-10-10T13:20:00.000000Z", source="analyze",
+            payload={"schema": "fundamentals/1",
+                     "data": {"lineups": [_lineup(HOME_ID, range(1, 12))]}})
+        _, flags = self.run_build()
+        self.assertEqual(flags["blocks"]["previous_lineups"]["home"]["source"], "snapshot")
+        self.assertNotIn(self.PREV_HOME, self.lineup_requests())
+
+    def test_lineup_window_states(self):
+        _, far = self.run_build(now=_at(12, 0))
+        self.assertEqual(far["blocks"]["lineups"]["status"], "not_due")
+        self.assertEqual(self.lineup_requests(), [])
+        self.lineups[1557428] = {"response": []}
+        text, flags = self.run_build()
+        self.assertEqual(flags["blocks"]["lineups"]["status"], "empty")
+        self.assertIn("截至采集时未返回首发", text)
+        self.assertNotIn("尚未公布首发", text)
+
+
 def _at(hh, mm, ss=0):
     return datetime(2026, 10, 17, hh, mm, ss, tzinfo=timezone.utc)
 
