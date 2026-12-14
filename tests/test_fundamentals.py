@@ -580,6 +580,63 @@ class TestFormSnapshot(_Case):
         self.assertIn("距安全线（第8 T105）+6 分，已赛差 +0", away_line)
 
 
+class TestHistoryPrices(_Case):
+    """F05：近况/交锋里的历史比赛关联本库赛前末次 1X2，不新增请求。"""
+
+    def setUp(self):
+        super().setUp()
+        self.conn = _mem_conn()
+        self.addCleanup(self.conn.close)
+        fixtures = [
+            (1557428, 55, 40, KICKOFF),                    # 本场
+            (780900, 55, 36, "2026-10-03T14:00:00Z"),      # Brentford 主场 vs Fulham
+            (8424223, 45, 55, "2026-10-03T14:00:00Z"),     # 本库开球时间与接口不一致
+            (4656407, 55, 39, "2026-09-13T14:00:00Z"),     # 只有 1 家报价
+        ]
+        self.conn.executemany(
+            "INSERT INTO fixtures (fixture_id, league_id, league_name, season, home_team, "
+            "away_team, home_team_id, away_team_id, commence_utc, status) "
+            "VALUES (?, 39, 'Premier League', 2026, 'H', 'A', ?, ?, ?, 'FT')", fixtures)
+        self.conn.execute("UPDATE fixtures SET status='NS' WHERE fixture_id=1557428")
+        quotes = [(780900, 8, "2026-10-03T12:00:00Z"), (780900, 4, "2026-10-03T13:00:00Z"),
+                  (8424223, 8, "2026-09-20T13:00:00Z"), (4656407, 4, "2026-09-13T13:30:00Z")]
+        self.conn.executemany(
+            "INSERT INTO odds_history (fixture_id, snapshot_utc, bookmaker_id, bookmaker, market, "
+            "home_odds, draw_odds, away_odds) VALUES (?, ?, ?, 'B', 'h2h', 2.0, 3.0, 6.0)",
+            [(fid, ts, book) for fid, book, ts in quotes])
+        self.conn.commit()
+
+    def test_devig_and_perspective(self):
+        from bot.candidates import _avg_devig
+        probs = _avg_devig([(2.0, 3.0, 6.0), (2.0, 3.0, 6.0)])
+        self.assertEqual([round(p, 4) for p in probs], [0.5, 0.3333, 0.1667])
+        away_game = {"fixture": {"id": 1}, "teams": {"home": {"id": 9}, "away": {"id": 55}}}
+        note = fundamentals._price_note(away_game, 55, {1: {"probs": probs, "books": 2}})
+        self.assertIn("本队胜 17%", note)                   # 当前队作客读客胜 16.67%
+
+    def test_build_links_local_prices_and_reports_coverage(self):
+        calls = []
+        with patch.object(fundamentals.api_client, "api_get", side_effect=_spy(calls)):
+            text, flags = fundamentals.build_fundamentals_ex(self.conn, 1557428, now=NOW)
+        block = flags["blocks"]["history_prices"]
+        self.assertEqual({k: block[k] for k in ("eligible", "any", "multi", "bet365",
+                                                "unmatched", "kickoff_mismatch")},
+                         {"eligible": 10, "any": 2, "multi": 1, "bet365": 1,
+                          "unmatched": 7, "kickoff_mismatch": 1})
+        self.assertEqual(block["status"], "partial")
+        self.assertIn("Brentford 2-1 Fulham  (胜)｜本库赛前末次报价：本队胜 50%（2 家去抽水）", text)
+        self.assertIn("Wolves  (胜)｜本库赛前末次报价：仅 1 家 2.0/3.0/6.0，非多庄估计", text)
+        self.assertIn("多庄估计 1/10，Bet365 三项 1/10，任一报价 2/10", _facts(text))
+        self.assertNotIn("99家平均终指", text)
+        self.assertFalse(any(e.startswith("/odds") for e in _endpoints(calls)))   # 不新开请求
+
+    def test_no_local_prices_keeps_the_record(self):
+        _, flags = _build(EPL_META)
+        text, _ = _build(EPL_META)
+        self.assertIn("战绩已获取，本库赛前末次报价可用 0/10", _facts(text))
+        self.assertTrue(flags["has_form"])
+
+
 def _at(hh, mm, ss=0):
     return datetime(2026, 10, 17, hh, mm, ss, tzinfo=timezone.utc)
 

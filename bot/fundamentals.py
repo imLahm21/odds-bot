@@ -177,6 +177,8 @@ _SNAPSHOT_REF_SCHEMA = "fundamental_snapshot/1"
 FORM_LEAGUES = {39, 140, 78, 135, 61, 88}
 FORM_MIN_VENUE_GAMES = 3       # 主队主场、客队客场各至少 3 场
 FORM_MIN_LEAGUE_GAMES = 30     # 全联赛至少 30 场
+BET365_ID = 8                  # config.ALL_BOOKMAKERS[8]；缺则标注无该庄，不以别家冒名
+_HISTORY_LABEL = "本库赛前末次报价"   # 不是澳客网的「99 家平均终指」
 _SNAPSHOT_REF_RE = re.compile(
     r"(?m)^[ \t]*<!--[ \t]*fundamental_snapshot[ \t]+(\{.*?\})[ \t]*-->[ \t]*$\n?")
 _COVERAGE_KEYS = ("standings", "injuries", "lineups")
@@ -365,7 +367,7 @@ def scheduled_after(matches: list, after: datetime | None, n: int) -> list:
 _RESULT_LABELS = {"W": "胜", "D": "平", "L": "负"}
 
 
-def _fmt_match(m: dict, focus_team_id: int | None = None) -> str:
+def _fmt_match(m: dict, focus_team_id: int | None = None, prices: dict | None = None) -> str:
     """格式化一场比赛：日期 [赛事] 主 X-Y 客（可标注 focus 队胜平负）。"""
     fx = m.get("fixture", {})
     date = (fx.get("date") or "")[:10]
@@ -381,7 +383,7 @@ def _fmt_match(m: dict, focus_team_id: int | None = None) -> str:
         res = _RESULT_LABELS.get(_result_for(m, focus_team_id))
         if res:
             line += f"  ({res})"
-    return line
+    return line + _price_note(m, focus_team_id, prices)
 
 
 def _result_for(m: dict, team_id: int) -> str:
@@ -519,11 +521,12 @@ def _fetch_h2h(home_id: int, away_id: int,
     return kept, _kept_status(raw, kept)
 
 
-def _list_block(title: str, matches: list, focus_id: int | None, empty: str) -> str:
+def _list_block(title: str, matches: list, focus_id: int | None, empty: str,
+                prices: dict | None = None) -> str:
     if not matches:
         return empty
     lines = [title.format(n=len(matches))]
-    lines += [f"  {_fmt_match(m, focus_id)}" for m in matches]
+    lines += [f"  {_fmt_match(m, focus_id, prices)}" for m in matches]
     return "\n".join(lines)
 
 
@@ -905,6 +908,114 @@ def _lineups_text(items: list, home_id: int, away_id: int,
     return "\n".join(lines) if len(lines) > 1 else None
 
 
+# ─── 历史比赛的赛前报价（F05，读本库，不发请求） ────────────────────────────
+
+def _history_candidates(groups: list, fixture_id: int, before: datetime) -> list:
+    """近况与交锋里的历史比赛按 fixture.id 去重；排除本场、未完场、开球不早于本次截止和缺 ID 的。"""
+    seen, out = set(), []
+    for matches in groups:
+        for m in matches or []:
+            fid = (m.get("fixture") or {}).get("id")
+            teams = m.get("teams") or {}
+            dt = _fx_dt(m)
+            if (fid is None or fid == fixture_id or fid in seen or dt is None or dt >= before
+                    or _status(m) not in _FINISHED
+                    or (teams.get("home") or {}).get("id") is None
+                    or (teams.get("away") or {}).get("id") is None):
+                continue
+            seen.add(fid)
+            out.append(m)
+    return out
+
+
+def history_prices(conn, groups: list, fixture_id: int,
+                   before: datetime) -> tuple[dict, dict]:
+    """关联历史比赛在本库的赛前末次 1X2，返回 ({历史 fixture_id: 报价}, blocks 条目)。
+
+    截止时间取那场历史比赛自己的开球时间；先核对本库赛程的球队 ID 与开球时间（不按队名
+    模糊匹配），对不上的列 unmatched / kickoff_mismatch，战绩照常保留。至少两家完整报价
+    才去抽水算多庄概率（每家先 1/O 再平均后归一）；只有一家时只列原价。"""
+    from . import db
+    from .candidates import _avg_devig
+    eligible = _history_candidates(groups, fixture_id, before)
+    counts = {"eligible": len(eligible), "any": 0, "multi": 0, "bet365": 0,
+              "unmatched": 0, "kickoff_mismatch": 0}
+    if conn is None:
+        return {}, {**BlockStatus("error", "no_db").as_dict(), **counts}
+    prices: dict = {}
+    try:
+        for m in eligible:
+            fid = m["fixture"]["id"]
+            teams = m["teams"]
+            local = db.get_fixture_meta_any(conn, fid)
+            if local is None or (local[6], local[7]) != (teams["home"]["id"],
+                                                        teams["away"]["id"]):
+                counts["unmatched"] += 1
+                continue
+            local_kick = _parse_dt(local[8])
+            if local_kick != _fx_dt(m):
+                counts["kickoff_mismatch"] += 1
+                continue
+            rows = db.get_last_prematch_h2h(conn, fid, db.snapshot_time(local_kick))
+            if not rows:
+                continue
+            times = [_parse_dt(r[2]) for r in rows]
+            b365 = next((list(r[4:7]) for r in rows if r[0] == BET365_ID), None)
+            probs = _avg_devig([tuple(r[4:7]) for r in rows]) if len(rows) >= 2 else None
+            prices[fid] = {
+                "kickoff_utc": db.snapshot_time(local_kick), "books": len(rows),
+                "probs": probs, "bet365": b365,
+                "single": list(rows[0][4:7]) if len(rows) == 1 else None,
+                "minutes_before": round((local_kick - max(times)).total_seconds() / 60),
+                "span_minutes": round((max(times) - min(times)).total_seconds() / 60),
+                "rows": [list(r) for r in rows],
+            }
+            counts["any"] += 1
+            counts["multi"] += probs is not None
+            counts["bet365"] += b365 is not None
+    except sqlite3.Error as exc:
+        log.warning("历史赛前报价读取失败：%s", type(exc).__name__)
+        return {}, {**BlockStatus("error", "db_error").as_dict(), **counts}
+    if not eligible:
+        status = BlockStatus("empty", "empty_response", 0)
+    elif not counts["any"]:
+        status = BlockStatus("empty", "no_local_quotes", 0)
+    else:
+        status = BlockStatus("ok" if counts["any"] == len(eligible) else "partial",
+                             None, counts["multi"])
+    return prices, {**status.as_dict(), **counts}
+
+
+def _price_note(m: dict, team_id: int | None, prices: dict | None) -> str:
+    """逐场列表里的历史赛前报价：多庄去抽水后本队胜的隐含概率（开球前已知的市场估计）。"""
+    price = (prices or {}).get((m.get("fixture") or {}).get("id"))
+    if not price or team_id is None:
+        return ""
+    teams = m.get("teams") or {}
+    is_home = (teams.get("home") or {}).get("id") == team_id
+    if price["probs"]:
+        p = price["probs"][0 if is_home else 2]       # 当前队是历史客队时交换主客，平局不变
+        return f"｜{_HISTORY_LABEL}：本队胜 {p:.0%}（{price['books']} 家去抽水）"
+    odds = price["single"]
+    return f"｜{_HISTORY_LABEL}：仅 1 家 {odds[0]}/{odds[1]}/{odds[2]}，非多庄估计"
+
+
+def _history_line(block: dict) -> str:
+    n = block.get("eligible", 0)
+    if block["status"] == "error":
+        return f"历史赛前报价：{_why(block)}；战绩照常使用"
+    if not n:
+        return "历史赛前报价：近况与交锋里没有可核对的历史比赛"
+    extra = "".join(f"，{label} {block[key]} 场" for key, label in
+                    (("unmatched", "本库未匹配"), ("kickoff_mismatch", "开球时间不一致"))
+                    if block.get(key))
+    if not block["any"]:
+        return f"历史赛前报价：战绩已获取，{_HISTORY_LABEL}可用 0/{n}{extra}"
+    return (f"历史赛前报价（{_HISTORY_LABEL}，非 99 家平均终指）：去重后 {n} 场；"
+            f"多庄估计 {block['multi']}/{n}，Bet365 三项 {block['bet365']}/{n}，"
+            f"任一报价 {block['any']}/{n}{extra}")
+
+
 # ─── 事实表 ──────────────────────────────────────────────────────────────────
 
 def fact_table(*, home: str, away: str, home_id: int, away_id: int,
@@ -975,6 +1086,8 @@ def fact_table(*, home: str, away: str, home_id: int, away_id: int,
         draws = rec["d"] / rec["played"] if rec["played"] else 0.0
         lines.append(f"交锋 近{rec['played']}场（主队视角）{rec['w']}胜{rec['d']}平{rec['l']}负，"
                      f"场均总进球 {avg:.1f}，平局率 {draws:.0%}")
+    if "history_prices" in blocks:
+        lines.append(_history_line(blocks["history_prices"]))
     inj_st = blocks["injuries"]
     if inj_st["status"] == "unsupported":
         lines.append("伤停：" + _unsupported_text("伤停", coverage) + "；健康情况未知")
@@ -1278,6 +1391,8 @@ def build_fundamentals_ex(conn, fixture_id: int, now=None, *,
     injuries, injuries_by_team, injuries_ok = _injury_block(
         injuries_raw, injuries_st, home_id, away_id,
         coverage={"true": True, "false": False}.get(coverage["injuries"]))
+    prices, history_block = history_prices(
+        conn, [home_recent, away_recent, h2h], fixture_id, cutoff)
     blocks = {
         "form": _pair(home_recent_st, away_recent_st),
         "h2h": h2h_st.as_dict(),
@@ -1286,6 +1401,7 @@ def build_fundamentals_ex(conn, fixture_id: int, now=None, *,
         "injuries": injuries,
         "stats": _pair(home_stats_st, away_stats_st),
         "lineups": lineups,
+        "history_prices": history_block,
     }
     flags = {
         "has_form": blocks["form"]["status"] == "ok",
@@ -1329,7 +1445,7 @@ def build_fundamentals_ex(conn, fixture_id: int, now=None, *,
     )
     for st, matches, title, focus_id, empty_text in listings:
         if st.status != "error":
-            parts.append(_list_block(title, matches, focus_id, empty_text))
+            parts.append(_list_block(title, matches, focus_id, empty_text, prices))
     if tables:
         parts.append(_standings_text(tables, home_id, away_id))
     elif tables_st.status == "unsupported":
@@ -1395,7 +1511,7 @@ def build_fundamentals_ex(conn, fixture_id: int, now=None, *,
                          "h2h": h2h, "home_next": home_next, "away_next": away_next,
                          "standings": tables, "injuries": injuries_raw,
                          "home_stats": home_stats, "away_stats": away_stats,
-                         "lineups": lineups_raw},
+                         "lineups": lineups_raw, "history_prices": prices},
                 "facts": next((p for p in parts if p.startswith("【事实表】")), ""),
                 "text": text,
             }

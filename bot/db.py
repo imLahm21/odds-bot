@@ -723,6 +723,44 @@ def get_fundamental_snapshot(conn: sqlite3.Connection, fixture_id: int, kickoff_
             "payload": payload}, None
 
 
+# 历史比赛的赛前 1X2：先按「那场比赛自己的开球时间」过滤，再对每家公司取最后一组完整报价。
+# 原始库与归档同时刻重复时优先原始库；归档只用 node_last（只有 first 的庄不能冒充末次）；
+# julianday 比较兼容 Z / +00:00 两种 UTC 写法。
+_PREMATCH_H2H_SQL = """
+WITH q AS (
+    SELECT bookmaker_id, bookmaker, snapshot_utc, source_updated_utc,
+           home_odds, draw_odds, away_odds, 0 AS src, id AS seq
+    FROM odds_history
+    WHERE fixture_id = :fid AND market = 'h2h' AND julianday(snapshot_utc) < julianday(:kickoff)
+    UNION ALL
+    SELECT bookmaker_id, bookmaker, snapshot_utc, source_updated_utc,
+           home_odds, draw_odds, away_odds, 1 AS src, rowid AS seq
+    FROM odds_archive
+    WHERE fixture_id = :fid AND market = 'h2h' AND kind = 'node_last'
+      AND julianday(snapshot_utc) < julianday(:kickoff)
+), ranked AS (
+    SELECT *, ROW_NUMBER() OVER (
+        PARTITION BY bookmaker_id
+        ORDER BY julianday(snapshot_utc) DESC, src ASC, seq DESC
+    ) AS rn
+    FROM q
+    WHERE home_odds > 1 AND draw_odds > 1 AND away_odds > 1
+      AND (source_updated_utc IS NULL OR julianday(source_updated_utc) < julianday(:kickoff))
+)
+SELECT bookmaker_id, bookmaker, snapshot_utc, source_updated_utc,
+       home_odds, draw_odds, away_odds
+FROM ranked WHERE rn = 1 ORDER BY bookmaker_id
+"""
+
+
+def get_last_prematch_h2h(conn: sqlite3.Connection, fixture_id: int,
+                          kickoff_utc: str) -> list[tuple]:
+    """某场历史比赛开球前每家公司最后一组完整 1X2（只读，不发请求）。
+    返回 (bookmaker_id, bookmaker, snapshot_utc, source_updated_utc, 主, 平, 客) 列表。"""
+    return conn.execute(_PREMATCH_H2H_SQL,
+                        {"fid": fixture_id, "kickoff": kickoff_utc}).fetchall()
+
+
 def archive_old(conn: sqlite3.Connection, days: int = 30) -> tuple[int, int]:
     """把将被 cleanup_old 删除的比赛按精简口径写入 odds_archive / fixtures_archive。
     返回 (归档场数, 归档行数)。须在 cleanup_old 之前调用；失败时调用方不应继续清理。"""

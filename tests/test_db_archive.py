@@ -141,5 +141,33 @@ class TestFundamentalSnapshots(unittest.TestCase):
         self.assertEqual(self._get("16:00")[0]["id"], self.late)
 
 
+class TestPrematchH2H(unittest.TestCase):
+    """计划 7.2 验收：按该场自己的开球时间截止，每家取最后一组完整报价。"""
+
+    def test_last_complete_quote_before_kickoff(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.executescript(db.SCHEMA)
+        kick = "2026-12-13T16:30:00.000000Z"
+        conn.execute("INSERT INTO fixtures(fixture_id,league_id,home_team,away_team,commence_utc) "
+                     "VALUES(7,39,'H','A',?)", (kick,))
+        for tm, price in [("15:40", 2.10), ("16:15", 2.20), ("16:29", 0.0), ("16:30", 9.90)]:
+            conn.execute(
+                "INSERT INTO odds_history(fixture_id,snapshot_utc,bookmaker_id,bookmaker,market,"
+                "home_odds,draw_odds,away_odds) VALUES(7,?,8,'Bet365','h2h',?,3.2,3.4)",
+                (f"2026-12-13T{tm}:00Z", price))
+        for book, kind, tm, price in [(8, "node_last", "16:15", 2.01),
+                                      (10, "first", "16:16", 1.90),
+                                      (11, "node_last", "16:10", 2.30)]:
+            conn.execute(
+                "INSERT INTO odds_archive(fixture_id,kind,snapshot_utc,bookmaker_id,bookmaker,"
+                "market,home_odds,draw_odds,away_odds) VALUES(7,?,?,?,'B','h2h',?,3.2,3.4)",
+                (kind, f"2026-12-13T{tm}:00Z", book, price))
+        rows = db.get_last_prematch_h2h(conn, 7, kick)
+        # 16:29 主胜为 0 被排除 → Bet365 取 16:15；同刻归档价让位原始库；只有 first 的庄不计
+        self.assertEqual([(r[0], r[4]) for r in rows], [(8, 2.20), (11, 2.30)])
+        self.assertIsNone(rows[0][3])                       # 更新时间未知，不用抓取时间代填
+
+
 if __name__ == "__main__":
     unittest.main()
