@@ -23,6 +23,7 @@
 
 import logging
 import re
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -159,6 +160,8 @@ _FORM_SIDE_PREFIX = "【近况可用侧】"
 _FORM_SIDE_RE = re.compile(rf"^{_FORM_SIDE_PREFIX}(主|客)$", re.M)
 FUND_BLOCK_PENALTY = 3         # CLAUDE.md 数据质量：基本面每缺一块扣 3 分
 FUND_PENALTY_CAP = 15          # 上限 15
+_COVERAGE_TTL_S = 24 * 3600    # 联赛覆盖缓存有效期（进程内，按 (league_id, season)）
+_COVERAGE_KEYS = ("standings", "injuries", "lineups")
 _TAIL_NOTE = "⚠️ 缺失的数据不要编造；统计数字以【事实表】为准，逐场列表仅供核对。"
 
 
@@ -194,8 +197,10 @@ _REASON_TEXT = {
     "request_failed": "请求失败",
     "invalid_response": "响应结构异常",
     "foreign_fixture": "返回数据不属于本场",
-    "missing_meta": "无此比赛的元数据",
+    "fixture_not_found": "无此比赛的元数据",
     "missing_ids": "缺少球队 ID",
+    "missing_meta": "缺联赛或赛季元数据",
+    "coverage_false": "本赛事该赛季不覆盖",
     "empty_response": "接口成功，无记录",
     "not_listed": "未列记录",
     "not_found": "未找到",
@@ -212,11 +217,17 @@ def _error_detail(reason: str | None) -> str:
     return _REASON_TEXT.get(reason, reason)
 
 
+_NOT_REQUESTED = {"fixture_not_found", "missing_ids", "missing_meta"}
+
+
 def _why(st: dict) -> str:
     """单个状态的可读原因（报告与缺块说明共用）。"""
     reason = st.get("reason") or ""
     if st["status"] == "error":
-        return f"拉取失败（{_error_detail(reason)}）"
+        verb = "未请求" if reason in _NOT_REQUESTED else "拉取失败"
+        return f"{verb}（{_error_detail(reason)}）"
+    if st["status"] == "unsupported":
+        return "本赛事该赛季不覆盖（未请求）"
     if reason == "filtered_empty":
         return f"接口有 {st.get('raw_count')} 条记录，过滤后无适用项"
     if reason == "window_unconfirmed":
@@ -230,10 +241,14 @@ def _block_why(block: dict) -> str:
              for side, label in (("home", "主队"), ("away", "客队"))
              if side in block and block[side]["status"] != "ok"]
     text = "；".join(sides) if sides else _why(block)
-    if "coverage" in block and block["status"] == "empty":      # 伤停：无记录 ≠ 全员健康
-        text += ("（联赛覆盖未确认，健康情况未知）" if block["coverage"] == "unknown"
-                 else "（健康情况未知）")
+    if block["status"] == "empty" and block.get("coverage") == "unknown":
+        text += "（联赛覆盖未确认）"
     return text
+
+
+def _unsupported_text(label: str, coverage: dict) -> str:
+    return (f"本赛事该赛季不覆盖{label}（联赛 {coverage['league_id']} / "
+            f"{coverage['season']} 赛季，未请求）")
 
 
 def _resp(data) -> list:
@@ -392,6 +407,57 @@ def form_string(matches: list, team_id: int, n: int = 5) -> str:
     """近 n 场 form 串（左旧右新），如 WDWWL。"""
     recent = matches[:n]
     return "".join(_result_for(m, team_id) or "?" for m in reversed(recent))
+
+
+# ─── 联赛覆盖（/leagues，F02） ─────────────────────────────────────────────────
+
+_coverage_cache: dict[tuple[int, int], tuple[float, dict]] = {}
+_clock = time.monotonic        # 缓存到期用单调时钟；测试替换它模拟过期，不做真实 sleep
+
+
+def _coverage_flag(value) -> str:
+    return "true" if value is True else "false" if value is False else "unknown"
+
+
+def _fetch_league_seasons(league_id: int, season: int) -> tuple[list, BlockStatus]:
+    """该联赛该赛季的 seasons 条目：先匹配 league.id，再匹配 seasons[].year。"""
+    items = _resp(api_client.api_get("/leagues", {"id": league_id, "season": season}))
+    found = [s for item in items if (item.get("league") or {}).get("id") == league_id
+             for s in (item.get("seasons") if isinstance(item.get("seasons"), list) else [])
+             if isinstance(s, dict) and s.get("year") == season]
+    return found, _kept_status(items, found)
+
+
+def _league_coverage(league_id: int | None, season: int | None) -> dict:
+    """联赛该赛季的 standings / injuries / lineups 覆盖，各为 "true" / "false" / "unknown"。
+
+    用赛程元数据里的真实赛季。只缓存唯一匹配到该赛季的结果（进程内 24 小时）；
+    请求失败、找不到或匹配不唯一一律 unknown 且不缓存——unknown 不是 false，实际数据照常请求。
+    覆盖只看 coverage.standings / coverage.injuries / coverage.fixtures.lineups。"""
+    base = {"league_id": league_id, "season": season, "status": "ok", "reason": None,
+            "fetched_at_utc": None, **{k: "unknown" for k in _COVERAGE_KEYS}}
+    if league_id is None or season is None:
+        return {**base, "status": "error", "reason": "missing_meta"}
+    key = (league_id, season)
+    hit = _coverage_cache.get(key)
+    if hit and _clock() - hit[0] < _COVERAGE_TTL_S:
+        return dict(hit[1])
+    seasons, status = _safe("联赛覆盖", _fetch_league_seasons, league_id, season)
+    if status.status == "error":
+        return {**base, "status": "error", "reason": status.reason}
+    if len(seasons) != 1:
+        return {**base, "status": "empty",
+                "reason": "season_not_found" if not seasons else "season_ambiguous"}
+    cov = seasons[0].get("coverage")
+    cov = cov if isinstance(cov, dict) else {}
+    fixtures = cov.get("fixtures") if isinstance(cov.get("fixtures"), dict) else {}
+    result = {**base,
+              "fetched_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+              "standings": _coverage_flag(cov.get("standings")),
+              "injuries": _coverage_flag(cov.get("injuries")),
+              "lineups": _coverage_flag(fixtures.get("lineups"))}
+    _coverage_cache[key] = (_clock(), result)
+    return dict(result)
 
 
 # ─── 各块拉取 ────────────────────────────────────────────────────────────────
@@ -579,10 +645,10 @@ def _injury_block(items: list | None, fetched: BlockStatus, home_id: int, away_i
     """伤停块：按队归属 + 完整性判据（计划 2.3），返回 (blocks 条目, 按队名单, 是否满足)。
 
     满足 = 有可归属本场的记录，或联赛该赛季覆盖明确为 True 且成功返回空列表。
-    coverage：True / False / None（未知）。F02 接入覆盖查询前调用方不传，按未知处理——
-    成功但无记录只记 empty，不能当作「伤停齐全」，更不能推断全员健康。"""
-    cov = "unknown" if coverage is None else str(bool(coverage)).lower()
-    if fetched.status == "error":
+    coverage：True / False / None（未知）。覆盖未知时成功但无记录只记 empty，
+    不能当作「伤停齐全」；任何情况下空名单都不能推断全员健康。"""
+    cov = _coverage_flag(coverage)
+    if fetched.status in ("error", "unsupported"):
         return {**fetched.as_dict(), "coverage": cov}, None, False
     by_team: dict = {home_id: [], away_id: []}
     for item in items:
@@ -705,7 +771,8 @@ def fact_table(*, home: str, away: str, home_id: int, away_id: int,
                home_recent: list | None, away_recent: list | None,
                home_next: list | None, away_next: list | None,
                h2h: list | None, standings_rows: dict,
-               injuries: dict | None, league_id: int | None = None) -> str:
+               injuries: dict | None, league_id: int | None = None,
+               coverage: dict | None = None) -> str:
     """代码计算的基本面事实表（F6）。
 
     有无数据、失败原因一律读 blocks（与标志行、缺块扣分同一份状态）：请求失败写「拉取失败」
@@ -768,7 +835,11 @@ def fact_table(*, home: str, away: str, home_id: int, away_id: int,
         lines.append(f"交锋 近{rec['played']}场（主队视角）{rec['w']}胜{rec['d']}平{rec['l']}负，"
                      f"场均总进球 {avg:.1f}，平局率 {draws:.0%}")
     inj_st = blocks["injuries"]
-    if inj_st["status"] != "ok":
+    if inj_st["status"] == "unsupported":
+        lines.append("伤停：" + _unsupported_text("伤停", coverage) + "；健康情况未知")
+    elif inj_st["status"] == "empty":
+        lines.append("伤停：" + _block_why(inj_st) + "；健康情况未知")
+    elif inj_st["status"] != "ok":
         lines.append("伤停：" + _block_why(inj_st))
     else:
         def inj(tid):
@@ -782,8 +853,11 @@ def fact_table(*, home: str, away: str, home_id: int, away_id: int,
     hr, ar = standings_rows.get(home_id), standings_rows.get(away_id)
     if st["status"] == "error":
         lines.append("积分榜：" + _why(st))
+    elif st["status"] == "unsupported":
+        lines.append("积分榜：" + _unsupported_text("积分榜", coverage))
     elif st.get("reason") == "empty_response":
-        lines.append("积分榜：接口成功，无积分榜（国家队赛事/杯赛常见）")
+        lines.append("积分榜：接口成功，无积分榜（国家队赛事/杯赛常见）"
+                     + ("（联赛覆盖未确认）" if st.get("coverage") == "unknown" else ""))
     elif not (hr or ar):
         lines.append("积分榜：两队均未在积分榜中找到")
     elif st["status"] == "ok":
@@ -883,7 +957,7 @@ def build_fundamentals_ex(conn, fixture_id: int,
     from . import db
     meta = db.get_fixture_meta(conn, fixture_id)
     if not meta:
-        return "（无此比赛的基本面）", _unavailable_flags("missing_meta")
+        return "（无此比赛的基本面）", _unavailable_flags("fixture_not_found")
     (_fid, league_id, league_name, season, home, away,
      home_id, away_id, commence) = meta
     home_raw, away_raw = home, away
@@ -905,9 +979,20 @@ def build_fundamentals_ex(conn, fixture_id: int,
         return "\n".join(parts), flags
 
     errors: list[str] = []
+    # 同一场只读一次覆盖表；查询失败只把能力记为 unknown，实际数据照常请求
+    coverage = _league_coverage(league_id, season)
+    if coverage["status"] == "error" and coverage["reason"] != "missing_meta":
+        errors.append(f"【联赛覆盖】{_why(coverage)}，覆盖按未确认处理")
 
-    def grab(label, fn, *args):
-        value, status = _safe(label, fn, *args)
+    def grab(label, fn, *args, cov: str | None = None, needs_meta: bool = False):
+        """cov：覆盖明确为 false 的接口不请求，记 unsupported；
+        needs_meta：缺联赛或赛季时不请求，记缺元数据。"""
+        if cov is not None and coverage[cov] == "false":
+            return None, BlockStatus("unsupported", "coverage_false")
+        if needs_meta and (league_id is None or season is None):
+            value, status = None, BlockStatus("error", "missing_meta")
+        else:
+            value, status = _safe(label, fn, *args)
         if status.status == "error":
             errors.append(f"【{label}】{_why(status.as_dict())}")
         return value, status
@@ -917,14 +1002,17 @@ def build_fundamentals_ex(conn, fixture_id: int,
     h2h, h2h_st = grab("历史交锋", _fetch_h2h, home_id, away_id, cutoff)
     home_next, home_next_st = grab(f"{home} 未来赛程", _fetch_upcoming, home_id, cutoff)
     away_next, away_next_st = grab(f"{away} 未来赛程", _fetch_upcoming, away_id, cutoff)
-    tables, tables_st = grab("积分榜", _standings_tables, league_id, season)
-    injuries_raw, injuries_st = grab("伤停", _fetch_injuries, fixture_id)
+    tables, tables_st = grab("积分榜", _standings_tables, league_id, season,
+                             cov="standings", needs_meta=True)
+    injuries_raw, injuries_st = grab("伤停", _fetch_injuries, fixture_id, cov="injuries")
     home_stats, home_stats_st = grab(
-        f"{home} 赛季统计", _fetch_team_stats, home_id, league_id, season)
+        f"{home} 赛季统计", _fetch_team_stats, home_id, league_id, season, needs_meta=True)
     away_stats, away_stats_st = grab(
-        f"{away} 赛季统计", _fetch_team_stats, away_id, league_id, season)
+        f"{away} 赛季统计", _fetch_team_stats, away_id, league_id, season, needs_meta=True)
     lineups_raw = None
-    if kickoff is None:
+    if coverage["lineups"] == "false":
+        lineups = BlockStatus("unsupported", "coverage_false").as_dict()
+    elif kickoff is None:
         lineups = BlockStatus("not_due", "kickoff_unknown").as_dict()
     elif (kickoff - now).total_seconds() <= LINEUPS_WINDOW_MIN * 60:
         lineups_raw, lineups_st = grab("首发", _fetch_lineups, fixture_id)
@@ -933,8 +1021,11 @@ def build_fundamentals_ex(conn, fixture_id: int,
         lineups = BlockStatus("not_due", "outside_window").as_dict()
 
     standings, standings_rows = _standings_block(tables, tables_st, home_id, away_id)
+    standings["coverage"] = coverage["standings"]
+    lineups["coverage"] = coverage["lineups"]
     injuries, injuries_by_team, injuries_ok = _injury_block(
-        injuries_raw, injuries_st, home_id, away_id)
+        injuries_raw, injuries_st, home_id, away_id,
+        coverage={"true": True, "false": False}.get(coverage["injuries"]))
     blocks = {
         "form": _pair(home_recent_st, away_recent_st),
         "h2h": h2h_st.as_dict(),
@@ -953,6 +1044,7 @@ def build_fundamentals_ex(conn, fixture_id: int,
     }
     flags["missing"] = [label for key, label in _BLOCK_KEYS if not flags[key]]
     flags["blocks"] = blocks
+    flags["coverage"] = coverage
 
     parts.append(_flag_line(flags))
     if flags["missing"]:
@@ -968,7 +1060,7 @@ def build_fundamentals_ex(conn, fixture_id: int,
         blocks=blocks, home_recent=home_recent, away_recent=away_recent,
         home_next=home_next, away_next=away_next, h2h=h2h,
         standings_rows=standings_rows, injuries=injuries_by_team,
-        league_id=league_id))
+        league_id=league_id, coverage=coverage))
 
     # 逐场列表：请求失败的不出列表（失败原因见文末），成功但无记录的写明「接口成功」
     listings = (
@@ -988,8 +1080,11 @@ def build_fundamentals_ex(conn, fixture_id: int,
             parts.append(_list_block(title, matches, focus_id, empty_text))
     if tables:
         parts.append(_standings_text(tables, home_id, away_id))
+    elif tables_st.status == "unsupported":
+        parts.append("【积分榜】" + _unsupported_text("积分榜", coverage))
     elif tables_st.status == "empty":
-        parts.append("【积分榜】接口成功，无数据（国家队赛事/杯赛通常无积分榜）")
+        parts.append("【积分榜】接口成功，无数据（国家队赛事/杯赛通常无积分榜）"
+                     + ("（联赛覆盖未确认）" if coverage["standings"] == "unknown" else ""))
     stats_lines = []
     for stats, st, label in ((home_stats, home_stats_st, home),
                              (away_stats, away_stats_st, away)):
@@ -1001,8 +1096,10 @@ def build_fundamentals_ex(conn, fixture_id: int,
         parts.append(f"【赛季统计（{league_name} {season}）】\n" + "\n".join(stats_lines))
     if injuries["status"] == "ok":
         parts.append(_injuries_text(injuries_by_team, home_id, away_id, home, away))
+    elif injuries["status"] == "unsupported":
+        parts.append("【伤停】" + _unsupported_text("伤停", coverage) + "；健康情况未知")
     elif injuries["status"] == "empty":
-        parts.append("【伤停】（/injuries，开球前名单）" + _block_why(injuries))
+        parts.append("【伤停】（/injuries，开球前名单）" + _block_why(injuries) + "；健康情况未知")
     if lineups_raw:
         lineup_block = _lineups_text(lineups_raw, home_id, away_id, home, away)
         if lineup_block:

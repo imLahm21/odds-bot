@@ -80,9 +80,45 @@ def _missing_line(text: str) -> str:
 
 EPL_META = (1557428, 39, "Premier League", 2026, "Brentford", "Liverpool",
             HOME_ID, AWAY_ID, KICKOFF)
+# 计划 4.2 固定输入：同联赛错误年份放在前面，确保按赛季匹配
+LEAGUE_307 = {"response": [{"league": {"id": 307}, "seasons": [
+    {"year": 2025, "coverage": {"injuries": True}},
+    {"year": 2026, "coverage": {"standings": True, "injuries": False,
+                                "fixtures": {"lineups": True}}},
+]}]}
+SAUDI_META = (1603089, 307, "Pro League", 2026, "Home FC", "Away FC",
+              HOME_ID, AWAY_ID, KICKOFF)
 
 
-class TestKickoffCutoff(unittest.TestCase):
+def _beyond_window(team_id: int) -> dict:
+    """一条晚于「开球 + 14 天」的后续赛程，使该队 14 天窗口可确认（窗口内 0 场）。"""
+    return {"response": [{
+        "fixture": {"id": 9000 + team_id, "date": "2026-11-20T15:00:00+00:00",
+                    "status": {"short": "NS"}},
+        "league": {"id": 307, "name": "Pro League"},
+        "teams": {"home": {"id": team_id, "name": "X"}, "away": {"id": 1, "name": "Y"}},
+        "goals": {"home": None, "away": None}}]}
+
+
+def _spy(calls: list, overrides=None):
+    inner = _dispatch(overrides)
+
+    def fake(endpoint, params=None, max_retries=3):
+        calls.append((endpoint, dict(params or {})))
+        return inner(endpoint, params, max_retries)
+    return fake
+
+
+def _endpoints(calls: list) -> list:
+    return [endpoint for endpoint, _ in calls]
+
+
+class _Case(unittest.TestCase):
+    def setUp(self):
+        fundamentals._coverage_cache.clear()     # 覆盖缓存按进程保存，用例之间清空
+
+
+class TestKickoffCutoff(_Case):
     def test_matches_after_kickoff_are_excluded(self):
         text, _ = _build(EPL_META)
         # 本场（10-17 1-2）及之后的比赛不得出现在近况里
@@ -106,7 +142,7 @@ class TestKickoffCutoff(unittest.TestCase):
         self.assertIn("2026-10-25", block)
 
 
-class TestStandingsById(unittest.TestCase):
+class TestStandingsById(_Case):
     def test_csl_rows_match_by_team_id_with_chinese_labels(self):
         meta = (1, 169, "Super League", 2026, "Beijing Guoan", "Shanghai Shenhua",
                 CSL_HOME, CSL_AWAY, KICKOFF)
@@ -124,7 +160,7 @@ class TestStandingsById(unittest.TestCase):
         self.assertIn("form WDLWW", line)
 
 
-class TestBlockIsolation(unittest.TestCase):
+class TestBlockIsolation(_Case):
     def test_one_failing_block_keeps_the_others(self):
         text, flags = _build(EPL_META, {"/standings": RuntimeError("boom")})
         self.assertIn("【积分榜】拉取失败（RuntimeError）", text)
@@ -134,8 +170,9 @@ class TestBlockIsolation(unittest.TestCase):
         self.assertIn("【伤停】", text)
         self.assertIn("积分榜", flags["missing"])
         self.assertIn("积分榜", _missing_line(text))
-        self.assertEqual(flags["blocks"]["standings"],
-                         {"status": "error", "reason": "exception:RuntimeError", "count": None})
+        st = flags["blocks"]["standings"]
+        self.assertEqual((st["status"], st["reason"], st["count"]),
+                         ("error", "exception:RuntimeError", None))
 
     def test_injuries_none_is_request_failure(self):
         text, flags = _build(EPL_META, {"/injuries": None})
@@ -236,7 +273,7 @@ class TestBlockIsolation(unittest.TestCase):
         self.assertNotIn("Player A", text)
 
 
-class TestFlagsAndFacts(unittest.TestCase):
+class TestFlagsAndFacts(_Case):
     def test_flag_line_round_trips(self):
         text, flags = _build(EPL_META)
         parsed = fundamentals.parse_flags(text)
@@ -318,6 +355,114 @@ class TestFlagsAndFacts(unittest.TestCase):
         self.assertIn("Brentford 阵型 4-3-3：H0", text)
         self.assertNotIn("Liverpool 阵型", text)
         self.assertNotIn("—：", text)
+
+
+class TestLeagueCoverage(_Case):
+    def test_unsupported_injuries_are_not_requested(self):
+        calls = []
+        overrides = {"/leagues": LEAGUE_307,
+                     ("/fixtures", "next", HOME_ID): _beyond_window(HOME_ID),
+                     ("/fixtures", "next", AWAY_ID): _beyond_window(AWAY_ID)}
+        text, flags = _build(SAUDI_META, reply=_spy(calls, overrides))
+        endpoints = _endpoints(calls)
+        self.assertNotIn("/injuries", endpoints)
+        self.assertEqual([p for e, p in calls if e == "/leagues"], [{"id": 307, "season": 2026}])
+        inj = flags["blocks"]["injuries"]
+        self.assertEqual((inj["status"], inj["reason"], inj["count"], inj["coverage"]),
+                         ("unsupported", "coverage_false", None, "false"))
+        self.assertEqual({k: flags["coverage"][k] for k in ("standings", "injuries", "lineups")},
+                         {"standings": "true", "injuries": "false", "lineups": "true"})
+        # 其他四块齐全时只缺伤停一块，按旧表扣 3 分；不支持不算接口故障
+        self.assertEqual(flags["missing"], ["伤停"])
+        self.assertIn("本场扣 3 分", _missing_line(text))
+        self.assertIn("伤停：本赛事该赛季不覆盖伤停（联赛 307 / 2026 赛季，未请求）", _facts(text))
+        self.assertNotIn("拉取失败", text)
+        self.assertNotIn("0 人", text)
+
+    def test_coverage_is_matched_and_cached_per_season(self):
+        calls = []
+        reply = _spy(calls, {"/leagues": LEAGUE_307})
+        clock = [1000.0]
+        meta_2025 = SAUDI_META[:3] + (2025,) + SAUDI_META[4:]
+
+        def leagues():
+            return [p["season"] for e, p in calls if e == "/leagues"]
+        with patch.object(fundamentals, "_clock", lambda: clock[0]):
+            _build(SAUDI_META, reply=reply)
+            _build(SAUDI_META, reply=reply)
+            self.assertEqual(leagues(), [2026])               # 同年两次只查一次覆盖
+            self.assertNotIn("/injuries", _endpoints(calls))
+            text, flags = _build(meta_2025, reply=reply)      # 不复用 2026 的 false
+            self.assertEqual(leagues(), [2026, 2025])
+            self.assertEqual(_endpoints(calls).count("/injuries"), 1)
+            self.assertEqual(flags["coverage"]["injuries"], "true")
+            self.assertIn("Player A", text)
+            clock[0] += 24 * 3600 + 1                         # 过期后重新查询
+            _build(SAUDI_META, reply=reply)
+            self.assertEqual(leagues(), [2026, 2025, 2026])
+
+    def test_unknown_coverage_keeps_requesting_real_data(self):
+        wrong_year = {"response": [{"league": {"id": 307}, "seasons": [
+            {"year": 2025, "coverage": {"injuries": False}}]}]}
+        no_field = {"response": [{"league": {"id": 307}, "seasons": [
+            {"year": 2026, "coverage": {"standings": True}}]}]}
+        for name, leagues, cached in (("none", None, False), ("wrong_year", wrong_year, False),
+                                      ("no_field", no_field, True)):
+            with self.subTest(name):
+                fundamentals._coverage_cache.clear()
+                calls = []
+                reply = _spy(calls, {"/leagues": leagues})
+                text, flags = _build(SAUDI_META, reply=reply)
+                self.assertIn("/injuries", _endpoints(calls))
+                self.assertEqual(flags["coverage"]["injuries"], "unknown")
+                self.assertEqual(flags["blocks"]["injuries"]["status"], "ok")
+                self.assertTrue(flags["has_injuries"])
+                self.assertIn("Player A", text)
+                _build(SAUDI_META, reply=reply)
+                # 请求失败、找不到该赛季都不缓存；有效匹配（仅缺字段）才缓存
+                self.assertEqual(_endpoints(calls).count("/leagues"), 1 if cached else 2)
+        fundamentals._coverage_cache.clear()
+        self.assertIn("【联赛覆盖】拉取失败（请求失败），覆盖按未确认处理", _build(
+            SAUDI_META, {"/leagues": None})[0])
+
+    def test_confirmed_coverage_makes_empty_injuries_complete(self):
+        epl = {"response": [{"league": {"id": 39}, "seasons": [{"year": 2026, "coverage": {
+            "standings": True, "injuries": True, "fixtures": {"lineups": True}}}]}]}
+        text, flags = _build(EPL_META, {"/leagues": epl, "/injuries": {"response": []}})
+        self.assertEqual(flags["blocks"]["injuries"]["status"], "empty")
+        self.assertTrue(flags["has_injuries"])
+        self.assertNotIn("伤停", flags["missing"])
+        self.assertIn("伤停：接口成功，无记录；健康情况未知", _facts(text))
+        self.assertNotIn("联赛覆盖未确认", text)
+        self.assertNotIn("拉取失败", text)
+
+    def test_unsupported_standings_and_lineups_are_skipped(self):
+        cov = {"response": [{"league": {"id": 39}, "seasons": [{"year": 2026, "coverage": {
+            "standings": False, "injuries": True, "fixtures": {"lineups": False}}}]}]}
+        calls = []
+        text, flags = _build(EPL_META, reply=_spy(calls, {"/leagues": cov}))
+        self.assertNotIn("/standings", _endpoints(calls))
+        self.assertNotIn("/fixtures/lineups", _endpoints(calls))   # 已在首发窗口内
+        self.assertEqual(flags["blocks"]["standings"]["status"], "unsupported")
+        self.assertEqual(flags["blocks"]["lineups"]["status"], "unsupported")
+        self.assertFalse(flags["has_standings"])
+        self.assertIn("【积分榜】本赛事该赛季不覆盖积分榜（联赛 39 / 2026 赛季，未请求）", text)
+
+    def test_missing_league_or_season_skips_only_dependent_requests(self):
+        meta = EPL_META[:1] + (None, "Unknown Cup", None) + EPL_META[4:]
+        calls = []
+        text, flags = _build(meta, reply=_spy(calls))
+        endpoints = _endpoints(calls)
+        for skipped in ("/leagues", "/standings", "/teams/statistics"):
+            self.assertNotIn(skipped, endpoints)
+        self.assertIn("/fixtures/headtohead", endpoints)
+        self.assertIn("/injuries", endpoints)
+        st = flags["blocks"]["standings"]
+        self.assertEqual((st["status"], st["reason"], st["count"]),
+                         ("error", "missing_meta", None))
+        self.assertEqual(flags["coverage"]["reason"], "missing_meta")
+        self.assertTrue(flags["has_form"])
+        self.assertIn("【积分榜】未请求（缺联赛或赛季元数据）", text)
 
 
 if __name__ == "__main__":
