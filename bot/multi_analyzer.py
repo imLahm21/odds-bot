@@ -618,6 +618,11 @@ def _basic_report_issues(report: str, focus_required: bool = False,
         mismatches = _candidate_mismatches(report or "", bundle)
         if mismatches:
             issues.append("第 8 节候选表与代码候选表不一致：" + "；".join(mismatches[:5]))
+        # 程序生成的基本面：质量分要能按「非基本面扣分合计 + 代码缺块扣分」核定
+        _, quality_issue = analyzer.apply_fund_quality(report or "",
+                                                       bundle.get("fundamentals", ""))
+        if quality_issue:
+            issues.append(quality_issue + "（基本面质量分无法程序核定）")
     return issues
 
 
@@ -1076,6 +1081,10 @@ def run(csv_text: str, fundamentals: str, home: str, away: str,
     # 最终出稿模型：合并实际产出正文的模型；修复稿被采纳时 _adopt_repair_route 已改成修复模型
     if synthesis.get("model"):
         finalize_kwargs["writer_model"] = str(synthesis["model"])
+    # 最后一次修复之后、定稿之前锁定质量分（只执行这一次）；仍核不了时报告带警示行
+    report, quality_issue = analyzer.apply_fund_quality(report, fundamentals)
+    if quality_issue:
+        audit = {**(audit or {}), "quality_unverified": quality_issue}
     report = analyzer.finalize_decision(report, home, away, league, **finalize_kwargs)
     if apply_focus_modes:
         report = focus.stamp(report, focus_obj)

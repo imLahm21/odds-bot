@@ -2764,9 +2764,14 @@ def _run_sop(chat_id: int, fid: int, extra_instruction: str = "",
 
 
 def _audit_notice(audit: dict | None) -> str:
-    """全模型审计未通过时发给用户的一句话（WP-9.4）；通过或无审计返回空串。"""
-    if not audit or audit.get("ok"):
+    """全模型审计未通过时发给用户的一句话（WP-9.4）；通过或无审计返回空串。
+    质量分无法按基本面扣分核定时，另附一句「质量分未核实」。"""
+    if not audit:
         return ""
+    quality = audit.get("quality_unverified")
+    quality_note = f"⚠️ 质量分未核实：{quality}" if quality else ""
+    if audit.get("ok"):
+        return quality_note
     blockers = multi_analyzer._audit_blockers(audit)
     if audit.get("audit_error") and not blockers:
         text = "⚠️ 审计未完成：审计模型链失败（详见报告末尾的执行记录）"
@@ -2774,7 +2779,7 @@ def _audit_notice(audit: dict | None) -> str:
         text = f"⚠️ 审计未通过：{len(blockers)} 项阻断问题（详见报告末尾的执行记录）"
     if audit.get("repair_rejected"):
         text += "\n修复稿未通过验收，以下为原稿"
-    return text
+    return text + (f"\n{quality_note}" if quality_note else "")
 
 
 def _send_audit_notice(chat_id: int, audit: dict | None) -> None:

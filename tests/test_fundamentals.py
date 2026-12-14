@@ -894,6 +894,94 @@ class TestSeasonStats(_Case):
         self.assertEqual(flags["blocks"]["stats"]["home"]["check"], "conflict")
 
 
+def _fund_text(missing: list) -> str:
+    flags = {key: label not in missing for key, label in fundamentals._BLOCK_KEYS}
+    return "=== 基本面 ===\n" + fundamentals._flag_line(flags)
+
+
+def _report(non_fund: str | None = "5", quality: str = "90 / 100（模型自算）") -> str:
+    lines = ["## 比赛：H vs A", "### 7. 最终精算结论", "- **信号强度**：无"]
+    if non_fund is not None:
+        lines.append(f"- **非基本面扣分合计**：{non_fund}")
+    lines += [f"- **数据质量**：{quality}", "- **风险提示**：数据质量 70 只是举例",
+              "### 8. 投注决策", "- **数据质量**：12 / 100（第 8 节的数字不算）"]
+    return "\n".join(lines) + "\n"
+
+
+class TestQualityLock(_Case):
+    """F09：程序产生五项标志时，第 7 节数据质量 = 100 − 非基本面扣分 − 基本面缺块扣分。"""
+
+    def test_examples_from_the_plan(self):
+        from bot import typesafe_decisions
+        # 其他项扣 5 + 缺伤停、赛程 → 89；五项齐全（只缺首发或历史报价不算缺块）→ 95；
+        # 全部核心接口失败且其他项不扣分 → 85
+        cases = [(["赛程", "伤停"], "5", 89), ([], "5", 95),
+                 (["近况", "交锋", "赛程", "积分榜", "伤停"], "0", 85)]
+        for missing, non_fund, expected in cases:
+            report, issue = analyzer.apply_fund_quality(_report(non_fund), _fund_text(missing))
+            self.assertIsNone(issue)
+            self.assertEqual(typesafe_decisions.parse_data_quality(report), expected, missing)
+            self.assertIn("第 8 节的数字不算", report)                    # 只改第 7 节
+            self.assertIn("- **数据质量**：12 / 100", report)
+            again, _ = analyzer.apply_fund_quality(report, _fund_text(missing))
+            self.assertEqual(again, report)                               # 重复执行结果不变
+        report, _ = analyzer.apply_fund_quality(_report(), _fund_text(["伤停", "赛程"]))
+        self.assertIn("- **数据质量**： 89 / 100（扣分构成：非基本面 5；基本面缺块 2 块，扣 6；程序核定）",
+                      report)
+
+    def test_missing_or_conflicting_non_fund_line_is_not_zero(self):
+        from bot import typesafe_decisions
+        for report in (_report(non_fund=None),
+                       _report().replace("- **信号强度**：无",
+                                         "- **信号强度**：无\n- **非基本面扣分合计**：7")):
+            out, issue = analyzer.apply_fund_quality(report, _fund_text(["伤停"]))
+            self.assertIn("非基本面扣分合计", issue)
+            self.assertEqual(typesafe_decisions.parse_data_quality(out), 90)   # 保留原行，不提高
+            self.assertIn(analyzer.QUALITY_UNVERIFIED, out)
+            self.assertEqual(analyzer.apply_fund_quality(out, _fund_text(["伤停"]))[0], out)
+
+    def test_manual_or_blind_inputs_keep_the_old_path(self):
+        for fund in ("澳客网手动粘贴的基本面，没有标志行", ""):
+            self.assertEqual(analyzer.apply_fund_quality(_report(), fund), (_report(), None))
+            self.assertEqual(analyzer.fund_quality_instruction(fund), "")
+        hint = analyzer.fund_quality_instruction(_fund_text(["伤停"]))
+        self.assertIn("基本面缺块：伤停，扣 3 分", hint)
+        self.assertIn("`- **非基本面扣分合计**：N`", hint)
+
+    def test_analyze_rewrites_quality_before_finalizing(self):
+        seen = {}
+
+        def finalize(report, *args, **kwargs):
+            seen["report"] = report
+            return report
+        with (patch.object(analyzer, "available", return_value=True),
+              patch.object(analyzer, "_analyze_prompts", return_value=("s", "u")),
+              patch.object(analyzer, "_call_llm", return_value=_report()),
+              patch.object(analyzer, "_finalize_with_focus", side_effect=finalize)):
+            analyzer.analyze("csv", _fund_text(["伤停", "赛程"]), "H", "A", "L")
+        from bot import typesafe_decisions
+        self.assertEqual(typesafe_decisions.parse_data_quality(seen["report"]), 89)
+
+    def test_multi_model_checks_the_non_fund_line(self):
+        from bot import multi_analyzer
+        bundle = {"fundamentals": _fund_text(["伤停"])}
+        with patch.object(multi_analyzer, "_candidate_mismatches", return_value=[]):
+            missing = multi_analyzer._basic_report_issues(_report(non_fund=None), bundle=bundle)
+            fine = multi_analyzer._basic_report_issues(_report(), bundle=bundle)
+        self.assertTrue(any("基本面质量分无法程序核定" in i for i in missing))
+        self.assertFalse(any("基本面质量分无法程序核定" in i for i in fine))
+
+    def test_collection_summary_and_replay_keep_flags(self):
+        text, flags = _build(EPL_META, now=datetime(2026, 10, 17, 12, 38, tzinfo=timezone.utc))
+        self.assertIn("【基本面采集】五个核心项目中 4 项可核对：近况 主队 5 场 / 客队 2 场；交锋 3 场；"
+                      "赛程窗口 主队 窗口未确认 / 客队 接口成功，无记录；积分榜 两队均匹配；伤停 3 人。", text)
+        self.assertIn("首发 未到查询时间（距开球 82 分钟）", text)
+        self.assertIn("本批请求开始于 2026-10-17 12:38 UTC（距开球 82 分钟）", text)
+        replayed = "【基本面快照】回放 #1（analyze，…）\n" + text
+        self.assertEqual(fundamentals.parse_flags(replayed)["missing"], flags["missing"])
+        self.assertEqual(analyzer.fund_has(replayed), (True, True))
+
+
 def _at(hh, mm, ss=0):
     return datetime(2026, 10, 17, hh, mm, ss, tzinfo=timezone.utc)
 

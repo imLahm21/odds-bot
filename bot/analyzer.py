@@ -370,6 +370,76 @@ def fund_has(fundamentals: str | None) -> tuple[bool, bool]:
     return has_h2h, has_form
 
 
+# ─── 基本面扣分锁定（数据质量行由程序回写，不让模型猜）────────────────────────
+_NON_FUND_RE = re.compile(
+    r"(?m)^[ \t]*[-*]?[ \t]*(?:\*\*)?非基本面扣分合计(?:\*\*)?[ \t]*[：:]"
+    r"[ \t]*(?:\*\*)?[ \t]*(\d{1,3})(?!\d)")
+_QUALITY_LINE_RE = re.compile(
+    r"(?m)^([ \t]*[-*]?[ \t]*(?:\*\*)?数据质量(?:\*\*)?[ \t]*[：:]).*$")
+QUALITY_UNVERIFIED = "⚠️ 质量分未核实"
+
+
+def fund_quality_context(fundamentals: str | None) -> dict | None:
+    """只在程序生成了五项标志时锁定基本面扣分：返回缺块与扣分；手动粘贴、
+    无标志旧文本、盲推（空基本面）返回 None，沿用原路径。"""
+    from . import fundamentals as fundamentals_mod
+    flags = fundamentals_mod.parse_flags(fundamentals or "")
+    if flags is None:
+        return None
+    return {"missing": flags["missing"],
+            "penalty": fundamentals_mod.fund_penalty(flags["missing"])}
+
+
+def fund_quality_instruction(fundamentals: str | None) -> str:
+    """放在 user 末尾的质量分说明（不进 system，保持 system 可缓存）。"""
+    ctx = fund_quality_context(fundamentals)
+    if ctx is None:
+        return ""
+    missing = "、".join(ctx["missing"]) or "无"
+    return (
+        "\n### 数据质量（基本面部分已由代码核定）\n"
+        f"基本面缺块：{missing}，扣 {ctx['penalty']} 分（每块 3 分，上限 15）。"
+        "以代码为准，不要重算，也不要把首发、终指、历史报价当作缺块。\n"
+        "第 7 节在「数据质量」行之前固定写一行：`- **非基本面扣分合计**：N`，"
+        "N 为整数，只含已错过节点、临场附加、时效、报价不同步、临场④变盘五项之和。"
+        "「数据质量」行照常写，程序会按 100 − N − 基本面扣分 回写最终分数。\n")
+
+
+def apply_fund_quality(report: str, fundamentals: str | None) -> tuple[str, str | None]:
+    """按「100 − 非基本面扣分 − 基本面缺块扣分」回写第 7 节的数据质量行，返回 (报告, 问题)。
+
+    只在第 7 节内按固定标签找唯一一行，不搜整份报告的数字；重复执行结果不变。
+    非基本面扣分行缺失或冲突时不默认为 0：保留原质量行并加一行警示，问题交给调用方。"""
+    ctx = fund_quality_context(fundamentals)
+    if ctx is None or not report:
+        return report, None
+    section = typesafe_decisions.extract_conclusion_section(report)
+    if not section:
+        return report, "缺第 7 节，质量分未核实"
+    start = report.find(section)
+    quality = list(_QUALITY_LINE_RE.finditer(section))
+    non_fund = [int(m.group(1)) for m in _NON_FUND_RE.finditer(section)]
+    issue = None
+    if len(quality) != 1:
+        issue = "第 7 节「数据质量」行缺失或重复"
+    elif len(non_fund) != 1 or non_fund[0] > 100:
+        issue = "第 7 节「非基本面扣分合计」行缺失、重复或超出范围"
+    if issue:
+        log.warning("基本面质量分未核实：%s", issue)
+        warn = f"- {QUALITY_UNVERIFIED}：{issue}；保留原质量行，未按程序扣分核定"
+        if warn in section:
+            return report, issue
+        anchor = quality[0].end() if len(quality) == 1 else len(section)
+        section2 = section[:anchor] + "\n" + warn + section[anchor:]
+        return report[:start] + section2 + report[start + len(section):], issue
+    score = max(0, 100 - non_fund[0] - ctx["penalty"])
+    line = quality[0]
+    new_line = (f"{line.group(1)} {score} / 100（扣分构成：非基本面 {non_fund[0]}；"
+                f"基本面缺块 {len(ctx['missing'])} 块，扣 {ctx['penalty']}；程序核定）")
+    section2 = section[:line.start()] + new_line + section[line.end():]
+    return report[:start] + section2 + report[start + len(section):], None
+
+
 def load_fund_rules(league_name: str = "", has_h2h: bool = True,
                     has_form: bool = True) -> str:
     """读取基本面分析专用规则（国家队/赛事情境/大小球 + 命中的基本面层主题）。
@@ -491,6 +561,7 @@ def _analyze_prompts(csv_text: str, fundamentals: str,
         f"{market_hypotheses_block(csv_text, league)}"
         f"{candidates_block(csv_text, league, home, away)}"
         f"### 基本面\n{fundamentals}\n"
+        f"{fund_quality_instruction(fundamentals)}"
     )
     if not focus_obj.empty:
         if "ou" in focus_obj.modes:
@@ -584,6 +655,7 @@ def analyze(csv_text: str, fundamentals: str,
     report = _call_llm(system, user, effort, tier="heavy", visitor=visitor,
                        input_metrics=input_metrics)
     if report and not report.startswith(_LLM_ERR_PREFIXES):
+        report, _ = apply_fund_quality(report, fundamentals)   # 定稿前锁定质量分
         report = _finalize_with_focus(report, home, away, league,
                                       extra_instruction, count_explore=count_explore,
                                       writer_model=str(input_metrics.get("actual_model", "")))
@@ -1405,6 +1477,9 @@ def analyze_stream(csv_text: str, fundamentals: str,
             mf = rules_manifest(
                 league_name=league, has_h2h=has_h2h, has_form=has_form)
             # llm_client 在 yield done 之前已把实际出稿模型写进 input_metrics
+            payload, quality_issue = apply_fund_quality(payload, fundamentals)
+            if quality_issue:
+                yield ("warning", f"{QUALITY_UNVERIFIED}：{quality_issue}")
             report = _finalize_with_focus(
                 payload, home, away, league, extra_instruction,
                 count_explore=count_explore,

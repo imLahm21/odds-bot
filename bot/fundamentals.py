@@ -1546,6 +1546,50 @@ def _missing_line(flags: dict) -> str:
             f"上限 {FUND_PENALTY_CAP}，本场扣 {fund_penalty(flags['missing'])} 分）；原因：{why}")
 
 
+def _side_word(st: dict, ok: str) -> str:
+    if st["status"] == "ok":
+        return ok.format(n=st.get("count"))
+    if st["status"] == "partial" and st.get("reason") == "window_unconfirmed":
+        return "窗口未确认"
+    return _why(st)
+
+
+def _collection_summary(blocks: dict, flags: dict, start: datetime,
+                        kickoff: datetime | None) -> str:
+    """标题与事实表之间的机器摘要：五个核心项各侧到没到、扩展资料状态、本批请求时点。
+    请求失败、成功无记录、不支持、未到窗口用不同文字。"""
+    def sides(key, ok):
+        block = blocks[key]
+        return (f"主队 {_side_word(block['home'], ok)} / 客队 {_side_word(block['away'], ok)}"
+                if "home" in block else _side_word(block, ok))
+    inj = blocks["injuries"]
+    injuries = (f"{inj['count']} 人" if inj["status"] == "ok" else
+                "本赛事该赛季不覆盖" if inj["status"] == "unsupported" else _block_why(inj))
+    standings = blocks["standings"]
+    core = [f"近况 {sides('form', '{n} 场')}",
+            f"交锋 {_side_word(blocks['h2h'], '{n} 场')}",
+            f"赛程窗口 {sides('schedule', '已确认')}",
+            "积分榜 " + ("两队均匹配" if standings["status"] == "ok" else _block_why(standings)),
+            f"伤停 {injuries}"]
+    lead = (kickoff - start).total_seconds() / 60 if kickoff else None
+    lineups = blocks["lineups"]
+    lineup_text = (f"未到查询时间（距开球 {lead:.0f} 分钟）"
+                   if lineups.get("reason") == "outside_window" and lead is not None else
+                   "截至采集时未返回" if lineups["status"] == "empty" else
+                   sides("lineups", "{n} 人") if "home" in lineups else _why(lineups))
+    hist = blocks.get("history_prices") or {}
+    history = (f"多庄 {hist['multi']}/{hist['eligible']}，任一报价 {hist['any']}/{hist['eligible']}"
+               if hist.get("eligible") else _why(hist) if hist else "未查询")
+    prev = blocks.get("previous_lineups") or {}
+    prev_text = "未开启" if prev.get("reason") == "compare_off" else _why(prev) if prev else "—"
+    when = start.strftime("%Y-%m-%d %H:%M UTC") + (f"（距开球 {lead:.0f} 分钟）"
+                                                   if lead is not None else "")
+    return (f"【基本面采集】五个核心项目中 {5 - len(flags['missing'])} 项可核对："
+            + "；".join(core) + "。\n"
+            f"【扩展资料】首发 {lineup_text}；赛季统计 {sides('stats', '已取得')}；"
+            f"历史赛前报价 {history}；上一场首发对照 {prev_text}。本批请求开始于 {when}。")
+
+
 def _form_side(form: dict) -> str | None:
     if form["status"] == "ok":
         return None
@@ -1815,6 +1859,7 @@ def build_fundamentals_ex(conn, fixture_id: int, now=None, *,
     side = _form_side(blocks["form"])
     if side:
         parts.append(_FORM_SIDE_PREFIX + side)
+    parts.append(_collection_summary(blocks, flags, now, kickoff))
     if _is_national_team_event(league_id, league_name):
         parts.append(_NATIONAL_TEAM_HINT)
 
