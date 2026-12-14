@@ -173,6 +173,10 @@ _SNAPSHOT_PURPOSES = ("analyze", "consult", "parlay_leg")
 _STARTED = {"1H", "HT", "2H", "ET", "BT", "P", "SUSP", "INT", "LIVE",
             "FT", "AET", "PEN", "AWD", "WO", "ABD"}
 _SNAPSHOT_REF_SCHEMA = "fundamental_snapshot/1"
+# 基本面模型输入（全联赛主客攻防）首轮适用联赛：英超、西甲、德甲、意甲、法甲、荷甲
+FORM_LEAGUES = {39, 140, 78, 135, 61, 88}
+FORM_MIN_VENUE_GAMES = 3       # 主队主场、客队客场各至少 3 场
+FORM_MIN_LEAGUE_GAMES = 30     # 全联赛至少 30 场
 _SNAPSHOT_REF_RE = re.compile(
     r"(?m)^[ \t]*<!--[ \t]*fundamental_snapshot[ \t]+(\{.*?\})[ \t]*-->[ \t]*$\n?")
 _COVERAGE_KEYS = ("standings", "injuries", "lineups")
@@ -608,6 +612,69 @@ def _standings_block(tables: list, fetched: BlockStatus,
     return block, rows
 
 
+def _venue_numbers(part) -> dict | None:
+    """单队某场地的已赛与进失球；缺进失球返回 None（不当 0），缺 played 时由完整胜平负补。"""
+    if not isinstance(part, dict):
+        return None
+    goals = part.get("goals") or {}
+    gf, ga = goals.get("for"), goals.get("against")
+    played = part.get("played")
+    if not isinstance(played, int):
+        wdl = [part.get(k) for k in ("win", "draw", "lose")]
+        played = sum(wdl) if all(isinstance(v, int) for v in wdl) else None
+    if not all(isinstance(v, int) for v in (played, gf, ga)):
+        return None
+    return {"played": played, "gf": gf, "ga": ga}
+
+
+def make_form_snapshot(tables: list | None, *, fixture_id: int, league_id: int | None,
+                       league_name: str, season: int | None, home_id: int, away_id: int,
+                       captured_utc: str,
+                       expected_team_ids: set | None = None) -> tuple[dict | None, str]:
+    """基本面模型输入（全联赛主客攻防，不读任何赔率），返回 (已校验快照或 None, form_status)。
+
+    只用完整的单张常规联赛积分榜：球队 ID 唯一、与本赛季参赛队集合一致、主客已赛总数相等、
+    主进 = 客失、客进 = 主失。主队只取主场、客队只取客场。不补零、不凑队数。
+    form_status：ok / unsupported_competition / missing_table / incomplete_table /
+    unverified_size / insufficient_history。"""
+    if league_id not in FORM_LEAGUES or _is_national_team_event(league_id, league_name):
+        return None, "unsupported_competition"
+    if not tables:
+        return None, "missing_table"
+    if len(tables) != 1:                    # 分组 / 多表赛制不在首版范围
+        return None, "unsupported_competition"
+    venues: dict = {}
+    for row in tables[0]:
+        tid = _team_id(row)
+        home, away = _venue_numbers(row.get("home")), _venue_numbers(row.get("away"))
+        if tid is None or tid in venues or home is None or away is None:
+            return None, "incomplete_table"
+        venues[tid] = (home, away)
+    if not expected_team_ids:
+        return None, "unverified_size"
+    if set(venues) != set(expected_team_ids) or home_id not in venues or away_id not in venues:
+        return None, "incomplete_table"
+    total, away_total = ({key: sum(v[side][key] for v in venues.values())
+                          for key in ("played", "gf", "ga")} for side in (0, 1))
+    if (total["played"] != away_total["played"] or total["gf"] != away_total["ga"]
+            or away_total["gf"] != total["ga"]):
+        return None, "incomplete_table"
+    home, away = venues[home_id][0], venues[away_id][1]
+    snapshot = {
+        "fixture_id": fixture_id, "league_id": league_id, "season": season,
+        "home_id": home_id, "away_id": away_id, "captured_utc": captured_utc,
+        "league_games": total["played"],
+        "league_home_goals": total["gf"], "league_away_goals": away_total["gf"],
+        "home_played": home["played"], "home_gf": home["gf"], "home_ga": home["ga"],
+        "away_played": away["played"], "away_gf": away["gf"], "away_ga": away["ga"],
+    }
+    if (home["played"] < FORM_MIN_VENUE_GAMES or away["played"] < FORM_MIN_VENUE_GAMES
+            or total["played"] < FORM_MIN_LEAGUE_GAMES
+            or total["gf"] <= 0 or away_total["gf"] <= 0):
+        return None, "insufficient_history"
+    return snapshot, "ok"
+
+
 def _standings_text(tables: list, home_id: int, away_id: int) -> str:
     """积分榜展示文本（分组赛制只列两队所在小组；常规联赛列两队及前 4）。"""
     focus = {home_id, away_id}
@@ -642,13 +709,66 @@ def _standings_text(tables: list, home_id: int, away_id: int) -> str:
                     lines += [_row_line(r, focus) for r in third]
             return "\n".join(lines)
 
-    lines = ["【积分榜（仅列两队及前4）】"]
+    lines = ["【积分榜（完整排名，◀ 为本场两队）】"]
     for table in tables:
-        for row in table:
-            rank = row.get("rank")
-            if (rank and rank <= 4) or _team_id(row) in focus:
-                lines.append(_row_line(row, focus))
+        ordered = sorted(table, key=_rank_key)
+        lines += [_row_line(r, focus) if _team_id(r) in focus else _compact_row(r)
+                  for r in ordered]
+        lines += [_gap_line(ordered, r) for r in ordered if _team_id(r) in focus]
     return "\n".join(lines)
+
+
+def _rank_key(row: dict):
+    rank = row.get("rank")
+    return (rank is None, rank if isinstance(rank, int) else 0)
+
+
+def _compact_row(row: dict) -> str:
+    team = row.get("team") or {}
+    name = config.team_label(team.get("id"), team.get("name", ""))
+    desc = f"｜{row['description']}" if row.get("description") else ""
+    return (f"  {row.get('rank')}. {name} 赛{_played(row)} 积{row.get('points')} "
+            f"净{row.get('goalsDiff')}{desc}")
+
+
+def _is_relegation(row: dict) -> bool:
+    desc = str(row.get("description") or "").lower()
+    return desc.startswith("relegation") and "play" not in desc
+
+
+def _gap_line(ordered: list, row: dict) -> str:
+    """本队与相邻名次的积分差，以及上游 description 能明确识别时的区位边界距离。"""
+    name = config.team_label(_team_id(row), (row.get("team") or {}).get("name", ""))
+    idx = ordered.index(row)
+    pts = row.get("points")
+
+    def gap(other, label):
+        if other is None or pts is None or other.get("points") is None:
+            return None
+        return (f"{label}第{other.get('rank')} {(other.get('team') or {}).get('name', '')} "
+                f"差 {pts - other['points']:+d} 分")
+    parts = [p for p in (gap(ordered[idx - 1] if idx > 0 else None, "距上一名 "),
+                         gap(ordered[idx + 1] if idx + 1 < len(ordered) else None, "距下一名 "))
+             if p]
+    described = [r for r in ordered if r.get("description")]
+    if not described:
+        parts.append("未提供区位边界")
+    else:
+        upper = [r for r in ordered[:idx] if r.get("description") and not _is_relegation(r)]
+        if upper and pts is not None and upper[-1].get("points") is not None:
+            u = upper[-1]
+            parts.append(f"距上方区位（第{u.get('rank')} {u['description']}）"
+                         f"差 {pts - u['points']:+d} 分")
+        rel = [i for i, r in enumerate(ordered) if _is_relegation(r)]
+        # 只在降级区从某一名次连续到表尾时才算安全线（边界不明不套用倒数三名）
+        if rel and rel == list(range(rel[0], len(ordered))) and rel[0] > 0:
+            safe = ordered[rel[0] - 1]
+            if pts is not None and safe.get("points") is not None:
+                parts.append(f"距安全线（第{safe.get('rank')} "
+                             f"{(safe.get('team') or {}).get('name', '')}）"
+                             f"{pts - safe['points']:+d} 分，已赛差 "
+                             f"{_played(row) - _played(safe):+d}")
+    return f"  {name}：" + "；".join(parts)
 
 
 def _fetch_injuries(fixture_id: int) -> tuple[list, BlockStatus]:
@@ -971,6 +1091,18 @@ def _safe(label: str, fn, *args) -> tuple:
 
 # ─── 赛前快照：写入、回放与报告引用（F03） ──────────────────────────────────
 
+def _season_team_ids(conn, league_id: int | None, season: int | None) -> set:
+    """本库已同步的该联赛该赛季参赛队集合（完整赛季赛程），用来核对积分榜是否完整。"""
+    from . import db
+    if conn is None or league_id is None or season is None:
+        return set()
+    try:
+        return db.get_season_team_ids(conn, league_id, season)
+    except sqlite3.Error as exc:
+        log.warning("读取赛季参赛队失败：%s", type(exc).__name__)
+        return set()
+
+
 def _make_clock(now) -> Callable[[], datetime]:
     """采集时钟：生产省略 now 取真实 UTC；测试可传固定时刻，或传可调用对象依次返回
     「开始」「完成」两个时点（用来模拟采集途中跨过开球）。"""
@@ -1141,6 +1273,7 @@ def build_fundamentals_ex(conn, fixture_id: int, now=None, *,
 
     standings, standings_rows = _standings_block(tables, tables_st, home_id, away_id)
     standings["coverage"] = coverage["standings"]
+    expected_teams = _season_team_ids(conn, league_id, season)
     lineups["coverage"] = coverage["lineups"]
     injuries, injuries_by_team, injuries_ok = _injury_block(
         injuries_raw, injuries_st, home_id, away_id,
@@ -1233,6 +1366,11 @@ def build_fundamentals_ex(conn, fixture_id: int, now=None, *,
     if kickoff is not None and captured >= kickoff:
         log.warning("基本面采集跨过开球（fixture %s），本批作废，改读赛前快照", fixture_id)
         return replay_fundamentals(conn, fixture_id)
+    # 模型输入只用本次请求到的完整积分榜（结构化数据，不从报告文字反解析）
+    flags["form_snapshot"], flags["form_status"] = make_form_snapshot(
+        tables, fixture_id=fixture_id, league_id=league_id, league_name=league_name,
+        season=season, home_id=home_id, away_id=away_id,
+        captured_utc=db.snapshot_time(captured), expected_team_ids=expected_teams)
     flags["snapshot"] = {"status": "preview", "id": None}
     if purpose in _SNAPSHOT_PURPOSES:
         if kickoff is None:

@@ -267,9 +267,10 @@ class TestBlockIsolation(_Case):
         self.assertEqual((st["status"], st["away"]["status"], st["away"]["reason"]),
                          ("partial", "empty", "not_found"))
         self.assertFalse(flags["has_standings"])
-        self.assertIn("积分榜：主队 第8 积15 / 客队 未找到，不计算积分差", _facts(text))
-        self.assertNotIn("差 +", text)
-        self.assertNotIn("差 -", text)
+        facts = _facts(text)
+        self.assertIn("积分榜：主队 第8 积15 / 客队 未找到，不计算积分差", facts)
+        self.assertNotIn("差 +", facts)                       # 两队之间不算积分差
+        self.assertNotIn("差 -", facts)
 
     def test_all_requests_returning_none(self):
         text, flags = _build(EPL_META, reply=lambda *a, **k: None)
@@ -476,6 +477,107 @@ class TestLeagueCoverage(_Case):
         self.assertEqual(flags["coverage"]["reason"], "missing_meta")
         self.assertTrue(flags["has_form"])
         self.assertIn("【积分榜】未请求（缺联赛或赛季元数据）", text)
+
+
+def _league_table(drop: int | None = None) -> list:
+    """计划 6.2 的完整常规联赛表：10 队各主客 10 场；主场合计 100 场进 150 失 120，
+    客场合计 100 场进 120 失 150。主队（55）主场进 18 失 10，客队（40）客场进 9 失 14。"""
+    others = [100 + i for i in range(8)]
+    home_parts = {HOME_ID: (18, 10), AWAY_ID: (12, 14)}
+    away_parts = {AWAY_ID: (9, 14), HOME_ID: (15, 16)}
+    for tid in others:
+        home_parts[tid], away_parts[tid] = (15, 12), (12, 15)
+    rows = []
+    for rank, tid in enumerate([HOME_ID, AWAY_ID] + others, start=1):
+        if tid == drop:
+            continue
+        (hf, ha), (af, aa) = home_parts[tid], away_parts[tid]
+        rows.append({"rank": rank, "team": {"id": tid, "name": f"T{tid}"}, "points": 30 - rank,
+                     "goalsDiff": hf + af - ha - aa, "all": {"played": 20},
+                     "home": {"played": 10, "goals": {"for": hf, "against": ha}},
+                     "away": {"win": 4, "draw": 3, "lose": 3,
+                              "goals": {"for": af, "against": aa}}})
+    return [rows]
+
+
+FORM_KW = dict(fixture_id=1557428, league_id=39, league_name="Premier League", season=2026,
+               home_id=HOME_ID, away_id=AWAY_ID, captured_utc="2026-10-17T13:30:00.000000Z")
+ALL_TEAMS = {HOME_ID, AWAY_ID} | {100 + i for i in range(8)}
+
+
+class TestFormSnapshot(_Case):
+    def test_complete_table_produces_model_input(self):
+        snap, status = fundamentals.make_form_snapshot(
+            _league_table(), expected_team_ids=ALL_TEAMS, **FORM_KW)
+        self.assertEqual(status, "ok")
+        meta = {k: v for k, v in FORM_KW.items() if k != "league_name"}
+        self.assertEqual(snap, {**meta, "league_games": 100, "league_home_goals": 150,
+                                "league_away_goals": 120, "home_played": 10, "home_gf": 18,
+                                "home_ga": 10, "away_played": 10, "away_gf": 9, "away_ga": 14})
+        shuffled = [list(reversed(_league_table()[0]))]          # 行顺序不影响结果
+        self.assertEqual(fundamentals.make_form_snapshot(
+            shuffled, expected_team_ids=ALL_TEAMS, **FORM_KW)[0], snap)
+
+    def test_incomplete_or_unverified_tables_are_not_model_input(self):
+        dropped = _league_table(drop=105)
+        self.assertEqual(fundamentals.make_form_snapshot(
+            dropped, expected_team_ids=ALL_TEAMS, **FORM_KW), (None, "incomplete_table"))
+        self.assertEqual(fundamentals.make_form_snapshot(_league_table(), **FORM_KW),
+                         (None, "unverified_size"))
+        self.assertEqual(fundamentals.make_form_snapshot(
+            _league_table(), expected_team_ids=ALL_TEAMS, **{**FORM_KW, "league_id": 307}),
+            (None, "unsupported_competition"))
+        self.assertEqual(fundamentals.make_form_snapshot(
+            _league_table() * 2, expected_team_ids=ALL_TEAMS, **FORM_KW),
+            (None, "unsupported_competition"))
+        self.assertEqual(fundamentals.make_form_snapshot(
+            None, expected_team_ids=ALL_TEAMS, **FORM_KW), (None, "missing_table"))
+        no_goals = _league_table()
+        del no_goals[0][3]["home"]["goals"]["for"]                 # 缺进球不能当 0
+        self.assertEqual(fundamentals.make_form_snapshot(
+            no_goals, expected_team_ids=ALL_TEAMS, **FORM_KW), (None, "incomplete_table"))
+
+    def test_small_samples_are_insufficient(self):
+        table = _league_table()
+        for row in table[0]:
+            row["home"]["played"] = 2
+            row["away"] = {"played": 2, "goals": row["away"]["goals"]}
+        self.assertEqual(fundamentals.make_form_snapshot(
+            table, expected_team_ids=ALL_TEAMS, **FORM_KW), (None, "insufficient_history"))
+
+    def test_build_shows_full_table_and_keeps_model_input_separate(self):
+        conn = _mem_conn()
+        self.addCleanup(conn.close)
+        conn.executemany(
+            "INSERT INTO fixtures (fixture_id, league_id, season, home_team, away_team, "
+            "home_team_id, away_team_id, commence_utc) VALUES (?,?,?,?,?,?,?,?)",
+            [(i, 39, 2026, "H", "A", tid, None, KICKOFF) for i, tid in enumerate(ALL_TEAMS)])
+        standings = {"response": [{"league": {"standings": _league_table()}}]}
+        with (patch.object(db, "get_fixture_meta", return_value=EPL_META),
+              patch.object(fundamentals.api_client, "api_get",
+                           side_effect=_dispatch({"/standings": standings}))):
+            text, flags = fundamentals.build_fundamentals_ex(conn, 1557428, now=NOW)
+        self.assertEqual(flags["form_status"], "ok")
+        self.assertEqual(flags["form_snapshot"]["captured_utc"], "2026-10-17T13:30:00.000000Z")
+        block = text.split("【积分榜（完整排名", 1)[1].split("\n【", 1)[0]
+        self.assertIn("10. T107 赛20 积20", block)               # 非焦点球队也完整列出
+        self.assertIn("未提供区位边界", block)
+        # 录制样本只有 7 行节选：能展示两队，但不能当完整表算联赛均值
+        _, sample = _build(EPL_META)
+        self.assertTrue(sample["has_standings"])
+        self.assertEqual((sample["form_snapshot"], sample["form_status"]),
+                         (None, "incomplete_table"))
+
+    def test_gap_and_zone_lines_use_upstream_boundaries(self):
+        table = _league_table()[0]
+        for row in table:
+            row["description"] = ("Promotion - Champions League" if row["rank"] <= 1 else
+                                  "Relegation - Championship" if row["rank"] >= 9 else None)
+        text = fundamentals._standings_text([table], HOME_ID, AWAY_ID)
+        away_line = next(l for l in text.splitlines() if l.startswith("  T40："))
+        self.assertIn("距上一名 第1 T55 差 -1 分", away_line)
+        self.assertIn("距上方区位（第1 Promotion - Champions League）差 -1 分", away_line)
+        self.assertIn("距安全线（第8 T105）+6 分，已赛差 +0", away_line)
 
 
 def _at(hh, mm, ss=0):

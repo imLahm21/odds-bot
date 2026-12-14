@@ -646,6 +646,15 @@ def get_fixture_meta_any(conn: sqlite3.Connection, fixture_id: int):
         (fixture_id,)).fetchone()
 
 
+def get_season_team_ids(conn: sqlite3.Connection, league_id: int, season: int) -> set:
+    """该联赛该赛季已同步赛程里出现过的球队 ID（含已归档场次）。"""
+    rows = conn.execute(
+        "SELECT home_team_id, away_team_id FROM fixtures WHERE league_id=? AND season=? "
+        "UNION SELECT home_team_id, away_team_id FROM fixtures_archive "
+        "WHERE league_id=? AND season=?", (league_id, season, league_id, season)).fetchall()
+    return {tid for row in rows for tid in row if tid is not None}
+
+
 def get_fixture_status(conn: sqlite3.Connection, fixture_id: int) -> str | None:
     """fixtures.status（单独读，不改变 get_fixture_meta 的九元组）。"""
     row = conn.execute("SELECT status FROM fixtures WHERE fixture_id=?",
