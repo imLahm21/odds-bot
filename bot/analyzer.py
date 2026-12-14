@@ -264,9 +264,11 @@ _MANIFEST_OPEN = "<!-- rules_manifest 规则版本（可追溯性，审查第 35
 # 两种形态都吃掉：
 #   新：`<!-- rules_manifest … {json} -->` 单个注释
 #   旧：`<!-- 规则版本…-->` 后紧跟若干 `> **规则集**/> 内容指纹/> ⚠️ …` 引用行
-# 第 8 节的 `<!-- decision_final {json} -->`（生成时选定的机器可读结果）同理剥掉。
+# 第 8 节的 `<!-- decision_final {json} -->`（生成时选定的机器可读结果）与报告末尾的
+# `<!-- fundamental_snapshot {json} -->`（赛前基本面快照引用）同理剥掉。
 _MANIFEST_RE = re.compile(
-    r"(?m)^[ \t]*<!--[ \t]*(?:rules_manifest|规则版本|decision_final)[\s\S]*?-->[ \t]*$\n?"
+    r"(?m)^[ \t]*<!--[ \t]*(?:rules_manifest|规则版本|decision_final|fundamental_snapshot)"
+    r"[\s\S]*?-->[ \t]*$\n?"
     r"(?:^[ \t]*>.*(?:规则集|内容指纹|超预算丢弃|缺失文件).*$\n?)*")
 
 
@@ -352,17 +354,94 @@ def fund_has(fundamentals: str | None) -> tuple[bool, bool]:
     """(has_h2h, has_form)：决定是否加载 H2H / 近况主题文件。
 
     优先读 fundamentals.build_fundamentals 写入的结构化标志行（【基本面数据块】…）；
+    近况只有一侧可用时完整度为「无」，但仍按整行锚定的【近况可用侧】标志加载近况规则。
     旧文本或手动粘贴没有标志行时，退回关键词判据——但先剔除固定提示语，
     否则「交锋」「近 10 场」等词恒出现在提示语里，判据永远为真（F5）。"""
     from . import fundamentals as fundamentals_mod
     text = fundamentals or ""
     flags = fundamentals_mod.parse_flags(text)
     if flags is not None:
-        return flags.get("has_h2h", True), flags.get("has_form", True)
+        has_form = (flags.get("has_form", True)
+                    or fundamentals_mod.form_side(text) is not None)
+        return flags.get("has_h2h", True), has_form
     body = fundamentals_mod.strip_fixed_hints(text)
     has_h2h = any(k in body for k in ("交锋", "H2H", "h2h"))
     has_form = any(k in body for k in ("近10场", "近 10 场", "近况", "战绩"))
     return has_h2h, has_form
+
+
+# ─── 基本面扣分锁定（数据质量行由程序回写，不让模型猜）────────────────────────
+_NON_FUND_RE = re.compile(
+    r"(?m)^[ \t]*[-*]?[ \t]*(?:\*\*)?非基本面扣分合计(?:\*\*)?[ \t]*[：:]"
+    r"(.*)$")
+_QUALITY_LINE_RE = re.compile(
+    r"(?m)^([ \t]*[-*]?[ \t]*(?:\*\*)?数据质量(?:\*\*)?[ \t]*[：:]).*$")
+QUALITY_UNVERIFIED = "⚠️ 质量分未核实"
+
+
+def fund_quality_context(fundamentals: str | None) -> dict | None:
+    """只在程序生成了五项标志时锁定基本面扣分：返回缺块与扣分；手动粘贴、
+    无标志旧文本、盲推（空基本面）返回 None，沿用原路径。"""
+    from . import fundamentals as fundamentals_mod
+    flags = fundamentals_mod.parse_flags(fundamentals or "")
+    if flags is None:
+        return None
+    return {"missing": flags["missing"],
+            "penalty": fundamentals_mod.fund_penalty(flags["missing"])}
+
+
+def fund_quality_instruction(fundamentals: str | None) -> str:
+    """放在 user 末尾的质量分说明（不进 system，保持 system 可缓存）。"""
+    ctx = fund_quality_context(fundamentals)
+    if ctx is None:
+        return ""
+    missing = "、".join(ctx["missing"]) or "无"
+    return (
+        "\n### 数据质量（基本面部分已由代码核定）\n"
+        f"基本面缺块：{missing}，扣 {ctx['penalty']} 分（每块 3 分，上限 15）。"
+        "以代码为准，不要重算，也不要把首发、终指、历史报价当作缺块。\n"
+        "第 7 节在「数据质量」行之前固定写一行：`- **非基本面扣分合计**：N`，"
+        "N 为整数，只含已错过节点、临场附加、时效、报价不同步、临场④变盘五项之和。"
+        "「数据质量」行照常写，程序会按 100 − N − 基本面扣分 回写最终分数。\n")
+
+
+def apply_fund_quality(report: str, fundamentals: str | None) -> tuple[str, str | None]:
+    """按「100 − 非基本面扣分 − 基本面缺块扣分」回写第 7 节的数据质量行，返回 (报告, 问题)。
+
+    只在第 7 节内按固定标签找唯一一行，不搜整份报告的数字；重复执行结果不变。
+    非基本面扣分行缺失或冲突时不默认为 0：保留原质量行并加一行警示，问题交给调用方。"""
+    ctx = fund_quality_context(fundamentals)
+    if ctx is None or not report:
+        return report, None
+    section = typesafe_decisions.extract_conclusion_section(report)
+    if not section:
+        return report, "缺第 7 节，质量分未核实"
+    start = report.find(section)
+    quality = list(_QUALITY_LINE_RE.finditer(section))
+    deductions = _NON_FUND_RE.findall(section)
+    amount = (re.fullmatch(r"(\d{1,3})\s*分?(?:[（(][^）)]*[）)])?",
+                           deductions[0].replace("**", "").strip())
+              if len(deductions) == 1 else None)
+    issue = None
+    if len(quality) != 1:
+        issue = "第 7 节「数据质量」行缺失或重复"
+    elif not amount or int(amount[1]) > 100:
+        issue = "第 7 节「非基本面扣分合计」行缺失、重复或不是 0～100 的整数"
+    if issue:
+        log.warning("基本面质量分未核实：%s", issue)
+        warn = f"- {QUALITY_UNVERIFIED}：{issue}；保留原质量行，未按程序扣分核定"
+        if warn in section:
+            return report, issue
+        anchor = quality[0].end() if len(quality) == 1 else len(section)
+        section2 = section[:anchor] + "\n" + warn + section[anchor:]
+        return report[:start] + section2 + report[start + len(section):], issue
+    non_fund = int(amount[1])
+    score = max(0, 100 - non_fund - ctx["penalty"])
+    line = quality[0]
+    new_line = (f"- **数据质量**： {score} / 100（扣分构成：非基本面 {non_fund}；"
+                f"基本面缺块 {len(ctx['missing'])} 块，扣 {ctx['penalty']}；程序核定）")
+    section2 = section[:line.start()] + new_line + section[line.end():]
+    return report[:start] + section2 + report[start + len(section):], None
 
 
 def load_fund_rules(league_name: str = "", has_h2h: bool = True,
@@ -486,6 +565,7 @@ def _analyze_prompts(csv_text: str, fundamentals: str,
         f"{market_hypotheses_block(csv_text, league)}"
         f"{candidates_block(csv_text, league, home, away)}"
         f"### 基本面\n{fundamentals}\n"
+        f"{fund_quality_instruction(fundamentals)}"
     )
     if not focus_obj.empty:
         if "ou" in focus_obj.modes:
@@ -579,6 +659,7 @@ def analyze(csv_text: str, fundamentals: str,
     report = _call_llm(system, user, effort, tier="heavy", visitor=visitor,
                        input_metrics=input_metrics)
     if report and not report.startswith(_LLM_ERR_PREFIXES):
+        report, _ = apply_fund_quality(report, fundamentals)   # 定稿前锁定质量分
         report = _finalize_with_focus(report, home, away, league,
                                       extra_instruction, count_explore=count_explore,
                                       writer_model=str(input_metrics.get("actual_model", "")))
@@ -1400,6 +1481,9 @@ def analyze_stream(csv_text: str, fundamentals: str,
             mf = rules_manifest(
                 league_name=league, has_h2h=has_h2h, has_form=has_form)
             # llm_client 在 yield done 之前已把实际出稿模型写进 input_metrics
+            payload, quality_issue = apply_fund_quality(payload, fundamentals)
+            if quality_issue:
+                yield ("warning", f"{QUALITY_UNVERIFIED}：{quality_issue}")
             report = _finalize_with_focus(
                 payload, home, away, league, extra_instruction,
                 count_explore=count_explore,
