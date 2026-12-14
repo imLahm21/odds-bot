@@ -6,7 +6,7 @@ import json
 import sqlite3
 import sys
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -635,6 +635,95 @@ class TestHistoryPrices(_Case):
         text, _ = _build(EPL_META)
         self.assertIn("战绩已获取，本库赛前末次报价可用 0/10", _facts(text))
         self.assertTrue(flags["has_form"])
+
+
+def _fx(fid, when, home=HOME_ID, away=1, status="NS", goals=(None, None), league=39,
+        season=2026, fulltime=None):
+    return {"fixture": {"id": fid, "date": when, "status": {"short": status}},
+            "league": {"id": league, "name": f"L{league}", "season": season},
+            "teams": {"home": {"id": home, "name": f"T{home}"},
+                      "away": {"id": away, "name": f"T{away}"}},
+            "goals": {"home": goals[0], "away": goals[1]},
+            "score": {"fulltime": {"home": fulltime[0], "away": fulltime[1]}
+                      if fulltime else None}}
+
+
+def _days(n, hours=0):
+    return (datetime(2026, 10, 17, 14, tzinfo=timezone.utc)
+            + timedelta(days=n, hours=hours)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+
+
+class TestH2HOpponentsSchedule(_Case):
+    def test_h2h_home_split_and_recent_windows(self):
+        h2h = _load("h2h.json")
+        h2h["response"].append(h2h["response"][1])          # 重复记录先去重再取 N
+        text, flags = _build(EPL_META, {"/fixtures/headtohead": h2h})
+        facts = _facts(text)
+        self.assertEqual(flags["blocks"]["h2h"]["count"], 3)
+        self.assertIn("交锋 近3场（主队视角）0胜1平2负，场均总进球 3.0", facts)
+        self.assertIn("交锋·当前主队主场对该客队：1场 0胜1平0负 进1失1", facts)
+        self.assertIn("交锋·近期（时间倒序）：近3次 0胜1平2负；近5次 证据不足（实际 3 场）", facts)
+        self.assertNotIn("未提供主场交锋", text)
+        self.assertNotIn("1462535", json.dumps(flags))       # 同日同时间的本场已排除
+
+    def test_extra_time_uses_regular_score(self):
+        h2h = {"response": [
+            _fx(11, "2026-05-01T14:00:00+00:00", HOME_ID, AWAY_ID, "AET", (2, 1), fulltime=(1, 1)),
+            _fx(12, "2026-04-01T14:00:00+00:00", AWAY_ID, HOME_ID, "PEN", (3, 3))]}
+        text, _ = _build(EPL_META, {"/fixtures/headtohead": h2h})
+        facts = _facts(text)
+        self.assertIn("交锋 近1场（主队视角）0胜1平0负", facts)
+        self.assertIn("另 1 场只有最终比分", facts)
+        self.assertIn("T55 2-1（常规时间 1-1） T40", text)
+        self.assertIn("T40 3-3（只有最终比分） T55", text)
+
+    def test_schedule_window_is_counted_on_the_full_list(self):
+        calls = []
+        nxt = {"response": [_fx(1557428, _days(0))] + [
+            _fx(500 + d, _days(d), league=39 if d % 2 else 2) for d in (1, 3, 5, 7, 9, 14, 15)]}
+        text, flags = _build(EPL_META, reply=_spy(calls, {("/fixtures", "next", HOME_ID): nxt}))
+        self.assertEqual({p.get("next") for e, p in calls if "next" in p}, {13})
+        listing = text.split("【Brentford 未来 ", 1)[1].split("\n【", 1)[0]
+        self.assertTrue(listing.startswith("5 场赛程】"))
+        self.assertIn("主队 6 场（其中其他赛事 1 场）", _facts(text))  # 第 14 天同一时刻计入
+        self.assertEqual(flags["blocks"]["schedule"]["home"]["status"], "ok")
+
+        only_day15 = {"response": [_fx(1557428, _days(0)), _fx(515, _days(15))]}
+        text, flags = _build(EPL_META, {("/fixtures", "next", HOME_ID): only_day15})
+        self.assertIn("主队 已发布赛程内 0 场", _facts(text))
+        only_this = {"response": [_fx(1557428, _days(0)),
+                                  _fx(600, _days(3), status="PST"),
+                                  _fx(601, _days(4), status="CANC")]}
+        text, flags = _build(EPL_META, {("/fixtures", "next", HOME_ID): only_this})
+        self.assertIn("主队 没有可核对的后续赛程", _facts(text))
+        self.assertEqual(flags["blocks"]["schedule"]["home"]["reason"], "filtered_empty")
+
+    def test_dates_are_shown_in_beijing_time(self):
+        nxt = {"response": [_fx(700, "2026-10-25T17:00:00+00:00"), _fx(701, _days(20))]}
+        text, _ = _build(EPL_META, {("/fixtures", "next", HOME_ID): nxt})
+        self.assertIn("2026-10-26 [L39] T55 未赛 T1", text)
+
+    def test_recent_opponents_get_current_rank_tiers(self):
+        conn = _mem_conn()
+        self.addCleanup(conn.close)
+        conn.executemany(
+            "INSERT INTO fixtures (fixture_id, league_id, season, home_team, away_team, "
+            "home_team_id, away_team_id, commence_utc) VALUES (?,?,?,?,?,?,?,?)",
+            [(i, 39, 2026, "H", "A", tid, None, KICKOFF) for i, tid in enumerate(ALL_TEAMS)])
+        recent = {"response": [
+            _fx(801, "2026-10-10T14:00:00+00:00", HOME_ID, 103, "FT", (1, 0)),
+            _fx(802, "2026-10-03T14:00:00+00:00", 107, HOME_ID, "FT", (0, 0)),
+            _fx(803, "2026-09-26T14:00:00+00:00", HOME_ID, 104, "FT", (2, 0), league=48)]}
+        overrides = {"/standings": {"response": [{"league": {"standings": _league_table()}}]},
+                     ("/fixtures", "last", HOME_ID): recent}
+        with (patch.object(db, "get_fixture_meta", return_value=EPL_META),
+              patch.object(fundamentals.api_client, "api_get",
+                           side_effect=_dispatch(overrides))):
+            text, _ = fundamentals.build_fundamentals_ex(conn, 1557428, now=NOW)
+        self.assertIn("T103  (胜)｜对手本次分析时排名 第6/10（中段）", text)
+        self.assertIn("T55  (平)｜对手本次分析时排名 第10/10（下段）", text)
+        self.assertIn("近况对手（本次分析时排名，非历史比赛当日）：主队 可比 2 场"
+                      "（上段 0 / 中段 1 / 下段 1）", _facts(text))
 
 
 def _at(hh, mm, ss=0):
