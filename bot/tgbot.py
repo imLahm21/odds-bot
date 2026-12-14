@@ -1581,6 +1581,61 @@ def _archive_report(meta: dict, report: str, suffix: str = "report",
         return None
 
 
+def _formal_fundamentals(chat_id: int | None, fid: int,
+                         purpose: str) -> tuple[str, dict]:
+    """正式精算入口取基本面：一次拿 text 与 flags，赛前存快照（F03）。
+    失败不阻断精算；快照未归档时提示用户赛后无法按本次输入回放。"""
+    from . import fundamentals
+    try:
+        conn = db.get_conn()
+        try:
+            funds, flags = fundamentals.build_fundamentals_ex(conn, fid, purpose=purpose)
+        finally:
+            conn.close()
+    except Exception as e:  # noqa: BLE001 — 基本面失败不阻断精算
+        log.warning("基本面拉取失败（%s，fixture %s）: %s", purpose, fid, e)
+        return "（基本面拉取失败）", {}
+    if chat_id is not None and (flags.get("snapshot") or {}).get("status") == "not_saved":
+        send(chat_id, "⚠️ 本次赛前基本面数据未归档，赛后无法按本次输入回放。")
+    return funds, flags
+
+
+def _bound_snapshot_id(meta: dict, fid: int, chat_id: int | None,
+                       suffixes: tuple[str, ...]) -> int | None:
+    """从已归档的精算报告读快照引用（报告绑定的那一份）；没有则返回 None。"""
+    from . import fundamentals
+    for suffix in suffixes:
+        path = _report_path(meta, suffix, chat_id, existing=True)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                sid = fundamentals.parse_snapshot_ref(f.read(), fid)
+        except OSError as e:
+            log.warning("读取归档报告失败 %s: %s", path, e)
+            continue
+        if sid is not None:
+            return sid
+    return None
+
+
+def _review_fundamentals(meta: dict, fid: int, chat_id: int | None,
+                         suffixes: tuple[str, ...]) -> tuple[str, dict]:
+    """复盘第二遍的基本面：只读赛前快照，不发任何基本面 API（F03）。"""
+    from . import fundamentals
+    try:
+        conn = db.get_conn()
+        try:
+            return fundamentals.build_fundamentals_ex(
+                conn, fid, purpose="review",
+                snapshot_id=_bound_snapshot_id(meta, fid, chat_id, suffixes))
+        finally:
+            conn.close()
+    except Exception as e:  # noqa: BLE001
+        log.warning("复盘读取基本面快照失败（fixture %s）: %s", fid, e)
+        return "（基本面快照缺失：读取失败）", {"snapshot": {"status": "missing_snapshot"}}
+
+
 def _load_blind_forecast(meta: dict, chat_id: int | None = None) -> str | None:
     """只跑第二步（对照）时，从已有归档读出第一步盲推预判。
     优先 <主>_vs_<客>_review_blind.md（整篇即预判）；
@@ -2620,16 +2675,9 @@ def _run_sop(chat_id: int, fid: int, extra_instruction: str = "",
     if not _is_admin(chat_id) and config.VISITOR_ANALYZE_DAILY_LIMIT > 0:
         send(chat_id, f"（本次精算已计入，今日剩余 {left} 次）")
 
-    # 重新拉基本面（与展示步独立，确保用最新数据）
-    try:
-        conn = db.get_conn()
-        try:
-            funds = fundamentals.build_fundamentals(conn, fid)
-        finally:
-            conn.close()
-    except Exception as e:
-        log.warning("基本面拉取失败: %s", e)
-        funds = "（基本面拉取失败）"
+    # 重新拉基本面（与展示步独立，确保用最新数据）；赛前采集一次并存快照，
+    # 精算收到的文本与快照里保存的是同一份
+    funds, fund_flags = _formal_fundamentals(chat_id, fid, "analyze")
 
     # 精算阶段不再用轻量模型预处理基本面：主 SOP 重档模型的 system prompt 已
     # 加载国家队/赛事情境/大小球等全套规则，有能力直接分析原始基本面并并入推算。
@@ -2706,6 +2754,7 @@ def _run_sop(chat_id: int, fid: int, extra_instruction: str = "",
     if not report:
         send(chat_id, "❌ 精算未产出报告，请稍后重试。")
         return
+    report = fundamentals.attach_snapshot_ref(report, fund_flags)
     if msg_id:
         edit_text(chat_id, msg_id, title + "\n\n✅ 全部 7 步完成，报告如下：", _NO_KB)
     _send_long(chat_id, _md_to_tg(report))   # TG 显示纯文本；归档仍用原始 report
@@ -2767,15 +2816,7 @@ def _run_multi_sop(chat_id: int, fid: int, extra_instruction: str = "",
     snapshot = multi_analyzer.profile_snapshot("analyze")
     tasks = [snapshot[task["id"]] for task in config.FULL_CONSULT_TASKS]
     from . import fundamentals, goals_model
-    try:
-        conn = db.get_conn()
-        try:
-            funds = fundamentals.build_fundamentals(conn, fid)
-        finally:
-            conn.close()
-    except Exception as exc:  # noqa: BLE001
-        log.warning("全模型基本面拉取失败：%s", exc)
-        funds = "（基本面拉取失败）"
+    funds, fund_flags = _formal_fundamentals(chat_id, fid, "consult")
 
     states = goals_model.states_from_csv(csv_str)
     goals_block = goals_model.format_states_block(states)
@@ -2863,6 +2904,7 @@ def _run_multi_sop(chat_id: int, fid: int, extra_instruction: str = "",
                         for t in tasks)
                    + f"\n{statuses['synthesis']} 最终合并模型链"
                    + f"\n{statuses['audit']} 最终审计模型链", _NO_KB)
+    report = fundamentals.attach_snapshot_ref(report, fund_flags)
     _send_audit_notice(chat_id, summary.get("audit"))
     _send_long(chat_id, _md_to_tg(report))
     path = _archive_report(meta, report, suffix="consult", chat_id=chat_id)
@@ -2909,15 +2951,8 @@ def _analyze_leg(chat_id: int, fid: int, effort: str,
     csv_str, meta = _build_csv(fid)
     if not csv_str:
         return None, None
-    try:
-        conn = db.get_conn()
-        try:
-            funds = fundamentals.build_fundamentals(conn, fid)
-        finally:
-            conn.close()
-    except Exception as e:
-        log.warning("串关腿 %s 基本面拉取失败: %s", fid, e)
-        funds = "（基本面拉取失败）"
+    # 每条腿各存自己 fixture 的快照，引用随该腿报告归档，腿之间不串数据
+    funds, fund_flags = _formal_fundamentals(chat_id, fid, "parlay_leg")
 
     _visitor = not _is_admin(chat_id)
     _llm_audit(chat_id, "parlay-leg", "heavy", fid=fid, effort=effort)
@@ -2936,6 +2971,8 @@ def _analyze_leg(chat_id: int, fid: int, effort: str,
         elif ev[0] == "error":
             log.warning("串关腿 %s 精算出错: %s", fid, ev[1])
             return None, meta
+    if report:
+        report = fundamentals.attach_snapshot_ref(report, fund_flags)
     return report, meta
 
 
@@ -3207,19 +3244,11 @@ def _run_review(chat_id: int, fid: int, effort: str = "",
         return
 
     # ── 基本面（仅供第二遍对照归因，盲推刻意不看）──
-    # 两阶段：拉原始基本面 → 轻量模型预处理成研判 → 传给对照复盘做归因（失败回退原始/空）。
-    from . import fundamentals
-    fund_brief = ""
-    try:
-        conn = db.get_conn()
-        try:
-            raw_funds = fundamentals.build_fundamentals(conn, fid)
-        finally:
-            conn.close()
-    except Exception as e:
-        log.warning("复盘基本面拉取失败: %s", e)
-        raw_funds = ""
-    if raw_funds and not raw_funds.startswith("（基本面"):
+    # 只读赛前快照（不在已知比分后重新拉当前排名/伤停）：有快照 → 轻量模型预处理成研判；
+    # 没有快照 → 不调模型，直接把缺失说明交给归因阶段。
+    raw_funds, fund_flags = _review_fundamentals(meta, fid, chat_id, ("report", "consult"))
+    fund_brief = raw_funds
+    if (fund_flags.get("snapshot") or {}).get("status") == "replayed":
         send(chat_id, "🧠 正在分析基本面（供对照归因）…")
         brief, ok = analyzer.analyze_fundamentals(
             raw_funds, meta["home"], meta["away"], meta["league"],
@@ -3389,16 +3418,9 @@ def _run_multi_review(chat_id: int, fid: int, extra_instruction: str = "",
     _send_audit_notice(chat_id, blind_summary.get("audit"))
     _send_long(chat_id, _md_to_tg("🔮 第一步·全模型盲推预判\n\n" + forecast))
 
-    # 盲推完成之后才拉取基本面并进入赛果归因，保持两阶段边界。
-    try:
-        conn = db.get_conn()
-        try:
-            raw_funds = fundamentals.build_fundamentals(conn, fid)
-        finally:
-            conn.close()
-    except Exception as exc:  # noqa: BLE001
-        log.warning("全模型复盘基本面拉取失败：%s", exc)
-        raw_funds = ""
+    # 盲推完成之后才读赛前基本面快照并进入赛果归因，保持两阶段边界；
+    # 不在已知比分后重新拉取当前排名/伤停。
+    raw_funds, _ = _review_fundamentals(meta, fid, chat_id, ("consult", "report"))
 
     phase.update({"name": "第二阶段·全模型对照归因", "done": 0})
     if msg_id:

@@ -21,11 +21,15 @@
    这一条在自动流程里跳过（CLAUDE.md 已加护栏：无终指字段则不执行、不编造）。
 """
 
+import json
 import logging
 import re
+import sqlite3
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 from . import config, api_client
 
@@ -161,6 +165,16 @@ _FORM_SIDE_RE = re.compile(rf"^{_FORM_SIDE_PREFIX}(主|客)$", re.M)
 FUND_BLOCK_PENALTY = 3         # CLAUDE.md 数据质量：基本面每缺一块扣 3 分
 FUND_PENALTY_CAP = 15          # 上限 15
 _COVERAGE_TTL_S = 24 * 3600    # 联赛覆盖缓存有效期（进程内，按 (league_id, season)）
+# 用途：preview 只取数不写库；analyze / consult / parlay_leg 赛前采集一次并存快照；
+# review 只读快照。指定历史截止时点、或请求时已开球，一律走只读回放。
+Purpose = Literal["preview", "analyze", "consult", "parlay_leg", "review"]
+_SNAPSHOT_PURPOSES = ("analyze", "consult", "parlay_leg")
+# fixtures.status 中表示已开赛/已结束的状态码（开赛后不再用当前 API 数据生成赛前材料）
+_STARTED = {"1H", "HT", "2H", "ET", "BT", "P", "SUSP", "INT", "LIVE",
+            "FT", "AET", "PEN", "AWD", "WO", "ABD"}
+_SNAPSHOT_REF_SCHEMA = "fundamental_snapshot/1"
+_SNAPSHOT_REF_RE = re.compile(
+    r"(?m)^[ \t]*<!--[ \t]*fundamental_snapshot[ \t]+(\{.*?\})[ \t]*-->[ \t]*$\n?")
 _COVERAGE_KEYS = ("standings", "injuries", "lineups")
 _TAIL_NOTE = "⚠️ 缺失的数据不要编造；统计数字以【事实表】为准，逐场列表仅供核对。"
 
@@ -207,6 +221,13 @@ _REASON_TEXT = {
     "different_tables": "两队不在同一张积分榜",
     "outside_window": "未到首发查询时间",
     "kickoff_unknown": "开球时间未知，未查询首发",
+    "missing_snapshot": "本场没有赛前快照",
+    "snapshot_not_found": "报告绑定的快照不存在",
+    "fixture_mismatch": "报告绑定的快照属于另一场比赛",
+    "kickoff_mismatch": "开球时间已变更，旧快照不适用",
+    "after_asof": "报告绑定的快照晚于截止时点",
+    "unsupported_schema": "快照版本不受支持",
+    "crossed_kickoff": "采集完成时已开球，本批数据作废",
 }
 
 
@@ -948,13 +969,105 @@ def _safe(label: str, fn, *args) -> tuple:
         return None, BlockStatus("error", f"exception:{type(e).__name__}")
 
 
-def build_fundamentals_ex(conn, fixture_id: int,
-                          now: datetime | None = None) -> tuple[str, dict]:
+# ─── 赛前快照：写入、回放与报告引用（F03） ──────────────────────────────────
+
+def _make_clock(now) -> Callable[[], datetime]:
+    """采集时钟：生产省略 now 取真实 UTC；测试可传固定时刻，或传可调用对象依次返回
+    「开始」「完成」两个时点（用来模拟采集途中跨过开球）。"""
+    if now is None:
+        return lambda: datetime.now(timezone.utc)
+    if callable(now):
+        return now
+    return lambda: now
+
+
+def _missing_snapshot(reason: str) -> tuple[str, dict]:
+    flags = _unavailable_flags("missing_snapshot")
+    flags["snapshot"] = {"status": "missing_snapshot", "reason": reason, "id": None}
+    return (f"（基本面快照缺失：无可用赛前基本面快照，{_REASON_TEXT.get(reason, reason)}。"
+            "赛后不重新拉取基本面，避免把开球后的排名、伤停当成赛前材料）"), flags
+
+
+def replay_fundamentals(conn, fixture_id: int, *, asof_utc: datetime | None = None,
+                        snapshot_id: int | None = None) -> tuple[str, dict]:
+    """只读路径：回放已保存的赛前快照，不发任何基本面 API（含覆盖查询）。
+
+    指定 snapshot_id 只找那一份，找不到写明原因、不切换到别的采集；未指定时取截止
+    时点前同场最后一份，并标明「同场最近快照，未绑定原报告」。"""
+    from . import db
+    meta = db.get_fixture_meta_any(conn, fixture_id)
+    kickoff = _parse_dt(meta[8]) if meta else None
+    if kickoff is None:
+        return _missing_snapshot("fixture_not_found" if not meta else "missing_snapshot")
+    asof = min(asof_utc, kickoff) if asof_utc else kickoff
+    snap, reason = db.get_fundamental_snapshot(
+        conn, fixture_id, db.snapshot_time(kickoff), db.snapshot_time(asof), snapshot_id)
+    if snap is None:
+        return _missing_snapshot(reason)
+    payload = snap["payload"]
+    flags = {**payload["flags"], "blocks": payload["blocks"],
+             "coverage": payload["coverage"],
+             "form_snapshot": payload.get("form_snapshot"),
+             "form_status": payload.get("form_status")}
+    flags["snapshot"] = {"status": "replayed", "id": snap["id"], "fixture_id": fixture_id,
+                         "captured_utc": snap["captured_utc"], "source": snap["source"],
+                         "bound": snapshot_id is not None}
+    lead = (kickoff - _parse_dt(snap["captured_utc"])).total_seconds() / 60
+    note = (f"【基本面快照】回放 #{snap['id']}（{snap['source']}，采集于 "
+            f"{snap['captured_utc']}，距开球 {lead:.0f} 分钟；"
+            + ("按报告绑定）" if snapshot_id is not None else "同场最近快照，未绑定原报告）"))
+    return note + "\n" + payload["text"], flags
+
+
+def snapshot_ref_line(flags: dict | None) -> str | None:
+    """报告归档前追加的快照引用（HTML 注释，展示与发布时剥掉）；未保存快照返回 None。"""
+    snap = (flags or {}).get("snapshot") or {}
+    if snap.get("status") != "saved":
+        return None
+    body = json.dumps({"schema": _SNAPSHOT_REF_SCHEMA, "fixture_id": snap["fixture_id"],
+                       "id": snap["id"]}, separators=(",", ":"))
+    return f"<!-- fundamental_snapshot {body} -->"
+
+
+def attach_snapshot_ref(report: str, flags: dict | None) -> str:
+    """给最终报告追加唯一一行快照引用（先去掉旧引用，每份报告只留一个）。"""
+    clean = _SNAPSHOT_REF_RE.sub("", report or "")
+    line = snapshot_ref_line(flags)
+    return clean if line is None else clean.rstrip("\n") + "\n\n" + line + "\n"
+
+
+def parse_snapshot_ref(report: str, fixture_id: int | None = None) -> int | None:
+    """读报告里的快照引用；不属于该场、格式不对或出现互相矛盾的多个引用时返回 None。"""
+    ids = set()
+    for match in _SNAPSHOT_REF_RE.finditer(report or ""):
+        try:
+            data = json.loads(match.group(1))
+        except ValueError:
+            continue
+        if (isinstance(data, dict) and data.get("schema") == _SNAPSHOT_REF_SCHEMA
+                and isinstance(data.get("id"), int)
+                and (fixture_id is None or data.get("fixture_id") == fixture_id)):
+            ids.add(data["id"])
+    return ids.pop() if len(ids) == 1 else None
+
+
+def build_fundamentals_ex(conn, fixture_id: int, now=None, *,
+                          purpose: Purpose = "preview",
+                          asof_utc: datetime | None = None,
+                          snapshot_id: int | None = None) -> tuple[str, dict]:
     """组装某场比赛的两队基本面文本 + 结构化标志。
 
     flags：五个 has_*（该块证据是否满足，不是请求成功率）、missing、
-    blocks（各块 status / reason / count，双方分开核对的块另有 home / away）。"""
+    blocks（各块 status / reason / count，双方分开核对的块另有 home / away）、
+    coverage、snapshot（本次是预览 / 已保存 / 未归档 / 回放 / 缺失）。
+
+    purpose=review、指定 asof_utc / snapshot_id、或请求时已开球：只读回放，不发 API。
+    analyze / consult / parlay_leg 在全部请求完成且仍早于开球时保存一份快照。"""
     from . import db
+    if purpose == "review" or asof_utc is not None or snapshot_id is not None:
+        return replay_fundamentals(conn, fixture_id, asof_utc=asof_utc,
+                                   snapshot_id=snapshot_id)
+    clock = _make_clock(now)
     meta = db.get_fixture_meta(conn, fixture_id)
     if not meta:
         return "（无此比赛的基本面）", _unavailable_flags("fixture_not_found")
@@ -964,13 +1077,18 @@ def build_fundamentals_ex(conn, fixture_id: int,
     # 队名统一中文（中超/足协杯按 team_id 映射；非中国队回退英文），与其它流程一致
     home = config.team_label(home_id, home_raw)
     away = config.team_label(away_id, away_raw)
-    now = now or datetime.now(timezone.utc)
+    now = clock()
     kickoff = _parse_dt(commence)
+    if ((kickoff is not None and now >= kickoff)
+            or db.get_fixture_status(conn, fixture_id) in _STARTED):
+        return replay_fundamentals(conn, fixture_id)
     cutoff = kickoff or now
+    requested: dict[str, str] = {}
 
     parts = [f"=== 基本面：{home} vs {away}（{league_name}）==="]
     if not home_id or not away_id:
         flags = _unavailable_flags("missing_ids")
+        flags["snapshot"] = {"status": "not_saved", "reason": "missing_ids", "id": None}
         parts.insert(1, _flag_line(flags))
         if _is_national_team_event(league_id, league_name):
             parts.append(_NATIONAL_TEAM_HINT)
@@ -993,6 +1111,7 @@ def build_fundamentals_ex(conn, fixture_id: int,
             value, status = None, BlockStatus("error", "missing_meta")
         else:
             value, status = _safe(label, fn, *args)
+            requested[label] = db.snapshot_time(clock())     # 每个响应的接收时间
         if status.status == "error":
             errors.append(f"【{label}】{_why(status.as_dict())}")
         return value, status
@@ -1108,9 +1227,58 @@ def build_fundamentals_ex(conn, fixture_id: int,
 
     parts.append(_CONTEXT_HINT)
     parts.append(_TAIL_NOTE)
-    return "\n".join(parts), flags
+    text = "\n".join(parts)
+
+    captured = clock()          # 全部输入就绪后的真实时刻，不用调用开始或盘口快照时间
+    if kickoff is not None and captured >= kickoff:
+        log.warning("基本面采集跨过开球（fixture %s），本批作废，改读赛前快照", fixture_id)
+        return replay_fundamentals(conn, fixture_id)
+    flags["snapshot"] = {"status": "preview", "id": None}
+    if purpose in _SNAPSHOT_PURPOSES:
+        if kickoff is None:
+            flags["snapshot"] = {"status": "not_saved", "reason": "kickoff_unknown", "id": None}
+        else:
+            payload = {
+                "schema": db.SNAPSHOT_SCHEMA,
+                "meta": {"fixture_id": fixture_id, "league_id": league_id,
+                         "league_name": league_name, "season": season,
+                         "home": home_raw, "away": away_raw, "home_id": home_id,
+                         "away_id": away_id, "kickoff_utc": db.snapshot_time(kickoff)},
+                "started_utc": db.snapshot_time(now),
+                "captured_utc": db.snapshot_time(captured),
+                "requests": requested,
+                "coverage": coverage,
+                "blocks": blocks,
+                "flags": {key: flags[key] for key in
+                          [k for k, _ in _BLOCK_KEYS] + ["missing"]},
+                "form_snapshot": flags.get("form_snapshot"),
+                "form_status": flags.get("form_status"),
+                "data": {"home_recent": home_recent, "away_recent": away_recent,
+                         "h2h": h2h, "home_next": home_next, "away_next": away_next,
+                         "standings": tables, "injuries": injuries_raw,
+                         "home_stats": home_stats, "away_stats": away_stats,
+                         "lineups": lineups_raw},
+                "facts": next((p for p in parts if p.startswith("【事实表】")), ""),
+                "text": text,
+            }
+            try:
+                sid = db.save_fundamental_snapshot(
+                    conn, fixture_id=fixture_id, kickoff_utc=db.snapshot_time(kickoff),
+                    captured_utc=db.snapshot_time(captured), source=purpose,
+                    payload=payload)
+            except sqlite3.Error as exc:            # 只在写入边界处理真实数据库故障
+                log.warning("基本面快照写入失败（fixture %s）：%s", fixture_id,
+                            type(exc).__name__)
+                flags["snapshot"] = {"status": "not_saved", "reason": type(exc).__name__,
+                                     "id": None}
+                text += "\n⚠️ 本次赛前数据未归档，赛后无法按本次输入回放。"
+            else:
+                flags["snapshot"] = {"status": "saved", "id": sid, "fixture_id": fixture_id,
+                                     "captured_utc": db.snapshot_time(captured),
+                                     "source": purpose}
+    return text, flags
 
 
 def build_fundamentals(conn, fixture_id: int) -> str:
-    """组装某场比赛的两队基本面文本（6 处调用点沿用此签名）。"""
+    """组装某场比赛的两队基本面文本（默认 preview：只取数，不写快照）。"""
     return build_fundamentals_ex(conn, fixture_id)[0]

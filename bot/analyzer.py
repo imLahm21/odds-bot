@@ -264,9 +264,11 @@ _MANIFEST_OPEN = "<!-- rules_manifest 规则版本（可追溯性，审查第 35
 # 两种形态都吃掉：
 #   新：`<!-- rules_manifest … {json} -->` 单个注释
 #   旧：`<!-- 规则版本…-->` 后紧跟若干 `> **规则集**/> 内容指纹/> ⚠️ …` 引用行
-# 第 8 节的 `<!-- decision_final {json} -->`（生成时选定的机器可读结果）同理剥掉。
+# 第 8 节的 `<!-- decision_final {json} -->`（生成时选定的机器可读结果）与报告末尾的
+# `<!-- fundamental_snapshot {json} -->`（赛前基本面快照引用）同理剥掉。
 _MANIFEST_RE = re.compile(
-    r"(?m)^[ \t]*<!--[ \t]*(?:rules_manifest|规则版本|decision_final)[\s\S]*?-->[ \t]*$\n?"
+    r"(?m)^[ \t]*<!--[ \t]*(?:rules_manifest|规则版本|decision_final|fundamental_snapshot)"
+    r"[\s\S]*?-->[ \t]*$\n?"
     r"(?:^[ \t]*>.*(?:规则集|内容指纹|超预算丢弃|缺失文件).*$\n?)*")
 
 

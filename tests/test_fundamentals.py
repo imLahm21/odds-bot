@@ -3,6 +3,7 @@
 （tests/fixtures/fundamentals/），不发真实请求。"""
 
 import json
+import sqlite3
 import sys
 import unittest
 from datetime import datetime, timezone
@@ -61,13 +62,23 @@ def _dispatch(overrides: dict | None = None):
 NOW = datetime(2026, 10, 17, 13, 30, tzinfo=timezone.utc)
 
 
+def _mem_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(db.SCHEMA)
+    return conn
+
+
 def _build(meta, overrides=None, now=None, reply=None):
-    with (
-        patch.object(db, "get_fixture_meta", return_value=meta),
-        patch.object(fundamentals.api_client, "api_get",
-                     side_effect=reply or _dispatch(overrides)),
-    ):
-        return fundamentals.build_fundamentals_ex(None, 1557428, now=now or NOW)
+    conn = _mem_conn()
+    try:
+        with (
+            patch.object(db, "get_fixture_meta", return_value=meta),
+            patch.object(fundamentals.api_client, "api_get",
+                         side_effect=reply or _dispatch(overrides)),
+        ):
+            return fundamentals.build_fundamentals_ex(conn, 1557428, now=now or NOW)
+    finally:
+        conn.close()
 
 
 def _facts(text: str) -> str:
@@ -328,15 +339,17 @@ class TestFlagsAndFacts(_Case):
         def spy(endpoint, params=None, max_retries=3):
             calls.append(endpoint)
             return {"response": []}
+        conn = _mem_conn()
+        self.addCleanup(conn.close)
         with (
             patch.object(db, "get_fixture_meta", return_value=EPL_META),
             patch.object(fundamentals.api_client, "api_get", side_effect=spy),
         ):
             fundamentals.build_fundamentals_ex(
-                None, 1, now=datetime(2026, 10, 16, tzinfo=timezone.utc))
+                conn, 1, now=datetime(2026, 10, 16, tzinfo=timezone.utc))
             self.assertNotIn("/fixtures/lineups", calls)
             fundamentals.build_fundamentals_ex(
-                None, 1, now=datetime(2026, 10, 17, 13, 0, tzinfo=timezone.utc))
+                conn, 1, now=datetime(2026, 10, 17, 13, 0, tzinfo=timezone.utc))
             self.assertIn("/fixtures/lineups", calls)
 
     def test_lineup_status_and_no_empty_formation_line(self):
@@ -463,6 +476,135 @@ class TestLeagueCoverage(_Case):
         self.assertEqual(flags["coverage"]["reason"], "missing_meta")
         self.assertTrue(flags["has_form"])
         self.assertIn("【积分榜】未请求（缺联赛或赛季元数据）", text)
+
+
+def _at(hh, mm, ss=0):
+    return datetime(2026, 10, 17, hh, mm, ss, tzinfo=timezone.utc)
+
+
+class TestSnapshotsAndReplay(_Case):
+    """F03：正式入口存快照，赛后与跨开球只读回放，基本面 API 调用为 0。"""
+
+    def setUp(self):
+        super().setUp()
+        self.conn = _mem_conn()
+        self.addCleanup(self.conn.close)
+        self.conn.execute(
+            "INSERT INTO fixtures (fixture_id, league_id, league_name, season, home_team, "
+            "away_team, home_team_id, away_team_id, commence_utc, status) VALUES "
+            "(1557428, 39, 'Premier League', 2026, 'Brentford', 'Liverpool', 55, 40, ?, 'NS')",
+            (KICKOFF,))
+        self.conn.commit()
+        self.calls = []
+
+    def run_build(self, now=None, purpose="analyze", overrides=None, **kwargs):
+        with patch.object(fundamentals.api_client, "api_get",
+                          side_effect=_spy(self.calls, overrides)):
+            return fundamentals.build_fundamentals_ex(
+                self.conn, 1557428, now=now, purpose=purpose, **kwargs)
+
+    def rows(self):
+        return self.conn.execute(
+            "SELECT id, captured_utc, source FROM fundamental_snapshots ORDER BY id").fetchall()
+
+    def test_formal_entry_saves_exactly_what_the_analyzer_receives(self):
+        text, flags = self.run_build(_at(13, 30))
+        snap = flags["snapshot"]
+        self.assertEqual((snap["status"], snap["source"]), ("saved", "analyze"))
+        self.assertEqual(self.rows(), [(snap["id"], "2026-10-17T13:30:00.000000Z", "analyze")])
+        payload = json.loads(self.conn.execute(
+            "SELECT payload_json FROM fundamental_snapshots").fetchone()[0])
+        self.assertEqual(payload["schema"], "fundamentals/1")
+        self.assertEqual(payload["text"], text)
+        self.assertEqual(payload["blocks"], flags["blocks"])
+        self.assertEqual(payload["meta"]["kickoff_utc"], "2026-10-17T14:00:00.000000Z")
+        self.assertIn("伤停", payload["requests"])
+        self.assertNotIn("offline-test-only", json.dumps(payload))
+        # 预览只取数不写库
+        _, preview = self.run_build(_at(13, 30), purpose="preview")
+        self.assertEqual(preview["snapshot"]["status"], "preview")
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_replay_picks_the_snapshot_by_time_and_binding(self):
+        _, first = self.run_build(_at(11, 30))
+        _, second = self.run_build(_at(13, 30))
+        self.calls.clear()
+        text, flags = self.run_build(purpose="review", asof_utc=_at(12, 30))
+        self.assertEqual(flags["snapshot"]["id"], first["snapshot"]["id"])
+        self.assertIn("同场最近快照，未绑定原报告", text)
+        _, flags = self.run_build(purpose="review")
+        self.assertEqual(flags["snapshot"]["id"], second["snapshot"]["id"])
+        text, flags = self.run_build(purpose="review", asof_utc=_at(13, 40),
+                                     snapshot_id=first["snapshot"]["id"])
+        self.assertEqual(flags["snapshot"]["id"], first["snapshot"]["id"])
+        self.assertIn("按报告绑定", text)
+        self.assertEqual(self.calls, [])                    # 回放不发任何基本面 API
+
+    def test_capture_finishing_after_kickoff_is_discarded(self):
+        ticks = [_at(13, 59, 59)]
+
+        def clock():                                         # 先返回开始时点，之后都是完成时点
+            return ticks.pop() if ticks else _at(14, 0, 1)
+        text, flags = self.run_build(clock)
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(flags["snapshot"]["status"], "missing_snapshot")
+        self.assertIn("无可用赛前基本面快照", text)
+
+    def test_after_kickoff_no_api_calls_and_missing_snapshot(self):
+        for purpose in ("review", "analyze", "preview"):
+            text, flags = self.run_build(_at(16, 0), purpose=purpose)
+            self.assertEqual(flags["snapshot"]["status"], "missing_snapshot", purpose)
+            self.assertEqual(flags["missing"], ["近况", "交锋", "赛程", "积分榜", "伤停"])
+            self.assertTrue(text.startswith("（基本面快照缺失"))
+        self.conn.execute("UPDATE fixtures SET status='FT' WHERE fixture_id=1557428")
+        self.run_build(_at(13, 0))                           # 状态已完场，时钟再早也只读
+        self.assertEqual(self.calls, [])
+
+    def test_rescheduled_fixture_does_not_use_old_snapshot(self):
+        _, flags = self.run_build(_at(13, 30))
+        self.conn.execute("UPDATE fixtures SET commence_utc='2026-10-18T14:00:00Z' "
+                          "WHERE fixture_id=1557428")
+        _, latest = self.run_build(purpose="review")
+        self.assertEqual(latest["snapshot"]["reason"], "missing_snapshot")
+        _, bound = self.run_build(purpose="review", snapshot_id=flags["snapshot"]["id"])
+        self.assertEqual(bound["snapshot"]["reason"], "kickoff_mismatch")
+
+    def test_second_capture_keeps_its_own_failure(self):
+        self.run_build(_at(11, 30))
+        self.run_build(_at(13, 30), overrides={"/injuries": None})
+        text, flags = self.run_build(purpose="review")
+        self.assertEqual(flags["blocks"]["injuries"]["status"], "error")
+        self.assertNotIn("Player A", text)                   # 不复制第一次的球员
+
+    def test_snapshot_survives_archive_and_cleanup(self):
+        self.run_build(_at(13, 30))
+        db.archive_old(self.conn, days=30)
+        db.cleanup_old(self.conn, days=30)
+        self.assertIsNone(db.get_fixture_meta(self.conn, 1557428))
+        text, flags = self.run_build(purpose="review")
+        self.assertEqual(flags["snapshot"]["status"], "replayed")
+        self.assertIn("Player A", text)
+
+    def test_write_failure_is_reported_not_hidden(self):
+        with patch.object(db, "save_fundamental_snapshot",
+                          side_effect=sqlite3.OperationalError("disk I/O error")):
+            text, flags = self.run_build(_at(13, 30))
+        self.assertEqual(flags["snapshot"], {"status": "not_saved",
+                                             "reason": "OperationalError", "id": None})
+        self.assertIn("本次赛前数据未归档", text)
+        self.assertIsNone(fundamentals.snapshot_ref_line(flags))
+
+    def test_report_reference_is_unique_and_hidden_from_display(self):
+        _, flags = self.run_build(_at(13, 30))
+        sid = flags["snapshot"]["id"]
+        report = fundamentals.attach_snapshot_ref("## 比赛\n正文\n", flags)
+        report = fundamentals.attach_snapshot_ref(report, flags)
+        self.assertEqual(report.count("<!-- fundamental_snapshot"), 1)
+        self.assertEqual(fundamentals.parse_snapshot_ref(report, 1557428), sid)
+        self.assertIsNone(fundamentals.parse_snapshot_ref(report, 999))
+        shown = analyzer.prepare_report_for_display(report)
+        self.assertNotIn("fundamental_snapshot", shown)
+        self.assertIn("正文", shown)
 
 
 if __name__ == "__main__":

@@ -482,7 +482,8 @@ class TestRescueProgress(unittest.TestCase):
             stack.enter_context(patch.object(multi, "profile_snapshot", return_value=snapshot))
             stack.enter_context(patch.object(multi, "run", side_effect=run))
             stack.enter_context(patch.object(db, "get_conn", return_value=Mock()))
-            stack.enter_context(patch.object(fundamentals, "build_fundamentals", return_value="fund"))
+            stack.enter_context(patch.object(fundamentals, "build_fundamentals_ex",
+                                             return_value=("fund", {})))
             stack.enter_context(patch.object(goals_model, "states_from_csv", return_value=[]))
             stack.enter_context(patch.object(goals_model, "format_states_block", return_value=""))
             stack.enter_context(patch.object(tgbot, "send", return_value=1))

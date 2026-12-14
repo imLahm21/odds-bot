@@ -261,7 +261,10 @@ class TestFullModelTelegram(unittest.TestCase):
             stack.enter_context(patch.object(tgbot, "_fmt_result", return_value=("result marker", "FT")))
             stack.enter_context(patch.object(goals_model, "states_from_csv", return_value=[]))
             stack.enter_context(patch.object(goals_model, "format_states_block", return_value="goals"))
-            stack.enter_context(patch.object(fundamentals, "build_fundamentals", return_value="post-match fundamentals"))
+            replay = stack.enter_context(patch.object(
+                fundamentals, "build_fundamentals_ex",
+                return_value=("pre-match snapshot", {"snapshot": {"status": "replayed"}})))
+            stack.enter_context(patch.object(tgbot, "_bound_snapshot_id", return_value=None))
             stack.enter_context(patch.object(db, "get_conn", return_value=Mock()))
             profile = stack.enter_context(patch.object(multi_analyzer, "profile_snapshot", return_value=snapshot))
             blind = stack.enter_context(patch.object(multi_analyzer, "run", return_value=("blind forecast", {})))
@@ -277,7 +280,9 @@ class TestFullModelTelegram(unittest.TestCase):
         self.assertEqual(blind.call_args.kwargs["profile"], "review")
         self.assertIs(blind.call_args.kwargs["settings"], snapshot)
         self.assertIs(review.call_args.kwargs["settings"], snapshot)
-        self.assertEqual(review.call_args.args[1:4], ("blind forecast", "result marker", "post-match fundamentals"))
+        self.assertEqual(review.call_args.args[1:4], ("blind forecast", "result marker", "pre-match snapshot"))
+        # 赛后只读赛前快照，不重新拉取基本面
+        self.assertEqual(replay.call_args.kwargs["purpose"], "review")
 
 
 if __name__ == "__main__":

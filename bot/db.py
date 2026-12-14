@@ -89,6 +89,20 @@ CREATE TABLE IF NOT EXISTS fixtures_archive (
     archived_utc  TEXT
 );
 
+-- 赛前基本面快照（精算输入原样留存，供赛后按原时点回放；不引用 fixtures，
+-- 归档/清理盘口不会删到它）。时间统一 YYYY-MM-DDTHH:MM:SS.ffffffZ，便于字符串比较。
+CREATE TABLE IF NOT EXISTS fundamental_snapshots (
+    id INTEGER PRIMARY KEY,
+    fixture_id INTEGER NOT NULL,
+    kickoff_utc TEXT NOT NULL,
+    captured_utc TEXT NOT NULL,
+    source TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    CHECK (captured_utc < kickoff_utc)
+);
+CREATE INDEX IF NOT EXISTS idx_fundamental_snapshots_lookup
+ON fundamental_snapshots(fixture_id, kickoff_utc, captured_utc DESC, id DESC);
+
 -- 动态配置表：由 TG bot 实时增删/开关，调度器每次抓取时读取
 CREATE TABLE IF NOT EXISTS watched_leagues (
     league_id   INTEGER PRIMARY KEY,
@@ -622,6 +636,82 @@ _ARCHIVE_COLS = (
     "snapshot_utc, source_updated_utc, node_label, bookmaker_id, bookmaker, market, "
     "home_odds, draw_odds, away_odds, kelly_home, kelly_draw, kelly_away, handicap, "
     "home_water, away_water, kelly_h_water, kelly_a_water")
+
+
+def get_fixture_meta_any(conn: sqlite3.Connection, fixture_id: int):
+    """同 get_fixture_meta；fixtures 行已被 cleanup_old 删除时退回 fixtures_archive。"""
+    return get_fixture_meta(conn, fixture_id) or conn.execute(
+        "SELECT fixture_id, league_id, league_name, season, home_team, away_team, "
+        "home_team_id, away_team_id, commence_utc FROM fixtures_archive WHERE fixture_id=?",
+        (fixture_id,)).fetchone()
+
+
+def get_fixture_status(conn: sqlite3.Connection, fixture_id: int) -> str | None:
+    """fixtures.status（单独读，不改变 get_fixture_meta 的九元组）。"""
+    row = conn.execute("SELECT status FROM fixtures WHERE fixture_id=?",
+                       (fixture_id,)).fetchone()
+    return row[0] if row else None
+
+
+# ─── 赛前基本面快照 ──────────────────────────────────────────────────────────
+SNAPSHOT_TIME_FMT = "%Y-%m-%dT%H:%M:%S.%fZ"
+SNAPSHOT_SOURCES = ("analyze", "consult", "parlay_leg")
+SNAPSHOT_SCHEMA = "fundamentals/1"
+
+
+def snapshot_time(dt: datetime) -> str:
+    """快照时间统一格式（UTC，微秒，Z 结尾）；asof 与 kickoff 也用它绑定。"""
+    return dt.astimezone(timezone.utc).strftime(SNAPSHOT_TIME_FMT)
+
+
+def save_fundamental_snapshot(conn: sqlite3.Connection, *, fixture_id: int,
+                              kickoff_utc: str, captured_utc: str, source: str,
+                              payload: dict) -> int:
+    """写入一份赛前基本面快照（一次短事务），返回 id。
+
+    只存业务数据；captured_utc 必须早于 kickoff_utc（表上另有 CHECK）。"""
+    if source not in SNAPSHOT_SOURCES:
+        raise ValueError(f"unsupported snapshot source: {source}")
+    body = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO fundamental_snapshots"
+            "(fixture_id, kickoff_utc, captured_utc, source, payload_json) VALUES (?,?,?,?,?)",
+            (fixture_id, kickoff_utc, captured_utc, source, body))
+    return cur.lastrowid
+
+
+def get_fundamental_snapshot(conn: sqlite3.Connection, fixture_id: int, kickoff_utc: str,
+                             asof_utc: str, snapshot_id: int | None = None
+                             ) -> tuple[dict | None, str | None]:
+    """按时点读快照，返回 (快照, None) 或 (None, 原因)。
+
+    未指定 id：取截止 asof 且早于开球的最后一份。指定 id：只找那一份，且仍须满足
+    比赛、开球时间与截止时点条件；不符时给出具体原因，不切换到别的采集。"""
+    params = {"fid": fixture_id, "kickoff": kickoff_utc, "asof": asof_utc}
+    sql = ("SELECT id, captured_utc, source, payload_json FROM fundamental_snapshots "
+           "WHERE fixture_id = :fid AND kickoff_utc = :kickoff "
+           "AND captured_utc <= :asof AND captured_utc < :kickoff")
+    if snapshot_id is not None:
+        sql += " AND id = :snapshot_id"
+        params["snapshot_id"] = snapshot_id
+    row = conn.execute(sql + " ORDER BY captured_utc DESC, id DESC LIMIT 1",
+                       params).fetchone()
+    if row is None:
+        reason = "missing_snapshot"
+        if snapshot_id is not None:
+            other = conn.execute(
+                "SELECT fixture_id, kickoff_utc FROM fundamental_snapshots WHERE id = ?",
+                (snapshot_id,)).fetchone()
+            reason = ("snapshot_not_found" if other is None else
+                      "fixture_mismatch" if other[0] != fixture_id else
+                      "kickoff_mismatch" if other[1] != kickoff_utc else "after_asof")
+        return None, reason
+    payload = json.loads(row[3])
+    if not isinstance(payload, dict) or payload.get("schema") != SNAPSHOT_SCHEMA:
+        return None, "unsupported_schema"
+    return {"id": row[0], "captured_utc": row[1], "source": row[2],
+            "payload": payload}, None
 
 
 def archive_old(conn: sqlite3.Connection, days: int = 30) -> tuple[int, int]:
