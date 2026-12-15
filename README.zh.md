@@ -174,189 +174,36 @@ scripts/             # 本地维护、校准和 API/LLM 探针工具；清单见
 
 ### 三档模型、密钥授权组与回退
 
-LLM 精算按**档位**（而非写死模型名）路由，每档分管理员/访客两个角色，每个角色各有
-**主模型 + 回退模型**，共 12 个槽位，运行时可在 `/llm` 面板随时切换、免重启：
+LLM 调用按**档位**（而非写死模型名）路由。每档分管理员/访客两个角色，每个角色各有**主模型 + 回退模型**，
+共 12 个槽位，可在 `/llm` 面板随时切换、免重启。
 
-| 档位 | 用途 | 可选池（按供应商） | 管理员主模型（回退） | 访客 |
-|------|------|------------------|--------------------|------|
-| 重档 heavy | 主 SOP 精算（`/analyze` `/review` `/parlay`）、教训路由与归档 | IK 18 个、CPA 11 个、OpenRouter 15 个 | `gpt-6.2-astra-cpa`（`gemini-4-carbon-op`） | 留空 |
-| 平衡 balanced | 基本面预分析、SEO/科普段、公众号文章、教训提炼、串关抽取 | IK 14 个、CPA 7 个、OpenRouter 12 个 | `gpt-6.2-sol-cpa`（`gemini-4-hydrogen-op`） | 留空 |
-| 轻档 light | 走地实时研判（low 强度、30 秒超时） | IK `deepseek-v4.1-flash`；CPA `gpt-5.6-luna` `gpt-6-luna`；OpenRouter `gpt-6-luna-op` `claude-haiku-5-5-op` | `gpt-6-luna`（`deepseek-v4.1-flash`） | 留空 |
+| 档位 | 用途 |
+|------|------|
+| 重档 heavy | 主 SOP 精算（`/analyze` `/review` `/parlay`）、教训路由与归档 |
+| 平衡 balanced | 基本面预分析、SEO/科普段、公众号文章、教训提炼、串关抽取 |
+| 轻档 light | 走地实时研判（low 强度、30 秒超时） |
 
-各档完整模型列表以 `bot/config.py` 的 `LLM_MODELS` 与 `/llm` 选择器为准。
+- **模型清单**：各档可选模型和默认值以 `bot/config.py` 的 `LLM_MODELS` 与 `/llm` 选择器为准，
+  「✨ 恢复模型默认」可写回默认值。访客槽位默认留空，管理员在 `/llm` 给访客选了模型才开放。
+- **密钥授权组**：在 `.env` 的 `LLM_ROUTE_ENDPOINTS` 里按 `group|key|base_url|标签` 配置，按供应商和模型家族分组
+  （IK `ik_*`、CPA `cpa_*`、OpenRouter `op_*`）。一条密钥只属于一个组，同组多条密钥轮转。
+  模型只走自己的组；CPA 和 OpenRouter 用 `-cpa` / `-op` 结尾的本地别名，请求时换回上游真实 ID。
+  缺组时该组模型在 `/llm` 标 ❌。OpenRouter 密钥可用 `scripts/set_openrouter_keys.ps1` 隐藏输入写入。
+- **回退与故障转移**：回退模型默认与主模型不在同一授权组，主组整组不可用时仍能顶上。组内密钥自动轮转；
+  坏端点触发熔断、冷却后自动恢复，熔断与恢复都会 TG 告警管理员。
+- **推理强度**：按钮只显示当前模型登记过的档位（访客最多到 `high`）。
+  `python -m scripts.probe_llm_efforts --models <模型ID>` 会逐档发最小真实请求；请求被接受不代表模型真的按该档执行。
+- **并发与缓存**：重档和全模型请求按授权组限并发（`LLM_GROUP_MAX_CONCURRENT`）；连点多场精算时，
+  后面的请求等待 `LLM_CACHE_WARMUP_SECONDS` 再发，以复用规则库缓存。`/review` 单线排队。
+- **新增模型**：在 `LLM_MODELS` 登记模型及档位，供应商别名在 `LLM_MODEL_GROUP_OVERRIDES` 登记授权组，
+  在 `.env` 的 `LLM_MODEL_MAX_TOKENS` / `LLM_MODEL_INPUT_WARN_TOKENS` 设预算，然后重启。
 
-表中是「✨ 恢复模型默认」写回的值（2026-12-06 按 Artificial Analysis 智能指数 v5.0.2 重定）。
-访客三档主模型与回退默认**留空**＝不开放：访客调用直接报「未配置模型」，管理员在 `/llm`
-面板给访客槽选了模型才开放；访客主模型菜单里的「🚫 访客留空」可再次关闭。
-
-**按用途分池**：`/llm` 面板的模型选择器只列目标档允许的模型。为保留现有 balanced
-默认/回退，`gpt-5.6-terra`、`deepseek-v4.1-flash` 与 `glm-5.3-flash` 同时开放给 heavy 和 balanced；light
-除 `deepseek-v4.1-flash`（走地回退，三档都开放）外严格隔离，不会把重档推理模型塞进走地 1min 循环。
-在 `bot/config.py` 的 `LLM_MODELS` 登记新模型及档位，供应商别名还需在 `LLM_MODEL_GROUP_OVERRIDES` 登记授权组。
-在部署 `.env` 的 `LLM_MODEL_MAX_TOKENS` 和 `LLM_MODEL_INPUT_WARN_TOKENS` 中可用基础模型 ID 为多个别名统一配置。
-代码更新后重启进程加载模型清单，之后可在面板内免重启切换模型。
-输出预算是 reasoning token 与正文的合计上限，输入预警线只做提醒；显式传入的任务输出预算优先。
-
-**密钥按授权组隔离**：不同模型家族（GPT/Grok/DeepSeek/GLM/Gemini/Claude）通常需要不同的密钥——
-一条只授权 GPT 的密钥请求 Grok 必然 403。每个模型按名字前缀自动归到对应授权组
-（`ik_gpt`/`ik_grok`/`ik_deepseek`/`ik_glm`/`ik_gemini`/`ik_claude`），已列出的 CPA 模型还可走
-`cpa_gpt`/`cpa_claude`/`cpa_gemini`。一条密钥只属于一个组，CPA 三组也须分别使用不同的 Key。
-组内可配多条密钥轮转。缺组时该组模型在 `/llm` 面板标 ❌，可用回退模型顶上。
-
-**CPA 接入**：供应商按模型名分离，一个模型名只属于一个授权组。两款 Luna 统一走 `cpa_gpt`，
-旧 `openai_gpt` 组已移除。GPT 的标准名（`gpt-6-astra`、`gpt-6.1-sol` 等）只走 IK；CPA 的 GPT
-用本地别名 `gpt-6-astra-cpa`、`gpt-6.1-sol-cpa`、`gpt-6.1-terra-cpa`、`gpt-6.2-sol-cpa`
-（heavy / balanced）、`gpt-6.2-astra-cpa` 和 `gpt-6.3-astra-cpa`（均仅 heavy），只走 `cpa_gpt`，请求时自动换回
-上游真实模型名（去掉 `-cpa`）；别名未单列 token 预算时沿用上游同名模型的配置。
-IK 也提供 GPT-6.2：标准名 `gpt-6.2-sol`（heavy / balanced）、`gpt-6.2-astra`（仅 heavy）只走 `ik_gpt`，
-强度与 CPA 别名相同（low~max），面板显示为 `-ikun`；两边共用 `.env` 里 `gpt-6.2-*` 的预算。
-Claude / Gemini 按真实模型 ID 分开：标准名只走 IK（IK 的 Gemini 4 有 `gemini-4-argon`、
-`gemini-4-carbon`、`gemini-4-hydrogen`）；以下五个变体仅走 CPA。
-
-| CPA 专用模型 ID | 密钥组 | 可选档位 | 输出预算示例 | 输入预警线示例 |
-|---|---|---|---:|---:|
-| `claude-opus-5-5-high` | `cpa_claude` | heavy | 128000 | 700000 |
-| `claude-sonnet-5-5-high` | `cpa_claude` | heavy / balanced | 128000 | 700000 |
-| `gemini-4-argon-high` | `cpa_gemini` | heavy / balanced | 65536 | 700000 |
-| `gemini-3.8-flash-high` | `cpa_gemini` | heavy / balanced | 65536 | 700000 |
-| `gemini-4-hydrogen-xhigh` | `cpa_gemini` | heavy / balanced | 65536 | 700000 |
-
-选中哪个 ID，请求就原样发送该 ID，不剥离或自动追加后缀。推理强度仍独立传入 `reasoning_effort`；
-新变体暂沿用基础模型的本地强度选项，CPA 实际是否接受并落实各档需独立探针验证。
-预算数值是配置示例，不代表已验证的上游模型上限。新增选项追加到菜单末尾，保留原编号及已有槽位选择。
-仅启用 CPA 时，请在 `/llm` 手动把需要的 Claude / Gemini 主模型和回退模型改选为对应 `-high` 项；
-密钥组测试菜单也会分别列出 IK 标准名和 CPA 变体。
-`xhgj-v1-flash` / `xhgj-v1-pro` 不登记。管理员的轻档默认使用 `gpt-6-luna`。
-部署后首次启动仅把轻档主/回退槽位中保存的 `gpt-5.6-luna` 一次性迁移为 `gpt-6-luna`，
-保留其他模型选择及空回退；之后再手动选择模型，重启不会重复覆盖。
-
-**OpenRouter 接入**：四个组 `op_gpt`/`op_gemini`/`op_claude`/`op_grok`，Base URL 填
-`https://openrouter.ai/api/v1`。四组各用一条独立 Key（同一 Key 不能跨组；可在 OpenRouter 后台给每条 Key
-单独设额度上限）。Key 用本地 PowerShell 脚本写入本地与服务器 `.env`（隐藏输入、自动备份、原子替换）：
-`powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\set_openrouter_keys.ps1 -SshTarget ubuntu@<服务器IP> -SshPort <端口>`（仓库在 Google Drive 盘上时 RemoteSigned 会拒绝直接运行，`-ExecutionPolicy Bypass` 只对这一次进程生效、不改系统设置）。模型用本地别名「标准名 + `-op`」（如 `gpt-6.1-sol-op`、`claude-opus-5-5-op`），
-只走对应 `op_*` 组，请求时换成 OpenRouter 的 ID（如 `openai/gpt-6.1-sol`、`anthropic/claude-opus-5.5`）。
-别名未单列 token 预算/预警线时，沿用标准名（去掉 `-op`）的配置；全模型防自审也把它与 IK/CPA 同款视为同一模型。
-强度选项取自 OpenRouter 模型元数据 `reasoning.supported_efforts`。共 18 个，涵盖
-GPT-6 Astra / 6.1 Sol / 6.1 Terra / 6 Sol / 6 Luna / 6.3 Astra，Gemini 4 Carbon / Argon / Hydrogen / Neon、3.8 Flash，
-Claude Fable 5.2 / Opus 5.5 / Sonnet 5.5 / Haiku 5.5，Grok 4.7 / 4.6 / 4.5。档位沿用标准名；
-Fable 5.2 仅重档，Haiku 5.5 与 GPT-6 Luna 仅轻档。Gemini 4 Neon（`gemini-4-neon-op`，2026-11-22 追加）
-只有 OpenRouter 提供，开放重档和平衡档，强度 low~xhigh。
-
-`gpt-6.3-astra-op` 仅开放重档，发送 `openai/gpt-6.3-astra`。它与 CPA 别名共用 `.env` 中 `gpt-6.3-astra` 的 token 预算和预警线。
-
-**面板显示名**：TG 的 `/llm` 面板、全模型配置和密钥组测试里，IK 标准名显示为 `xxx-ikun`
-（如 `gemini-3.8-flash-ikun`），CPA 独有的两款 Luna 显示为 `gpt-6-luna-cpa` / `gpt-5.6-luna-cpa`。
-这只是显示：数据库里保存的选择、日志、`.env` 键名和发给上游的模型名都仍是原 ID。
-
-**Claude 接入**：`ik_claude` 使用 IK 的 OpenAI 兼容接口 `/v1/chat/completions`，
-复用现有阻塞/流式客户端。Base URL 填 `https://api.ikuncode.ai/v1`，不要填完整 `/messages`
-地址。Opus 5.5 开放重档，Sonnet 5.5 开放重档和平衡档。
-管理员提供五档，访客仍只提供 low/medium/high。全模型精算、复盘采用下述独立配置。
-
-**回退模型**默认刻意选与主模型**不同密钥组**的同档模型（如重档管理员主 `gpt-6.2-astra-cpa`
-走 `cpa_gpt`、回退 `gemini-4-carbon-op` 走 `op_gemini`），这样主组整组挂掉（限流/密钥失效/熔断）
-时才有逃生价值。轻档管理员回退 `deepseek-v4.1-flash` 走 `ik_deepseek`。
-OP 回退依赖 OpenRouter 账户余额，余额不足时回退会报 402。
-
-**并发、错峰与输入缓存**：重档与全模型请求按授权组限并发（`LLM_GROUP_MAX_CONCURRENT`，默认
-`cpa_gpt` 3、`cpa_gemini` 3、`cpa_claude` 2，其他组按每条 key 2 路），超出的排队，不直接撞上游限流；
-轻档与平衡档不占名额。连点多场精算时，若重档主模型在 CPA / OpenRouter 组，第一场立即发，其余等第一场发出
-`LLM_CACHE_WARMUP_SECONDS`（默认 25 秒，设 0 关闭）后再发，以吃到第一场写入的规则库前缀缓存；IK 组按递增错峰。
-经 OpenRouter 调 Claude 时在规则库 system 末尾打缓存断点，5 分钟内再次使用按 0.1 倍输入价读缓存
-（首次写入为 1.25 倍）。`/review` 复盘单线排队（每人最多排 20 个），有精算在跑时先让路。
-
-**全模型交叉精算**：管理员在 `/analyze` 中可选择 `🧪 全模型交叉精算`，再选择标准精算或
-自定义侧重。共 9 个专家职责、最终合并、最终审计；不是强制调用所有已注册型号。
-默认由 `gpt-6.2-astra-cpa` 合并、`claude-fable-5-2-op` 独立审计。默认只用 CPA 的 GPT 与 OpenRouter
-（2026-12-06 按 Artificial Analysis 指数 v5.0.2 重定，精算与复盘共用）：读整份 CSV 的职责优先 CPA，
-基本面主分析 Opus、复核 Carbon，盘口主分析 GPT-6.2 Sol、反方 Neon，风险复核 Astra，
-跨市场 Hydrogen，教训匹配 Sonnet，数据审计与数字整理用快速档 Terra。OP 部分每次约 $2~3（估算）。
-每个职责可设置主模型、
-两个可选回退及各自推理强度，同级和第一有效回退跨授权组的校验仍保留。
-逐模型输出预算仍由 `.env` 读取。专家模块、合并、审计与修复都按模型逐个流式调用；
-合并正文不实时展示给用户，某个模型中途出错（含已产出部分正文）就换下一个候选重写，
-单个职责的模型链总时限 `FULL_CONSULT_ROLE_DEADLINE`（默认 900 秒）。整次耗时约 10~20 分钟。
-专家模块按证据四层给方向：无「已验证」假设或基本面明文覆盖时，代码把模块方向降级为 neutral，
-引文不在输入原文里的标为未核实；成功模块少于 `FULL_CONSULT_MIN_OK_MODULES`（默认 5）时不进入合并。
-审计问题分 blocker / minor，只有 blocker 触发一轮修复；修复稿须通过验收（长度、确定性问题不增加、
-第 8 节候选表可解析）才替换原稿，审计未通过时先单独发一条提示。
-实际合并/修复模型从后续审计链中排除，CPA `-high` 与 IK 对应标准名按同一基础模型处理。
-没有独立审计模型时明确标记审计未通过，绝不退回自审。
-归档继续使用 `_consult.md` 后缀；末尾「全模型执行记录」显示实际模型、强度及故障转移。
-
-**全模型交叉复盘**：管理员在 `/review` 中可选择 `🧪 全模型交叉复盘`，并选择标准或
-自定义侧重。第一阶段由全模型在看不到比分和基本面的前提下盲推；盲推完成后才揭晓赛果、
-拉取基本面，由全部模型分模块归因，最后仍由合并模型链合并、审计模型链审计。合并档使用
-`_review_consult.md` 后缀，不覆盖旧版 `_review.md`。复盘第 4、5 节的假设结论由代码按比分结算后注入
-（「假设结算」表，单模型复盘同样适用）；复盘第一阶段盲推不占当日探索注额度。两步合计约 20~40 分钟。
-
-**手动调整与持久化**：`/llm` → `🎛️ 全模型精算配置` / `🎛️ 全模型复盘配置` → 职责 → 模型及强度。
-选择强度后才一并保存；「模型默认」表示不发送参数，与 `none` 不同。只显示本地模型表允许的值，
-并不等于上游已经实测支持，尤其 CPA 的独立强度参数应另做密钥组探针验证。
-两套配置独立存入 `odds.db.full_model_routes`，不修改普通重/平衡/轻档；默认值在代码中，
-仅存手动覆盖，重启保留。支持确认后恢复单个职责或整套配置默认；切换主模型等级前应清空不兼容回退。
-一次任务使用一份快照，复盘两阶段共用同一份复盘配置，中途修改只影响下一次任务。
-精算及复盘第一阶段盲推，在审计修复后共用普通精算的 Jev 有界定稿逻辑，遵守现有开关和置信度阈值；
-第二阶段不重新选择或改写盲推。保留旧按钮回调及归档后缀，不改写历史文件。
-
-**公共兜底**：每套配置另有一个共享兜底，默认 `gpt-6.2-sol-cpa / high`，明确限定 `cpa_gpt`。
-进入 `/llm` → 全模型精算/复盘配置 → `🛟 公共兜底模型 / 授权组 / 强度`，可调整三项、关闭或恢复默认；
-保存在 `full_model_rescue`，重启保留。恢复整套配置会同时恢复公共兜底，恢复单职责不影响公共兜底。
-职责常规链（主模型及已配置的两级回退）耗尽后才追加一轮兜底，覆盖专家、合并、修复和审计。
-固定 CPA 组不可用时不会静默轮转到 IK；一轮模型调用内部仍沿用既有端点重试机制。
-允许按独立的授权组/强度再试常规链里出现过的型号，但不会循环重跑常规链。
-原提示词、输入和常规链的同级/跨组校验不变；审计兜底仍排除合并/修复模型及其同基础模型别名。
-合并的公共兜底排在常规链之后，同样按逐个候选执行；Jev 仍使用自己的回退规则。
-进度会区分「主模型成功 / 回退成功 / 公共兜底成功 / 常规链与公共兜底均失败」；失败展示最后尝试模型。
-兜底不能保证消除上游限流、超时或内容拒绝，静态设置与离线测试不代表真实接口已成功。
-
-**全模型专用排除**：因本工作流出现内容拒绝，标准 `glm-5.3` 不再进入全模型精算/复盘的默认、
-职责选择器、公共兜底选择器或执行链；旧按钮也不能重新选入。仅按完整模型 ID 排除，
-`glm-5.3-flash` 仍保留，普通三档模型注册和配置不变（2026-12-06 起的全模型默认已不含任何 IK 模型）。
-旧存档中的禁用回退会清空；禁用主模型优先由原可用回退晋升，没有时使用该职责的新默认主模型。
-若晋升使第一有效回退与主模型同组，则清理冲突回退。其他有效手动选择和空槽尽量保留，
-原始数据库行与历史报告不覆盖；旧的禁用兜底会改读安全默认值。
-
-- **推理强度**：按钮采用“中文 / API 原值”，并按当前模型的独立能力表过滤；访客只可见
-  `关闭 / none`、`低 / low`、`普通 / medium`、`高 / high` 中该模型实际登记的档位。
-  管理员档位如下：
-
-  | 模型 | 可选档位 |
-  |------|----------|
-  | `gpt-6-astra` | `low` `medium` `high` `xhigh` `max` `ultra`（`ultra` 为当前 IK 网关实测扩展） |
-  | `gpt-5.6-sol` | `none` `low` `medium` `high` `xhigh` `max` `ultra`（`ultra` 为当前 IK 网关实测扩展） |
-  | `gpt-6-sol` | `none` `low` `medium` `high` `xhigh` `max` `ultra` |
-  | `gpt-6.1-sol` | `low` `medium` `high` `xhigh` `max`（2026-10-04 Mixed/Pro 两条端点实测；none/minimal/ultra 返回 400） |
-  | `claude-opus-5-5` / `claude-sonnet-5-5` | `low` `medium` `high` `xhigh` `max`（官方五档；IK 兼容路径发送 reasoning_effort） |
-  | `gpt-5.6-terra` | `none` `low` `medium` `high` `xhigh` `max` |
-  | `gpt-5.6-luna` | `none` `low` `medium` `high` `xhigh` `max`（`max` 按管理要求保留；当前官方端点实测返回 400） |
-  | `glm-5.3` | `low` `high` `max` |
-  | `glm-5.3-flash` | `low` `high` `max`（2026-10-04 两条端点均完成请求；其他值可能回落 max，不能以 HTTP 200 判为独立强度） |
-  | `grok-4.6` | `low` `medium` `high` `xhigh` |
-  | `grok-4.7` | `low` `medium` `high` `xhigh` |
-  | `gpt-6-luna` | `none` `low` `medium` `high` `xhigh` `max` |
-  | `grok-4.5` | `low` `medium` `high` |
-  | DeepSeek V4 系列 | `none` `low` `high` `max` |
-  | `gemini-3.8-flash` | `low` `medium` `high` |
-  | `gpt-6.2-sol` / `gpt-6.2-astra`（IK 标准名与 CPA `-cpa` 别名） | `low` `medium` `high` `xhigh` `max` |
-  | `gpt-6.1-terra-cpa` | `none` `low` `medium` `high` `xhigh` `max` |
-  | `gemini-4-argon` / `gemini-4-carbon`（含 CPA `-high`） | `low` `medium` `high` |
-  | `gemini-4-hydrogen` / `gemini-4-hydrogen-xhigh` | `low` `medium` `high` `xhigh` |
-  | OpenRouter `-op` 别名 | 取自 OpenRouter 元数据：Claude `low`~`max`（Haiku 另有 `none`）；Gemini `low`~`high`，Hydrogen / Neon 到 `xhigh`；GPT 与标准名一致但无 `ultra`；Grok 4.7 / 4.6 到 `xhigh`，4.5 到 `high` |
-
-  可运行 `python -m scripts.probe_llm_efforts --models <模型ID>` 逐档发送最小真实请求；
-  如需核对同组每条 key，追加 `--all-endpoints`。输出仅含端点标签、HTTP状态、延迟、
-  响应模型及 usage，不输出密钥或回答正文；`accepted_budget_exhausted` 表示参数已被接受、
-  只是探针输出预算不足，不应误判成模型/强度不可用。
-  `accepted` 仅证明请求正常返回；模型可能忽略参数或将未知值回落到默认强度。
-- **多端点故障转移**：同组内多条密钥自动轮转/切换；某模型所在组全部熔断/无密钥时，
-  自动升级到该槽位设定的回退模型（可能落到另一个密钥组）。坏端点触发熔断后冷却自动
-  恢复，熔断/恢复会 TG 告警管理员。
-- **面板操作**：管理员发 `/llm` 可先选密钥组、再选一个模型测试（每条 key 一次最小请求），
-  也可开关端点、调熔断参数，
-  并给 12 个槽位分别选主/回退模型（点「🎚️主」/「🛟退」进选择器；选择器先按 IK / CPA / OP
-  分组折叠，点开供应商再选模型）；
-  「🛟 一键切到回退模型」把当前回退值批量搬进主槽，「✨ 恢复模型默认」还原。
+**全模型交叉精算 / 复盘**（管理员）：在 `/analyze`、`/review` 里可选「🧪 全模型交叉精算」/「🧪 全模型交叉复盘」。
+9 个专家职责各分析一块，由一个模型合并，再由另一个模型独立审计；审计发现 blocker 时修复一轮。
+没有「已验证」假设或基本面明文覆盖时，代码把专家方向降为 neutral；报告绝不由写稿模型自审。
+复盘先盲推、再揭晓比分归因。每个职责有主模型、两个回退和各自的推理强度，在 `/llm` →「🎛️ 全模型精算配置」/
+「🎛️ 全模型复盘配置」里调整；职责的模型链全部失败时再试一次公共兜底模型。
+一次约 10~20 分钟（复盘 20~40 分钟），归档后缀为 `_consult.md` / `_review_consult.md`。
 
 ---
 

@@ -205,244 +205,43 @@ told their own chat_id but cannot control the bot. With no whitelist configured,
 
 ### Model tiers, key groups and fallbacks
 
-LLM projection is routed by **tier**, not a hard-coded model name. Each tier has an admin and a visitor role,
-and each role has a **primary + fallback** model: 12 slots in total, switchable at any time in the `/llm` panel
-with no restart:
+LLM calls are routed by **tier**, not a hard-coded model name. Each tier has an admin and a visitor role, and each
+role has a **primary + fallback** model — 12 slots in total, switchable at any time in the `/llm` panel without a restart.
 
-| Tier | Used for | Pool (by provider) | Admin primary (fallback) | Visitor |
-|------|----------|--------------------|--------------------------|---------|
-| heavy | Main SOP projection (`/analyze` `/review` `/parlay`), lesson routing and archiving | IK 18, CPA 11, OpenRouter 15 | `gpt-6.2-astra-cpa` (`gemini-4-carbon-op`) | empty |
-| balanced | Fundamentals preview, SEO/explainer sections, WeChat articles, lesson distilling, parlay extraction | IK 14, CPA 7, OpenRouter 12 | `gpt-6.2-sol-cpa` (`gemini-4-hydrogen-op`) | empty |
-| light | In-play reads (low effort, 30 s timeout) | IK `deepseek-v4.1-flash`; CPA `gpt-5.6-luna` `gpt-6-luna`; OpenRouter `gpt-6-luna-op` `claude-haiku-5-5-op` | `gpt-6-luna` (`deepseek-v4.1-flash`) | empty |
+| Tier | Used for |
+|------|----------|
+| heavy | Main SOP projection (`/analyze` `/review` `/parlay`), lesson routing and archiving |
+| balanced | Fundamentals preview, explainer sections, WeChat articles, lesson distilling, parlay extraction |
+| light | In-play reads (low effort, 30 s timeout) |
 
-The full model list per tier is `LLM_MODELS` in `bot/config.py` and the `/llm` picker.
+- **Models**: the models available to each tier and the defaults are in `LLM_MODELS` in `bot/config.py` and in the
+  `/llm` picker; **✨ 恢复模型默认** (restore model defaults) writes the defaults back. Visitor slots are empty by
+  default, so visitors cannot run anything until an admin picks their models.
+- **Key groups**: keys go in `LLM_ROUTE_ENDPOINTS` as `group|key|base_url|label`, grouped by provider and model family
+  (IK `ik_*`, CPA `cpa_*`, OpenRouter `op_*`). A key belongs to exactly one group, and several keys in one group rotate.
+  A model only routes to its own group; CPA and OpenRouter models use local aliases ending in `-cpa` / `-op`, which are
+  swapped for the real upstream ID on request. A missing group is marked ❌ in `/llm`.
+  `scripts/set_openrouter_keys.ps1` writes the OpenRouter keys with hidden input.
+- **Fallback and failover**: each fallback defaults to a different key group from its primary, so it still works when
+  the primary's whole group is down. Keys inside a group rotate; a failing endpoint trips a circuit breaker and recovers
+  after a cool-down, with Telegram alerts to admins.
+- **Reasoning effort**: buttons only show the levels registered for the current model (visitors at most `high`).
+  `python -m scripts.probe_llm_efforts --models <model-id>` sends a minimal real request for each level; an accepted
+  request does not prove the model honours the level.
+- **Load control**: heavy and full-model requests are capped per key group (`LLM_GROUP_MAX_CONCURRENT`). When several
+  projections start together, the later ones wait `LLM_CACHE_WARMUP_SECONDS` so they reuse the cached rule prefix.
+  Reviews run one at a time.
+- **Adding a model**: register it and its tiers in `LLM_MODELS`, add provider aliases to `LLM_MODEL_GROUP_OVERRIDES`,
+  set its budgets in `.env` (`LLM_MODEL_MAX_TOKENS`, `LLM_MODEL_INPUT_WARN_TOKENS`), then restart.
 
-The table shows the values that **✨ 恢复模型默认** (restore model defaults) writes back (re-set on 2026-12-06 from
-Artificial Analysis Intelligence Index v5.0.2). Visitor primaries and fallbacks for all three tiers are **empty**
-by default, meaning not open: a visitor call fails with "未配置模型" (model not configured) until an admin picks
-a model for that visitor slot in `/llm`. **🚫 访客留空** (leave visitor empty) in the visitor primary menu closes it again.
-
-**Pools by purpose**: the `/llm` model picker only lists models allowed for the target tier. To keep the
-existing balanced defaults and fallbacks, `gpt-5.6-terra`, `deepseek-v4.1-flash` and `glm-5.3-flash` are open to
-both heavy and balanced. Light is strictly isolated apart from `deepseek-v4.1-flash` (the in-play fallback, open to
-all three tiers), so heavy reasoning models never end up in the 1-minute in-play loop.
-Register new models and their tiers in `LLM_MODELS` in `bot/config.py`; provider aliases also need a key group in
-`LLM_MODEL_GROUP_OVERRIDES`. In the deployment `.env`, `LLM_MODEL_MAX_TOKENS` and `LLM_MODEL_INPUT_WARN_TOKENS`
-accept the base model ID to configure all of its aliases at once. Restart the process after a code update to load
-the model list; after that, models can be switched in the panel without a restart. The output budget caps
-reasoning tokens plus the visible answer together; the input warning threshold only warns. An output budget passed
-explicitly by a task takes precedence.
-
-**Keys are isolated by key group**: different model families (GPT/Grok/DeepSeek/GLM/Gemini/Claude) usually need
-different keys — a key authorized only for GPT will get a 403 when it asks for Grok. Each model is assigned to its
-key group by name prefix (`ik_gpt`/`ik_grok`/`ik_deepseek`/`ik_glm`/`ik_gemini`/`ik_claude`); the listed CPA
-models can also use `cpa_gpt`/`cpa_claude`/`cpa_gemini`. A key belongs to exactly one group, and the three CPA
-groups must each use a different key. A group may hold several keys, which rotate. If a group is missing, its
-models are marked ❌ in `/llm` and the fallback model takes over.
-
-**CPA**: providers are separated by model name, and one model name belongs to exactly one key group. Both Luna
-models use `cpa_gpt`; the old `openai_gpt` group was removed. Standard GPT names (`gpt-6-astra`, `gpt-6.1-sol`, …)
-route only to IK. CPA's GPT uses the local aliases `gpt-6-astra-cpa`, `gpt-6.1-sol-cpa`, `gpt-6.1-terra-cpa`,
-`gpt-6.2-sol-cpa` (heavy / balanced), `gpt-6.2-astra-cpa` and `gpt-6.3-astra-cpa` (both heavy only). They route
-only to `cpa_gpt`, and the request automatically swaps back to the real upstream model name (dropping `-cpa`); an
-alias with no token budget of its own uses the upstream model's settings.
-IK also offers GPT-6.2: the standard names `gpt-6.2-sol` (heavy / balanced) and `gpt-6.2-astra` (heavy only) route
-only to `ik_gpt`, with the same effort levels as the CPA aliases (low–max), and are shown as `-ikun` in the panel;
-both providers share the `gpt-6.2-*` budget in `.env`.
-Claude / Gemini are separated by their real model IDs: standard names route only to IK (IK's Gemini 4 offers
-`gemini-4-argon`, `gemini-4-carbon` and `gemini-4-hydrogen`); the following five variants are CPA only.
-
-| CPA-only model ID | Key group | Tiers | Output budget example | Input warning example |
-|---|---|---|---:|---:|
-| `claude-opus-5-5-high` | `cpa_claude` | heavy | 128000 | 700000 |
-| `claude-sonnet-5-5-high` | `cpa_claude` | heavy / balanced | 128000 | 700000 |
-| `gemini-4-argon-high` | `cpa_gemini` | heavy / balanced | 65536 | 700000 |
-| `gemini-3.8-flash-high` | `cpa_gemini` | heavy / balanced | 65536 | 700000 |
-| `gemini-4-hydrogen-xhigh` | `cpa_gemini` | heavy / balanced | 65536 | 700000 |
-
-Whichever ID you pick is sent exactly as is; no suffix is stripped or added. Reasoning effort is still passed
-separately as `reasoning_effort`. The new variants reuse the base model's local effort options for now; whether
-CPA actually accepts and honours each level needs a separate probe. The budget numbers are configuration examples,
-not verified upstream limits. New options are appended to the end of the menu, keeping existing numbering and slot
-choices. If you only enable CPA, manually switch the Claude / Gemini primaries and fallbacks you need to the
-matching `-high` entries in `/llm`; the key-group test menu also lists IK standard names and CPA variants separately.
-`xhgj-v1-flash` / `xhgj-v1-pro` are not registered. The admin light tier defaults to `gpt-6-luna`.
-On the first start after deployment, `gpt-5.6-luna` saved in the light primary/fallback slots is migrated once to
-`gpt-6-luna`, keeping other model choices and empty fallbacks; later manual choices are not overwritten on restart.
-
-**OpenRouter**: four groups `op_gpt`/`op_gemini`/`op_claude`/`op_grok`, base URL `https://openrouter.ai/api/v1`.
-Each group uses its own key (the same key cannot span groups; you can set a spending cap per key in the OpenRouter
-dashboard). Write the keys into both the local and the server `.env` with a local PowerShell script (hidden input,
-automatic backup, atomic replace):
-`powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\set_openrouter_keys.ps1 -SshTarget ubuntu@<server-ip> -SshPort <port>`
-(when the repository is on a Google Drive volume, RemoteSigned refuses to run it directly; `-ExecutionPolicy Bypass`
-applies only to this one process and does not change system settings). Models use the local alias
-"standard name + `-op`" (such as `gpt-6.1-sol-op`, `claude-opus-5-5-op`), route only to the matching `op_*` group,
-and the request swaps in the OpenRouter ID (such as `openai/gpt-6.1-sol`, `anthropic/claude-opus-5.5`).
-An alias with no token budget or warning threshold of its own uses the standard name's settings (without `-op`);
-the full-model self-audit guard also treats it as the same model as its IK/CPA counterparts.
-Effort options come from the OpenRouter model metadata `reasoning.supported_efforts`. There are 18 models, covering
-GPT-6 Astra / 6.1 Sol / 6.1 Terra / 6 Sol / 6 Luna / 6.3 Astra, Gemini 4 Carbon / Argon / Hydrogen / Neon and
-3.8 Flash, Claude Fable 5.2 / Opus 5.5 / Sonnet 5.5 / Haiku 5.5, and Grok 4.7 / 4.6 / 4.5. Tiers follow the standard
-names; Fable 5.2 is heavy only, and Haiku 5.5 and GPT-6 Luna are light only. Gemini 4 Neon (`gemini-4-neon-op`, added
-2026-11-22) is only offered by OpenRouter and is open to heavy and balanced, effort low–xhigh.
-
-`gpt-6.3-astra-op` is heavy only and sends `openai/gpt-6.3-astra`. It shares the `gpt-6.3-astra` token budget and
-warning threshold in `.env` with the CPA alias.
-
-**Panel display names**: in the `/llm` panel, the full-model settings and the key-group tests, IK standard names are
-shown as `xxx-ikun` (such as `gemini-3.8-flash-ikun`), and the two CPA-only Luna models as `gpt-6-luna-cpa` /
-`gpt-5.6-luna-cpa`. This is display only: the stored choices, logs, `.env` key names and the model names sent
-upstream are still the original IDs.
-
-**Claude**: `ik_claude` uses IK's OpenAI-compatible endpoint `/v1/chat/completions` and reuses the existing blocking
-and streaming clients. Use the base URL `https://api.ikuncode.ai/v1`, not the full `/messages` address. Opus 5.5 is
-open to heavy; Sonnet 5.5 to heavy and balanced. Admins get five effort levels; visitors still get only
-low/medium/high. Full-model analysis and review use the separate settings described below.
-
-**Fallback models** deliberately default to a same-tier model in a **different key group** from the primary (for
-example the heavy admin primary `gpt-6.2-astra-cpa` uses `cpa_gpt`, and its fallback `gemini-4-carbon-op` uses
-`op_gemini`), so the fallback still helps when the primary's whole group is down (rate limits, invalid keys, open
-circuit breakers). The light admin fallback `deepseek-v4.1-flash` uses `ik_deepseek`.
-OpenRouter fallbacks depend on account credit; with no credit the fallback fails with HTTP 402.
-
-**Concurrency, staggering and input caching**: heavy and full-model requests are capped per key group
-(`LLM_GROUP_MAX_CONCURRENT`, default `cpa_gpt` 3, `cpa_gemini` 3, `cpa_claude` 2, other groups 2 per key); extra
-requests queue instead of hitting upstream rate limits. Light and balanced calls do not use a slot. When you start
-several projections in a row and the heavy primary is in a CPA / OpenRouter group, the first is sent immediately and
-the rest wait `LLM_CACHE_WARMUP_SECONDS` after it (default 25 seconds, 0 disables) so they reuse the rule-library
-prefix cache the first one wrote; IK groups use incremental staggering.
-Claude via OpenRouter gets a cache breakpoint at the end of the rule-library system prompt: reuse within 5 minutes
-reads the cache at 0.1× the input price (the first write costs 1.25×). `/review` runs one at a time (up to 20 queued
-per person) and yields to running projections.
-
-**Full-model cross analysis**: under `/analyze`, admins can choose **🧪 全模型交叉精算** (full-model cross analysis),
-then the standard SOP or a custom focus. It uses 9 expert roles, a final synthesis and a final audit; it does not
-force a call to every registered model. By default `gpt-6.2-astra-cpa` writes the synthesis and
-`claude-fable-5-2-op` audits it independently. The defaults use only CPA's GPT and OpenRouter (re-set on 2026-12-06
-from Artificial Analysis index v5.0.2, shared by analysis and review): roles that read the whole CSV prefer CPA;
-fundamentals is led by Opus and reviewed by Carbon; the market read is led by GPT-6.2 Sol and challenged by Neon;
-risk review is Astra; the cross-market check is Hydrogen; lesson matching is Sonnet; data audit and the numeric
-summary use the fast-grade Terra. The OpenRouter part costs about $2–3 per run (estimate).
-
-| Role | Primary / effort | Fallback 1 → Fallback 2 |
-|------|------------------|-------------------------|
-| Data audit | `gpt-6.1-terra-cpa` / low | `claude-haiku-5-5-op` / low → `gpt-6-luna` / low |
-| Fundamentals | `claude-opus-5-5-op` / high | `gpt-6.2-sol-cpa` / high → `gemini-4-neon-op` / high |
-| Fundamentals review | `gemini-4-carbon-op` / high | `gpt-6.2-sol-cpa` / high → `claude-sonnet-5-5-op` / high |
-| Market primary | `gpt-6.2-sol-cpa` / xhigh | `gemini-4-neon-op` / high → `claude-opus-5-5-op` / high |
-| Market challenge | `gemini-4-neon-op` / high | `gpt-6.2-astra-cpa` / xhigh → `claude-opus-5-5-op` / high |
-| Numeric summary | `gpt-6.1-terra-cpa` / high | `claude-haiku-5-5-op` / high → `gpt-6-luna` / medium |
-| Risk review | `gpt-6.2-astra-cpa` / xhigh | `claude-opus-5-5-op` / high → `gemini-4-carbon-op` / high |
-| Cross-market check | `gemini-4-hydrogen-op` / xhigh | `gpt-6.2-sol-cpa` / xhigh → `claude-sonnet-5-5-op` / high |
-| Lesson match | `claude-sonnet-5-5-op` / max | `gpt-6.2-sol-cpa` / high → `gemini-4-neon-op` / high |
-| Final synthesis | `gpt-6.2-astra-cpa` / xhigh | `gemini-4-neon-op` / high → `gpt-6.2-sol-cpa` / xhigh |
-| Final audit | `claude-fable-5-2-op` / high | `gemini-4-carbon-op` / high → `gpt-6.2-sol-cpa` / xhigh |
-
-Each role can set a primary model, two optional fallbacks and the reasoning effort of each; the checks that
-fallbacks share the primary's grade and that the first effective fallback leaves the primary's key group still apply.
-Per-model output budgets are still read from `.env`. Expert modules, synthesis, audit and repair are all streamed
-model by model. The synthesis text is not shown to the user live; if a model fails midway (even after producing part
-of the text), the next candidate rewrites it. A single role's model chain has a total time limit of
-`FULL_CONSULT_ROLE_DEADLINE` (default 900 seconds). A whole run takes about 10–20 minutes.
-Expert modules give directions according to the four evidence layers: without a verified hypothesis or an explicit
-fundamentals override, code downgrades a module's direction to neutral, and quotes not found in the input are marked
-unverified. With fewer than `FULL_CONSULT_MIN_OK_MODULES` (default 5) successful modules, synthesis does not start.
-Audit issues are blocker or minor; only blockers trigger one repair round. The repaired report replaces the original
-only if it passes acceptance (length, no increase in deterministic issues, a parsable section-8 candidate table); when
-the audit fails, a separate warning message is sent first.
-The models that actually wrote the synthesis or repair are removed from the audit chain; CPA `-high` variants and the
-matching IK standard names count as the same base model. With no independent auditor, the report is explicitly marked
-as not passing audit — it never falls back to self-audit. Archives keep the `_consult.md` suffix; the
-"全模型执行记录" (full-model execution log) at the end shows the actual models, efforts and failovers.
-
-**Full-model cross review**: under `/review`, admins can choose **🧪 全模型交叉复盘** (full-model cross review),
-standard or custom focus. In the first stage all models forecast blind, without the score or fundamentals; only after
-the blind forecast is the result revealed and fundamentals pulled, then every model attributes by module, and the
-synthesis chain merges and the audit chain audits as before. The merged review uses the `_review_consult.md` suffix
-and does not overwrite the older `_review.md`. The hypothesis conclusions in sections 4 and 5 of a review are settled
-by code from the score and injected (a "假设结算" / hypothesis settlement table, also used by single-model reviews); the
-blind first stage does not count against the day's exploration bets. Both stages together take about 20–40 minutes.
-
-**Manual adjustment and persistence**: `/llm` → **🎛️ 全模型精算配置** (full-model analysis profile) /
-**🎛️ 全模型复盘配置** (full-model review profile) → role → model and effort. The choice is saved only after you pick an
-effort; "模型默认" (model default) means no parameter is sent, which is different from `none`. Only values allowed by
-the local model table are shown, which does not mean the upstream has been tested to support them — CPA's separate
-effort parameter in particular should be verified with a key-group probe.
-The two profiles are stored independently in `odds.db.full_model_routes` and do not change the ordinary
-heavy/balanced/light tiers; defaults live in code and only manual overrides are stored, so they survive restarts. You
-can restore a single role or a whole profile to defaults after confirmation; clear incompatible fallbacks before
-switching the primary's grade. Each job uses one snapshot, and both review stages share the same review profile, so
-edits during a run only affect the next job. Analysis and the blind first stage of review share the ordinary
-projection's Jev bounded finalization after audit repair, following the existing switches and confidence thresholds;
-the second stage does not re-pick or rewrite the blind forecast. Old button callbacks and archive suffixes are kept,
-and historical files are never rewritten.
-
-**Shared rescue**: each profile has one shared rescue model, default `gpt-6.2-sol-cpa / high`, pinned to `cpa_gpt`.
-Go to `/llm` → full-model analysis/review profile → **🛟 公共兜底模型 / 授权组 / 强度** (rescue model / key group /
-effort) to change the three values, turn it off or restore the default. It is saved in `full_model_rescue` and survives
-restarts. Restoring a whole profile also restores its rescue; restoring a single role does not.
-The rescue is tried once, only after a role's normal chain (primary plus up to two configured fallbacks) is exhausted,
-and covers experts, synthesis, repair and audit. When the pinned CPA group is unavailable it does not silently rotate
-to IK; within one model call the existing endpoint retries still apply. It may retry a model that already appeared in
-the normal chain with its own key group/effort, but it never loops back through the normal chain.
-The original prompt, input and the normal chain's same-grade/cross-group checks are unchanged; the audit rescue still
-excludes the synthesis/repair models and their same-base-model aliases. The synthesis rescue comes after the normal
-chain and is also tried candidate by candidate; Jev keeps its own fallback rules.
-Progress messages distinguish "primary succeeded / fallback succeeded / rescue succeeded / both the normal chain and the
-rescue failed"; failures show the last model tried. The rescue cannot guarantee to overcome upstream rate limits,
-timeouts or content refusals, and static settings or offline tests do not prove the real API succeeded.
-
-**Full-model exclusion**: because of content refusals in this workflow, the standard `glm-5.3` no longer appears in
-full-model analysis/review defaults, role pickers, rescue pickers or execution chains, and old buttons cannot select it
-again. Only the exact model ID is excluded: `glm-5.3-flash` stays, and the ordinary tier registration and settings are
-unchanged (since 2026-12-06 the full-model defaults contain no IK models at all).
-Disabled fallbacks in old saved settings are cleared. A disabled primary is replaced first by a still-valid fallback;
-if there is none, the role's new default primary is used. If that promotion leaves the first effective fallback in the
-primary's group, the conflicting fallback is cleared. Other valid manual choices and empty slots are kept where possible;
-the original database rows and historical reports are not overwritten, and an old disabled rescue reads the safe default.
-
-- **Reasoning effort**: buttons show `中文 / API value` and are filtered by the current model's own capability table;
-  visitors only see whichever of `关闭 / none`, `低 / low`, `普通 / medium`, `高 / high` the model registers.
-  Admin levels:
-
-  | Model | Levels |
-  |-------|--------|
-  | `gpt-6-astra` | `low` `medium` `high` `xhigh` `max` `ultra` (`ultra` is an extension measured on the current IK gateway) |
-  | `gpt-5.6-sol` | `none` `low` `medium` `high` `xhigh` `max` `ultra` (`ultra` is an extension measured on the current IK gateway) |
-  | `gpt-6-sol` | `none` `low` `medium` `high` `xhigh` `max` `ultra` |
-  | `gpt-6.1-sol` | `low` `medium` `high` `xhigh` `max` (measured on the Mixed/Pro endpoints on 2026-10-04; none/minimal/ultra return 400) |
-  | `claude-opus-5-5` / `claude-sonnet-5-5` | `low` `medium` `high` `xhigh` `max` (the official five levels; the IK-compatible path sends reasoning_effort) |
-  | `gpt-5.6-terra` | `none` `low` `medium` `high` `xhigh` `max` |
-  | `gpt-5.6-luna` | `none` `low` `medium` `high` `xhigh` `max` (`max` kept by admin request; the current official endpoint returns 400 for it) |
-  | `glm-5.3` | `low` `high` `max` |
-  | `glm-5.3-flash` | `low` `high` `max` (both endpoints completed requests on 2026-10-04; other values may fall back to max, so HTTP 200 does not prove a separate level) |
-  | `grok-4.6` | `low` `medium` `high` `xhigh` |
-  | `grok-4.7` | `low` `medium` `high` `xhigh` |
-  | `gpt-6-luna` | `none` `low` `medium` `high` `xhigh` `max` |
-  | `grok-4.5` | `low` `medium` `high` |
-  | DeepSeek V4 series | `none` `low` `high` `max` |
-  | `gemini-3.8-flash` | `low` `medium` `high` |
-  | `gpt-6.2-sol` / `gpt-6.2-astra` (IK standard names and CPA `-cpa` aliases) | `low` `medium` `high` `xhigh` `max` |
-  | `gpt-6.1-terra-cpa` | `none` `low` `medium` `high` `xhigh` `max` |
-  | `gemini-4-argon` / `gemini-4-carbon` (including CPA `-high`) | `low` `medium` `high` |
-  | `gemini-4-hydrogen` / `gemini-4-hydrogen-xhigh` | `low` `medium` `high` `xhigh` |
-  | OpenRouter `-op` aliases | From OpenRouter metadata: Claude `low`–`max` (Haiku also `none`); Gemini `low`–`high`, Hydrogen / Neon up to `xhigh`; GPT same as the standard names but without `ultra`; Grok 4.7 / 4.6 up to `xhigh`, 4.5 up to `high` |
-
-  Run `python -m scripts.probe_llm_efforts --models <model-id>` to send a minimal real request for each level; add
-  `--all-endpoints` to check every key in the group. The output only contains the endpoint label, HTTP status, latency,
-  response model and usage — never keys or answer text. `accepted_budget_exhausted` means the parameter was accepted and
-  only the probe's output budget ran out; do not read it as the model/level being unavailable.
-  `accepted` only proves the request returned normally; the model may ignore the parameter or map an unknown value to
-  its default effort.
-- **Multi-endpoint failover**: keys within a group rotate/switch automatically. When every key in a model's group is
-  tripped or missing, the slot's fallback model is used (possibly in another key group). A bad endpoint trips the
-  circuit breaker and recovers after a cool-down; trips and recoveries send Telegram alerts to admins.
-- **Panel**: admins send `/llm` to pick a key group and then a model to test (one minimal request per key), toggle
-  endpoints, tune breaker parameters, and choose the primary/fallback for each of the 12 slots (tap **🎚️主** (primary)
-  / **🛟退** (fallback) to open the picker; the picker is folded by provider IK / CPA / OP — open a provider, then pick
-  a model). **🛟 一键切到回退模型** (switch all to fallback) moves every current fallback into its primary slot, and
-  **✨ 恢复模型默认** (restore model defaults) restores the defaults.
+**Full-model cross analysis and review** (admin): under `/analyze` and `/review`, admins can choose
+**🧪 全模型交叉精算** / **🧪 全模型交叉复盘**. Nine expert roles each analyse one part, one model merges them, and a
+different model audits the result; blocker issues trigger one repair round. Without a verified hypothesis or an explicit
+fundamentals override, code downgrades expert directions to neutral, and a report is never audited by the model that
+wrote it. A review first forecasts blind, then reveals the score for attribution. Each role has a primary, two fallbacks
+and its own effort, edited in `/llm` → **🎛️ 全模型精算配置** / **🎛️ 全模型复盘配置**; a shared rescue model is tried
+once when a role's chain is exhausted. A run takes about 10–20 minutes (review 20–40), archived with the suffix
+`_consult.md` / `_review_consult.md`.
 
 ---
 
