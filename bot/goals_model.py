@@ -22,6 +22,7 @@
 """
 
 import math
+from dataclasses import dataclass
 
 # Dixon-Coles 低分修正强度。负值=提升 0:0/1:0/0:1、压低 1:1（纯泊松的已知偏差）。
 DC_RHO = -0.05
@@ -282,6 +283,55 @@ def edge_from_states(states: dict[str, float], odds: float) -> float:
             + states.get("push", 0.0) * 0.0
             - states.get("half_lose", 0.0) * 0.5
             - states.get("lose", 0.0) * 1.0)
+
+
+# ─── 五态定价契约（docs/投注决策分层改造计划.md 3.2）────────────────────────────
+STATES = ("win", "half_win", "push", "half_lose", "lose")
+MIRROR = {"win": "lose", "half_win": "half_lose", "push": "push",
+          "half_lose": "half_win", "lose": "win"}
+
+
+def complete_states(states: dict[str, float]) -> dict[str, float]:
+    """稀疏五态补全为五个键（进入定价对象时补一次）。"""
+    return {k: float(states.get(k, 0.0)) for k in STATES}
+
+
+def binary_states(p: float) -> dict[str, float]:
+    """二元玩法：win=p、lose=1−p，其余三态为 0。"""
+    return {"win": p, "half_win": 0.0, "push": 0.0, "half_lose": 0.0, "lose": 1.0 - p}
+
+
+def mirror_states(states: dict[str, float]) -> dict[str, float]:
+    """对侧视角（主 −1 ↔ 客 +1、大 ↔ 小）。"""
+    return {MIRROR[k]: v for k, v in complete_states(states).items()}
+
+
+@dataclass(frozen=True, slots=True)
+class PricingTerms:
+    """W = 全赢 + ½半赢；L = 全输 + ½半输；D = W + L（扣掉走盘的有效本金）；
+    p_eff = W/D；fair_odds = D/W；edge(O) = W(O−1) − L = D(p_eff·O − 1)。
+    D=0（全走盘）无有效价格；W=0 时没有有限破本价，均为 None。
+    D<1 时不能用 p_eff·O − 1 直接当单位收益。"""
+
+    W: float
+    L: float
+    D: float
+    p_eff: float | None
+    fair_odds: float | None
+
+    def edge(self, odds: float) -> float:
+        return self.W * (odds - 1.0) - self.L
+
+    def price_room(self, odds: float) -> float | None:
+        """参考赔率可下调的相对幅度：1 − 破本价 / 参考价。"""
+        return None if self.fair_odds is None else 1.0 - self.fair_odds / odds
+
+
+def pricing_terms(states: dict[str, float]) -> PricingTerms:
+    s = complete_states(states)
+    w, l = s["win"] + 0.5 * s["half_win"], s["lose"] + 0.5 * s["half_lose"]
+    d = w + l
+    return PricingTerms(w, l, d, w / d if d > 0 else None, d / w if w > 0 else None)
 
 
 # ─── CSV → 状态分布：供 /analyze 注入 prompt ─────────────────────────────────

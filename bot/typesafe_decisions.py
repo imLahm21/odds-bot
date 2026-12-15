@@ -972,6 +972,7 @@ class DecisionSelection:
     focus_note: str = ""                    # 侧重对定稿做了什么调整（多条用「；」连接）
     lean: ShadowLean | None = None          # 第 7 节影子倾向（只记录，不参与任何选择）
     writer_model: str = ""                  # 实际出稿模型名（统计按模型拆开用）
+    pricing_v2: Mapping[str, Any] | None = None   # 新版定价与观察记录（只增不改，缺失不写键）
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "candidates", tuple(self.candidates))
@@ -1512,6 +1513,8 @@ def _selection_block(selection: DecisionSelection) -> list[str]:
                            "odds": round(selection.lean.odds, 6), "conf": selection.lean.conf}
     if selection.writer_model:
         payload["writer_model"] = selection.writer_model
+    if selection.pricing_v2 is not None:
+        payload["pricing_v2"] = selection.pricing_v2
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"),
                       allow_nan=False).replace("-->", "--\\u003e")
     # 注释放在段首：放在注额行之后会被注额解析当作续行（含 "pass" 字样）
@@ -1691,6 +1694,21 @@ def read_final_decision(report: str) -> dict[str, Any] | None:
         "p_final": p_final, "evidence": evidence, "stake": stake,
         "warnings": [],
     }
+
+
+def read_pricing_v2(report: str) -> dict[str, Any] | None:
+    """最后一条 decision_final 里的 pricing_v2 对象；没有或不合法返回 None。"""
+    matches = list(_DECISION_FINAL_RE.finditer(report or ""))
+    if not matches:
+        return None
+    try:
+        data = json.loads(matches[-1].group(1))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict) or data.get("schema") != "decision_final/1":
+        return None
+    pricing = data.get("pricing_v2")
+    return pricing if isinstance(pricing, dict) else None
 
 
 def _case_hash(text: str) -> str:

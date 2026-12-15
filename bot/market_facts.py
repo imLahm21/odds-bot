@@ -20,6 +20,7 @@ import csv
 import io
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 
 from . import config
 
@@ -88,6 +89,25 @@ class Quote:
     home_water: float | None = None
     away_water: float | None = None
     snapshot: str = ""
+    source_updated: str | None = None    # 上游报价更新时间；旧数据未采集时为 None，不用抓取时间冒充
+
+
+_CST = timezone(timedelta(hours=8))
+
+
+def to_utc(stamp: str | None) -> datetime | None:
+    """抓取 / 上游时间 → 带时区 UTC。CSV 是东八区「YYYY-MM-DD HH:MM（节点）」，库里是 ISO UTC。"""
+    if not stamp:
+        return None
+    text = re.sub(r"（[^）]*）", "", stamp).strip()
+    try:
+        if "T" in text:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        return (datetime.strptime(text[:16], "%Y-%m-%d %H:%M")
+                .replace(tzinfo=_CST).astimezone(timezone.utc))
+    except ValueError:
+        return None
 
 
 def _num(value) -> float | None:
@@ -115,8 +135,14 @@ def rows_from_csv(csv_text: str) -> list[Quote]:
             away_odds=_num(r.get("客胜赔率")), kelly_home=_num(r.get("凯利(主胜)")),
             kelly_draw=_num(r.get("凯利(平局)")), kelly_away=_num(r.get("凯利(客胜)")),
             handicap=_num(r.get("让球")), home_water=_num(r.get("主队水位")),
-            away_water=_num(r.get("客队水位")), snapshot=snap))
+            away_water=_num(r.get("客队水位")), snapshot=snap,
+            source_updated=_upstream(r.get("数据更新(CST)"))))
     return out
+
+
+def _upstream(value: str | None) -> str | None:
+    text = (value or "").strip()
+    return None if not text or "未提供" in text else text
 
 
 def rows_from_db(conn, fixture_id: int, table: str = "odds_history") -> list[Quote]:
@@ -125,16 +151,18 @@ def rows_from_db(conn, fixture_id: int, table: str = "odds_history") -> list[Quo
         raise ValueError("非法表名")
     from .db import ah_handicap_sql           # 修复前的亚盘行让球符号相反，读时翻回
     hc = ah_handicap_sql()
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    upstream = "source_updated_utc" if "source_updated_utc" in columns else "NULL"
     cur = conn.execute(
         "SELECT node_label, bookmaker, market, home_odds, draw_odds, away_odds, "
-        "kelly_home, kelly_draw, kelly_away, hc, home_water, away_water, snapshot_utc "
-        f"FROM (SELECT *, {hc} AS hc, ROW_NUMBER() OVER (PARTITION BY node_label, bookmaker_id, "
-        f"market, {hc} ORDER BY snapshot_utc DESC) AS rn FROM {table} WHERE fixture_id=?) "
+        "kelly_home, kelly_draw, kelly_away, hc, home_water, away_water, snapshot_utc, up "
+        f"FROM (SELECT *, {hc} AS hc, {upstream} AS up, ROW_NUMBER() OVER (PARTITION BY node_label, "
+        f"bookmaker_id, market, {hc} ORDER BY snapshot_utc DESC) AS rn FROM {table} WHERE fixture_id=?) "
         "WHERE rn=1", (fixture_id,))
     return [Quote(node=r[0] or "", bookmaker=r[1] or "", market=r[2], home_odds=r[3],
                   draw_odds=r[4], away_odds=r[5], kelly_home=r[6], kelly_draw=r[7],
                   kelly_away=r[8], handicap=r[9], home_water=r[10], away_water=r[11],
-                  snapshot=r[12] or "")
+                  snapshot=r[12] or "", source_updated=r[13] or None)
             for r in cur.fetchall() if (r[0] or "") in NODE_HOURS]
 
 
