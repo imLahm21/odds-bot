@@ -57,6 +57,7 @@ class PricingInput:
     form_status: str = "missing_snapshot"
     weight: float = 0.0                   # 独立模型融合权重（试验值，0 = 只用市场）
     version: str = PRICING_VERSION
+    fit: goals_model.FitOptions = goals_model.V2_FIT   # 泊松口径（5.1~5.3 可逐项对照）
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +109,7 @@ class CandidateTable:
     priced: list[PricedRow] = field(default_factory=list)
     meta: dict = field(default_factory=dict)       # 表级：λ、版本、时点等，只存一次
     quotes_used: list[dict] = field(default_factory=list)
+    goals_state: dict | None = None                # 新口径：第 7 节「进球分布模型」直接用本表的 λ
 
 
 def _avg_devig(pairs: list[tuple[float, ...]]) -> list[float] | None:
@@ -250,6 +252,8 @@ def build_table_from_quotes(quotes: list[Quote], league: str = "", home: str = "
         return None
     order = [base] + sorted(b for b in books if b != base)
     out = _Rows()
+    fit = pricing_input.fit if pricing_input is not None else goals_model.LEGACY_FIT
+    model_notes: dict = {}
 
     # 胜平负（去抽水，供 ±0.5 内让球拆五态 + λ 拆分）
     h2h = [q for q in cur if q.market == "h2h"]
@@ -262,13 +266,17 @@ def build_table_from_quotes(quotes: list[Quote], league: str = "", home: str = "
             ou_groups.setdefault(q.handicap, []).append(q)
     ou_rows = [(ln, median(q.home_water for q in v), median(q.away_water for q in v))
                for ln, v in sorted(ou_groups.items())]
-    lam = goals_model.implied_total_goals(ou_rows) if ou_rows else None
+    lam = (goals_model.implied_total_goals(ou_rows, effective=fit.effective_fit, tail=fit.tail)
+           if ou_rows else None)
     matrix = None
     lam_split = None
     if lam is not None and p1x2:
-        lh, la, res = goals_model.split_lambdas_from_1x2(lam, *p1x2)
+        lh, la, res = goals_model.split_lambdas_from_1x2(lam, *p1x2, tail=fit.tail)
         lam_split = (lh, la, res)
-        matrix = goals_model.score_matrix(lh, la)
+        try:
+            matrix = goals_model.score_matrix(lh, la, tail=fit.tail)
+        except ValueError as exc:                  # DC 修正因子非正：该输入模型不可用
+            model_notes["matrix"] = str(exc)
 
     # 让球
     ah_groups: dict[float, list[Quote]] = {}
@@ -325,7 +333,13 @@ def build_table_from_quotes(quotes: list[Quote], league: str = "", home: str = "
         price = _price(group, order)
         out.use(group)
         pm = _avg_devig([(q.home_water, q.away_water) for q in group])
-        st_over, source = goals_model.ou_states_from_market(ou_rows, ln), "ou_market"
+        if fit.strict_ou:
+            st_over, why = goals_model.ou_market_states(ou_rows, ln)
+            if why != "ok":
+                model_notes.setdefault("ou_fallback", {})[f"{ln:g}"] = why
+        else:
+            st_over = goals_model.ou_states_from_market(ou_rows, ln)
+        source = "ou_market"
         if not st_over and matrix is not None:
             st_over, source = goals_model.ou_states(matrix, ln), "market_matrix"
         if not st_over:
@@ -358,15 +372,46 @@ def build_table_from_quotes(quotes: list[Quote], league: str = "", home: str = "
             "lam_total": lam, "lam_home": lam_split[0] if lam_split else None,
             "lam_away": lam_split[1] if lam_split else None,
             "lam_residual": lam_split[2] if lam_split else None,
-            "ou_fit_lines": [list(r) for r in ou_rows], "weight": 0.0, "model_status": "market_only"}
+            "ou_fit_lines": [list(r) for r in ou_rows], "weight": 0.0, "model_status": "market_only",
+            "fit": {"strict_ou": fit.strict_ou, "effective_fit": fit.effective_fit, "tail": fit.tail},
+            **model_notes}
+    goals_state = None
     if pricing_input is not None:
         meta.update({"fixture_id": pricing_input.fixture_id, "kickoff_utc": pricing_input.kickoff_utc,
                      "asof_utc": pricing_input.asof_utc, "league_id": pricing_input.league_id,
                      "season": pricing_input.season, "run_kind": pricing_input.run_kind,
                      "form_status": pricing_input.form_status, "version": pricing_input.version})
+        if matrix is not None:
+            goals_state = _goals_state(lam_split, lam, p1x2, matrix, sorted(ah_groups), ou_rows, fit)
     return CandidateTable(node=node, bookmaker=base, snapshot=snap,
                           rows=[_candidate(r) for r in out.priced], lam_total=lam,
-                          priced=out.priced, meta=meta, quotes_used=list(out.used.values()))
+                          priced=out.priced, meta=meta, quotes_used=list(out.used.values()),
+                          goals_state=goals_state)
+
+
+def _goals_state(lam_split, lam, p1x2, matrix, ah_lines, ou_rows, fit) -> dict:
+    """新口径「进球分布模型」段用的数据：直接取本表拟合出的 λ、残差与比分矩阵，
+    不再另跑一套取数（计划 5.1）。字段与 goals_model.states_for_csv 一致，供 format_states_block 渲染。"""
+    lh, la, res = lam_split
+    st = {"lambda_total": round(lam, 3), "lambda_home": round(lh, 3), "lambda_away": round(la, 3),
+          "fit": "按去抽水胜平负反标定（与候选表同一组市场输入）", "residual": round(res, 4),
+          "market_1x2": {k: round(v, 4) for k, v in zip(("home", "draw", "away"), p1x2)},
+          "outcome": {k: round(v, 4) for k, v in goals_model.outcome_probs(matrix).items()},
+          "margin": {k: round(v, 4) for k, v in sorted(goals_model.margin_dist(matrix).items())
+                     if v >= 0.001},
+          "ah": {ln: {k: round(v, 4) for k, v in goals_model.ah_states(matrix, ln).items() if v > 0}
+                 for ln in ah_lines},
+          "ou": {}, "ou_source": {}}
+    for line, _o, _u in ou_rows:
+        s_mkt, why = (goals_model.ou_market_states(ou_rows, line) if fit.strict_ou
+                      else (goals_model.ou_states_from_market(ou_rows, line), "ok"))
+        s = s_mkt or goals_model.ou_states(matrix, line)
+        st["ou"][line] = {k: round(v, 4) for k, v in s.items() if v > 0}
+        st["ou_source"][line] = "市场" if s_mkt else ("模型（相邻线非单调）" if why == "non_monotone" else "模型")
+    gaps = goals_model.ou_gaps(matrix, ou_rows)
+    st["ou_gap"] = round(gaps["gap"], 4) if gaps else None
+    st["ou_gap_detail"] = gaps
+    return st
 
 
 def _row_payload(index: int, row: PricedRow) -> dict:

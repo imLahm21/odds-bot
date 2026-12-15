@@ -175,5 +175,100 @@ class PricedRowTests(unittest.TestCase):
         self.assertIsNone(td.read_pricing_v2(td.apply_selection(report, selection)))
 
 
+class PoissonFixTests(unittest.TestCase):
+    def test_quarter_line_effective_probability(self):
+        s = {"win": 0.40, "half_win": 0.20, "lose": 0.40}
+        legacy = (s["win"] + 0.5 * s["half_win"]) / (1 - 0.0)
+        self.assertAlmostEqual(legacy, 0.50, places=12)
+        self.assertAlmostEqual(goals_model.pricing_terms(s).p_eff, 0.5555555556, places=9)
+
+    def test_effective_fit_only_moves_lambda_when_quarter_lines_exist(self):
+        halves = [(1.5, 1.30, 3.60), (2.5, 1.95, 1.90), (3.5, 3.40, 1.33)]
+        self.assertAlmostEqual(goals_model.implied_total_goals(halves),
+                               goals_model.implied_total_goals(halves, effective=True), places=9)
+        quarters = halves + [(2.75, 2.25, 1.67)]
+        self.assertNotAlmostEqual(goals_model.implied_total_goals(quarters),
+                                  goals_model.implied_total_goals(quarters, effective=True), places=4)
+
+    def test_ou_gap_compares_model_with_market_on_the_same_line(self):
+        m = goals_model.score_matrix(1.4, 1.1)
+        rows = [(2.5, 2.10, 1.80)]
+        gap = goals_model.ou_gaps(m, rows)
+        p_mkt = (1 / 2.10) / (1 / 2.10 + 1 / 1.80)
+        p_mod = goals_model.ou_states(m, 2.5)["win"]
+        self.assertEqual(gap["line"], 2.5)
+        self.assertAlmostEqual(gap["gap"], abs(p_mod - p_mkt), places=12)
+        self.assertAlmostEqual(gap["market"], p_mkt, places=12)
+
+    def test_line_states_mirror_and_sum(self):
+        m = goals_model.score_matrix(1.6, 1.2)
+        s225, s275 = goals_model.ou_states(m, 2.25), goals_model.ou_states(m, 2.75)
+        s3, s35 = goals_model.ou_states(m, 3.0), goals_model.ou_states(m, 3.5)
+        self.assertGreater(s225["half_lose"], 0)          # 恰 2 球：2.25 大球半输
+        self.assertGreater(s275["half_win"], 0)           # 恰 3 球：2.75 大球半赢
+        self.assertGreater(s3["push"], 0)
+        self.assertEqual((s35["push"], s35["half_win"], s35["half_lose"]), (0.0, 0.0, 0.0))
+        for s in (s225, s275, s3, s35):
+            self.assertAlmostEqual(sum(s.values()), 1.0, places=12)
+            under = goals_model.mirror_states(s)
+            self.assertAlmostEqual(goals_model.pricing_terms(s).p_eff + goals_model.pricing_terms(under).p_eff,
+                                   1.0, places=12)
+
+    def test_non_monotone_and_missing_lines_are_not_clipped(self):
+        bad = [(2.5, 2.20, 1.70), (3.5, 1.90, 1.90)]          # P(>2.5) < P(>3.5)
+        self.assertEqual(goals_model.ou_market_states(bad, 3.0), (None, "non_monotone"))
+        self.assertEqual(goals_model.ou_market_states(bad, 2.75), (None, "non_monotone"))
+        self.assertEqual(goals_model.ou_market_states(bad, 2.0), (None, "missing_line"))
+        good = [(2.5, 1.95, 1.90), (3.5, 3.40, 1.33)]
+        st, why = goals_model.ou_market_states(good, 3.0)
+        self.assertEqual(why, "ok")
+        self.assertAlmostEqual(sum(st.values()), 1.0, places=12)
+        legacy = goals_model.ou_states_from_market(bad, 3.0)
+        self.assertEqual(legacy["push"], 0.0)                 # 旧口径裁成 0，总和不再为 1
+        self.assertNotAlmostEqual(sum(legacy.values()), 1.0, places=3)
+
+    def test_tail_cutoff_and_fixed_lambda_example(self):
+        m8 = goals_model.score_matrix(2.865, 0.974)
+        away = goals_model.mirror_states(goals_model.ah_states(m8, -2.0))
+        self.assertAlmostEqual(away["win"], 0.43776316, places=7)
+        self.assertAlmostEqual(away["push"], 0.20566763, places=7)
+        self.assertAlmostEqual(away["lose"], 0.35656920, places=7)
+        self.assertAlmostEqual(goals_model.edge_from_states(away, 1.83), 0.006774, places=5)
+        m24 = goals_model.score_matrix(2.865, 0.974, max_goals=24)
+        e24 = goals_model.edge_from_states(goals_model.mirror_states(goals_model.ah_states(m24, -2.0)), 1.83)
+        self.assertAlmostEqual(e24, 0.003930, places=5)
+        for lh, la in ((2.865, 0.974), (1.4, 1.1), (3.6, 0.5), (0.6, 0.4)):
+            auto = goals_model.score_matrix(lh, la, tail=1e-8)
+            ref = goals_model.score_matrix(lh, la, max_goals=24)
+            for key in ("home", "draw", "away", "btts_yes"):
+                self.assertLess(abs(goals_model.outcome_probs(auto)[key] - goals_model.outcome_probs(ref)[key]), 1e-7)
+            self.assertGreaterEqual(max(i for i, _ in auto), 8)
+        self.assertEqual(goals_model.MAX_GOALS, 8)                 # 不改模块常量
+
+    def test_dixon_coles_direction_and_invalid_tau(self):
+        base = goals_model.score_matrix(1.3, 1.1, rho=0.0)
+        dc = goals_model.score_matrix(1.3, 1.1, rho=-0.05)
+        self.assertGreater(dc[(0, 0)], base[(0, 0)])
+        self.assertGreater(dc[(1, 1)], base[(1, 1)])
+        self.assertLess(dc[(0, 1)], base[(0, 1)])
+        self.assertLess(dc[(1, 0)], base[(1, 0)])
+        with self.assertRaises(ValueError):
+            goals_model.score_matrix(2.0, 1.5, rho=0.5, tail=1e-8)
+
+    def test_fit_options_change_only_the_new_path(self):
+        text = market_csv()
+        quotes = market_facts.rows_from_csv(text)
+        legacy = candidates.build_table(text, "Premier League", "H", "A")
+        same = candidates.build_table_from_quotes(quotes, "Premier League", "H", "A")
+        self.assertEqual(candidates.format_table(legacy), candidates.format_table(same))
+        self.assertIsNone(legacy.goals_state)
+        v2 = candidates.build_table_from_quotes(quotes, "Premier League", "H", "A",
+                                                pricing_input=candidates.PricingInput())
+        self.assertEqual(v2.meta["fit"], {"strict_ou": True, "effective_fit": True, "tail": 1e-8})
+        self.assertEqual(v2.goals_state["lambda_total"], round(v2.lam_total, 3))
+        self.assertIn("ou_gap_detail", v2.goals_state)
+        self.assertIn("2.25 球线", goals_model.format_states_block(v2.goals_state))
+
+
 if __name__ == "__main__":
     unittest.main()
