@@ -13,6 +13,12 @@
 
 [English](README.md) | [中文](README.zh.md)
 
+<br>
+
+<a href="docs/screenshots/telegram-fixtures.png"><img src="docs/screenshots/telegram-fixtures.png" width="320" alt="Telegram /fixtures：未来赛程列表与一键精算按钮"></a>
+
+<sub><code>/fixtures</code> · 未来赛程：列出近期比赛，点下方按钮即可直接精算或复盘</sub>
+
 </div>
 
 基于 **API-Football** 的全自动轮询守护进程。定时抓取关注联赛的欧赔/亚盘/大小球盘口，
@@ -20,6 +26,21 @@
 走地（滚球）实时播报，以及 OpenAI 兼容的 LLM 端点做赛前精算 / 赛后复盘 / 一键发布到博客。
 
 > 旧的交互式查询脚本 `main.py`（基于 The Odds API）仍保留，与新守护进程互不影响。
+
+## 功能介绍
+
+- **📈 赔率自动抓取**：五档定时任务从开球前 4 天一直抓到临场，覆盖欧赔、亚盘、大小球、双进、
+  主/客队大小球和凯利指数，按 10 个时间节点存成时间序列。
+- **📋 基本面采集**：近况、交锋、赛程、积分榜、赛季统计、伤停、首发，全部截至开球前，关键数字由代码算成事实表。
+- **📊 赛前精算 `/analyze`**：LLM 按 SOP 规则库输出 8 节报告；候选玩法的取价、去抽水概率、五态 edge 和注额都由代码计算。
+- **🔍 赛后复盘 `/review`**：先不告诉模型比分做一次盲推，再揭晓比分做归因，假设按比分自动结算。
+- **🧪 全模型交叉精算 / 复盘**（管理员）：9 个专家职责 + 合并 + 独立审计，每个职责可单独配模型、回退和推理强度。
+- **🎰 3串1 串关**（Beta）与 **📡 走地实时播报**：进球、盘口线变动、封盘即时推送。
+- **🤖 多 LLM 路由**：重 / 平衡 / 轻三档模型，按密钥授权组隔离，自动故障转移与熔断，在 `/llm` 面板免重启切换。
+- **📝 一键发布**：报告发到 Ghost 博客（可设付费墙），或改写成纯基本面文章存为微信公众号草稿。
+- **🔐 两级权限**：管理员可改配置和运维；访客只能查询和分析，按天限次。
+
+> 只想用 bot？看 [🎓 访客使用教程](#-访客使用教程保姆级)。想自己部署？看 [服务器部署](#服务器部署)。
 
 ---
 
@@ -99,9 +120,9 @@ scripts/             # 本地维护、校准和 API/LLM 探针工具；清单见
 
 配置了 `TELEGRAM_BOT_TOKEN` 时，守护进程会同时跑一个 TG bot，用内联按钮实时操控：
 
-| `/fixtures` · 未来赛程 | `/llm` · 端点池 | `/status` · 已启用的联赛和庄家 |
-|:---------------------:|:---------------:|:----------------------------:|
-| [<img src="docs/screenshots/telegram-fixtures.png" width="260" alt="未来赛程与一键精算按钮">](docs/screenshots/telegram-fixtures.png) | [<img src="docs/screenshots/telegram-llm.png" width="260" alt="LLM 密钥授权组、模型与端点状态">](docs/screenshots/telegram-llm.png) | [<img src="docs/screenshots/telegram-status.png" width="260" alt="当前启用的联赛和庄家">](docs/screenshots/telegram-status.png) |
+| `/llm` · 端点池 | `/status` · 已启用的联赛和庄家 |
+|:---------------:|:----------------------------:|
+| [<img src="docs/screenshots/telegram-llm.png" width="260" alt="LLM 密钥授权组、模型与端点状态">](docs/screenshots/telegram-llm.png) | [<img src="docs/screenshots/telegram-status.png" width="260" alt="当前启用的联赛和庄家">](docs/screenshots/telegram-status.png) |
 
 | 命令 | 作用 |
 |------|------|
@@ -376,6 +397,9 @@ OP 回退依赖 OpenRouter 账户余额，余额不足时回退会报 402。
 - 🔵 = **未来的比赛**，可以用 `/analyze` 做赛前精算预测。
 - ✅ = **已经开赛/结束的比赛**，可以用 `/review` 做赛后复盘。
 - 时间都是**北京时间**。
+- 不想手抄编号：列表下方每场都有一个按钮（未来的是「🎯 精算 …」，已开赛的是「🔬 复盘 …」），
+  点一下等同于发对应命令。顶部按钮可在「未来 / 已开赛」之间切换；时间或状态不对时点「🔄 刷新」重拉赛程。
+  每页 20 场，超过会分页。
 
 ### 第 3 步（核心）：让 bot 分析这场比赛
 
