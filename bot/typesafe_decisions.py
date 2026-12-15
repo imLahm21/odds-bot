@@ -972,6 +972,7 @@ class DecisionSelection:
     focus_note: str = ""                    # 侧重对定稿做了什么调整（多条用「；」连接）
     lean: ShadowLean | None = None          # 第 7 节影子倾向（只记录，不参与任何选择）
     writer_model: str = ""                  # 实际出稿模型名（统计按模型拆开用）
+    pricing_v2: Mapping[str, Any] | None = None   # 新版定价与观察记录（只增不改，缺失不写键）
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "candidates", tuple(self.candidates))
@@ -1180,6 +1181,7 @@ def _request_selection(
     confidence_score: int | None,
     signal: str | None = None,
     quality: int | None = None,
+    extra: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> tuple[ChoiceJudgment | None, str | None]:
     # 喂给 Jev 的第 7 节先剥掉影子倾向行：影子倾向只记录，不得影响选中项
     conclusion = strip_shadow_lean(extract_conclusion_section(report) or "").strip()
@@ -1191,6 +1193,7 @@ def _request_selection(
             "odds": round(candidate.odds, 3),
             "edge": f"{candidate.edge:+.1%}",
             "p_final": f"{candidate.p_final:.1%}",
+            **dict((extra or {}).get(candidate.candidate_id, {})),
         }
         for candidate in positives
     }
@@ -1430,6 +1433,13 @@ def _selection_block(selection: DecisionSelection) -> list[str]:
     elif selection.source == "zero_stake":
         source_line = (f"选定项 edge 过薄，按 k={_k_label(selection.k)} 算出的注额舍入为 0，"
                        f"不下注")
+    elif selection.source == "table_mismatch":
+        source_line = "代码判定：第 8 节候选表与程序表不一致，本场空仓（未调用 Jev，不沿用正文金额）"
+    elif selection.source == "pricing_failed":
+        source_line = "新版定价或定稿不可用，本场空仓，未采用模型初选金额"
+    elif selection.source == "v2_blocked":
+        source_line = (f"新版规则 {V2_POLICY}：正 edge 候选均未通过稳健性条件，本场空仓"
+                       "（未调用 Jev，不转探索）")
     else:
         fallback = _fallback_label(selection.fallback_reason)
         if judgment and selection.fallback_reason in {"low_confidence",
@@ -1452,10 +1462,21 @@ def _selection_block(selection: DecisionSelection) -> list[str]:
             f"- **选中项**：{candidate.play} @ {candidate.odds:.2f}"
             f"（edge {candidate.edge:+.1%}，p_最终 {candidate.p_final:.1%}）")
     lines.append(f"- **决策来源**：{source_line}")
+    v2_line = _v2_basis_line(selection)
+    if v2_line:
+        lines.append(v2_line)
     if selection.focus_note:
         lines.append(f"- **侧重调整**：{selection.focus_note}")
     if candidate is None:
         lines.append("- **注额**：pass，空仓")
+    elif _is_v2(selection):
+        amount = (selection.pricing_v2 or {}).get("observation", {}).get("amount") or {}
+        quality = selection.quality if selection.quality is not None else config.QUALITY_DEFAULT
+        lines.append(
+            f"- **注额**：${selection.stake:.2f}（价值注；k={selection.k:g}（候选生效信号"
+            f"{_EVIDENCE_LABELS.get(selection.signal, selection.signal)} × 数据质量 {quality}）；"
+            f"本金 {config.PARLAY_STAKE_BANKROLL:.0f}×k×五态凯利比例 {amount.get('fraction', 0):.4f}，"
+            "已截单注上限，按分向下取整；参考额，未核实成交条件）")
     elif selection.tier == "explore":
         lines.append(
             f"- **注额**：${selection.stake:.1f}"
@@ -1512,10 +1533,45 @@ def _selection_block(selection: DecisionSelection) -> list[str]:
                            "odds": round(selection.lean.odds, 6), "conf": selection.lean.conf}
     if selection.writer_model:
         payload["writer_model"] = selection.writer_model
+    if selection.pricing_v2 is not None:
+        payload["pricing_v2"] = selection.pricing_v2
     body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"),
                       allow_nan=False).replace("-->", "--\\u003e")
     # 注释放在段首：放在注额行之后会被注额解析当作续行（含 "pass" 字样）
     return [f"<!-- decision_final {body} -->"] + lines
+
+
+def _is_v2(selection: DecisionSelection) -> bool:
+    obs = (selection.pricing_v2 or {}).get("observation") or {}
+    return obs.get("strategy") == "v2_active"
+
+
+def _pct_text(value: float | None) -> str:
+    return "—" if value is None else f"{value * 100:+.1f}%".replace("-", "−")
+
+
+def _v2_basis_line(selection: DecisionSelection) -> str:
+    """新版正式定稿的可见依据行：选中项的基线/最终 edge、换中位价、压力与留一；PASS 时列离入池最近的一项。"""
+    if not _is_v2(selection):
+        return ""
+    pricing = selection.pricing_v2 or {}
+    obs = pricing.get("observation") or {}
+    rows = {r["id"]: r for r in pricing.get("rows") or []}
+    head = (f"新版程序池（规则 {obs.get('policy', V2_POLICY)}）：原始正值 {len(obs.get('raw_positive') or [])} 项，"
+            f"通过 {len(obs.get('passed') or [])} 项")
+    row = rows.get(selection.selected_id)
+    if row is None:
+        near = obs.get("closest") or {}
+        if near:
+            head += (f"；最近一项 {near.get('id')} edge {_pct_text(near.get('edge_final'))}"
+                     f"（{'、'.join(near.get('reasons') or []) or '已通过'}）")
+        elif not rows:
+            head += "；无可定价行，数据不足"
+        return f"- **定价依据**：{head}"
+    return (f"- **定价依据**：{head}；{row['id']} 取 {row['book']} @{row['odds_ref']:.2f}，"
+            f"基线 edge {_pct_text(row['edge_base'])} → 最终 {_pct_text(row['edge_final'])}"
+            f"（{row.get('label')}）；换中位价 {_pct_text(row.get('edge_at_median'))}、"
+            f"−2% 压力 {_pct_text(row.get('edge_stress'))}、留一 {_pct_text(row.get('edge_loo'))}")
 
 
 _MODEL_PICK_LABELS = (
@@ -1527,7 +1583,7 @@ _MODEL_PICK_LABELS = (
 _MODEL_SELECTED_ID_RE = re.compile(r"^\s*[-*]\s*\*\*选中候选\s*ID(?:\*\*|\s*[：:])")
 # 代码写入的最终选定段（紧跟 decision_final 注释的四行）
 _PRIOR_BLOCK_LINE_RE = re.compile(
-    r"^- \*\*(?:选中候选 ID|选中项|决策来源|侧重调整|注额)\*\*：")
+    r"^- \*\*(?:选中候选 ID|选中项|决策来源|侧重调整|注额|定价依据)\*\*：")
 
 
 def _strip_prior_selection_block(section: str) -> str:
@@ -1691,6 +1747,21 @@ def read_final_decision(report: str) -> dict[str, Any] | None:
         "p_final": p_final, "evidence": evidence, "stake": stake,
         "warnings": [],
     }
+
+
+def read_pricing_v2(report: str) -> dict[str, Any] | None:
+    """最后一条 decision_final 里的 pricing_v2 对象；没有或不合法返回 None。"""
+    matches = list(_DECISION_FINAL_RE.finditer(report or ""))
+    if not matches:
+        return None
+    try:
+        data = json.loads(matches[-1].group(1))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict) or data.get("schema") != "decision_final/1":
+        return None
+    pricing = data.get("pricing_v2")
+    return pricing if isinstance(pricing, dict) else None
 
 
 def _case_hash(text: str) -> str:
@@ -1895,3 +1966,532 @@ def log_selection(report: str, selection: DecisionSelection | None) -> None:
         "TYPESAFE_DECISION %s",
         json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
     )
+
+
+# ─── 新版定价的候选分类与观察（docs/投注决策分层改造计划.md 8.3）────────────────
+# A 只要求正 edge（对照）；B 再要求覆盖、来源、同步、留一与压力都站得住（第一轮观察输出）；
+# C 在 B 上再要求独立模型同向且已实际融合，或同盘口已验证支持。阈值是试验提案，可能降低入池率。
+REASON_ORDER = ("excluded", "unpriced", "conflict", "non_positive", "few_books", "other_book",
+                "stale_group", "loo_missing", "loo_nonpositive", "stress_nonpositive",
+                "no_independent_support")
+POOL_MIN_BOOKS = 3
+POOL_MAX_SPREAD_MINUTES = 60
+THIN_EDGE = 0.05                    # 原薄优势标记：只做回测分桶，不作自动门槛
+_OU_MARKETS = ("ou", "ou_home", "ou_away")
+
+
+@dataclass(frozen=True, slots=True)
+class PoolResult:
+    policy: str                                  # A / B / C
+    positive_ids: tuple[str, ...]                # 原始正值池（edge_final>0 且合格）
+    passed_ids: tuple[str, ...]                  # 通过本规则的价值池
+    reasons: Mapping[str, tuple[str, ...]]       # 每行全部未通过原因（按 REASON_ORDER）
+    flags: Mapping[str, tuple[str, ...]]         # 只解释不扣分：depends_on_price / thin_edge
+    focus_note: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "positive_ids", tuple(self.positive_ids))
+        object.__setattr__(self, "passed_ids", tuple(self.passed_ids))
+        object.__setattr__(self, "reasons", _frozen_map(self.reasons))
+        object.__setattr__(self, "flags", _frozen_map(self.flags))
+
+
+def _row_reasons(row: Any, policy: str, weight_effective: float, verified: bool) -> tuple[str, ...]:
+    found: set[str] = set()
+    if not row.eligible:
+        found.add("excluded" if row.reason == "suspect_pair" else "unpriced")
+    if row.pool_status == "conflict":
+        found.add("conflict")
+    if row.edge_final is None:
+        found.add("unpriced")
+    elif row.edge_final <= 0:
+        found.add("non_positive")
+    if policy in ("B", "C"):
+        if row.n_books < POOL_MIN_BOOKS:
+            found.add("few_books")
+        if row.book_role == "other":
+            found.add("other_book")
+        if row.spread_minutes is None or row.spread_minutes > POOL_MAX_SPREAD_MINUTES:
+            found.add("stale_group")
+        if row.loo_status != "ok":
+            found.add("loo_missing")
+        elif row.edge_loo is None or row.edge_loo <= 0:
+            found.add("loo_nonpositive")
+        if row.edge_stress is None or row.edge_stress <= 0:
+            found.add("stress_nonpositive")
+    if policy == "C":
+        fund_ok = (weight_effective > 0 and row.pool_status == "pooled"
+                   and row.edge_fund is not None and row.edge_fund > 0)
+        if not (fund_ok or verified):
+            found.add("no_independent_support")
+    return tuple(code for code in REASON_ORDER if code in found)
+
+
+def classify_candidates(rows, policy: str = "B", *, weight_effective: float = 0.0,
+                        verified: frozenset | set = frozenset(), modes: tuple[str, ...] = ()) -> PoolResult:
+    """逐行给出原始正值池与按 policy 通过的价值池；被挡的正值项保留全量原因。
+    ou 侧重：合格池存在大小球（含主客队进球）时只看大小球，否则按原池。"""
+    if policy not in ("A", "B", "C"):
+        raise ValueError(f"unknown policy {policy}")
+    reasons, flags, positive, passed = {}, {}, [], []
+    for index, row in enumerate(rows, start=1):
+        cid = f"C{index:02d}"
+        reasons[cid] = _row_reasons(row, policy, weight_effective, row.key in verified)
+        notes = []
+        if row.edge_at_median is not None and row.edge_at_median < 0:
+            notes.append("depends_on_price")
+        if row.edge_final is not None and 0 < row.edge_final < THIN_EDGE:
+            notes.append("thin_edge")
+        flags[cid] = tuple(notes)
+        if row.eligible and row.pool_status != "conflict" and row.edge_final is not None and row.edge_final > 0:
+            positive.append(cid)
+            if not reasons[cid]:
+                passed.append(cid)
+    note = ""
+    if "ou" in modes:
+        ou_ids = {f"C{i:02d}" for i, r in enumerate(rows, start=1) if r.market in _OU_MARKETS}
+        if any(cid in ou_ids for cid in passed):
+            for cid in set(passed) - ou_ids:
+                reasons[cid] = ("focus_ou",)
+            passed = [cid for cid in passed if cid in ou_ids]
+            note = "大小球重点：仅在大小球候选中选定"
+        else:
+            note = "大小球重点：大小球无合格候选，按常规选定"
+    return PoolResult(policy, positive, passed, reasons, flags, note)
+
+
+def _key_list(key: tuple) -> list:
+    return [key[0], key[1], key[2]]
+
+
+def observe_pricing(table: Any, policy: str = "B", *, final: DecisionSelection | None = None,
+                    quality: int | None = None, signal: str | None = None, directions: tuple = (),
+                    modes: tuple[str, ...] = ()) -> dict[str, Any]:
+    """观察期第一名：按 edge_final 降序、同值按 ID 数值升序，不调用 Jev。
+    与旧定稿按 key 对齐（不把 C 编号当跨策略主键）。只记录，不改变旧顶层结论。
+    signal 为第 7 节正式信号强度；directions 为本场已验证且可定向的触发（hypotheses.verified_directions），
+    每个候选的生效强度与 k 按 hypotheses.candidate_authority 逐项判定。"""
+    from . import candidates as _candidates, hypotheses
+    rows = list(table.priced)
+    weight = float(table.meta.get("weight_effective") or 0.0)
+    authority = {r.key: hypotheses.candidate_authority(r.key, list(directions), signal) for r in rows}
+    verified = frozenset(k for k, a in authority.items() if a.matched)
+    result = classify_candidates(rows, policy, weight_effective=weight, verified=verified, modes=modes)
+    by_id = {f"C{i:02d}": r for i, r in enumerate(rows, start=1)}
+    obs: dict[str, Any] = {
+        "policy": policy, "weight_effective": weight,
+        "raw_positive": list(result.positive_ids), "passed": list(result.passed_ids),
+        "blocked": [{"id": cid, "key": _key_list(by_id[cid].key), "reasons": list(result.reasons[cid]),
+                     "primary": result.reasons[cid][0]}
+                    for cid in result.positive_ids if cid not in result.passed_ids],
+        "labels": {cid: _candidates.model_label(r) for cid, r in by_id.items()},
+        "flags": {cid: list(f) for cid, f in result.flags.items() if f},
+        "focus_note": result.focus_note,
+        "market_view": _candidates.market_view(table),
+    }
+    obs["signal_formal"] = signal
+    obs["authority"] = {cid: {"signal": a.signal, "matched": list(a.matched),
+                              "conflicts": list(a.conflicts), "notes": list(a.notes)}
+                        for cid, r in by_id.items()
+                        if (a := authority[r.key]).matched or a.conflicts or a.notes}
+    if quality is not None and quality < config.QUALITY_MIN_TO_BET:
+        obs.update({"kind": "pass", "reason": "low_quality", "top": None})
+    elif result.passed_ids:
+        top_id = sorted(result.passed_ids, key=lambda c: (-by_id[c].edge_final, int(c[1:])))[0]
+        row = by_id[top_id]
+        eff = authority[row.key].signal
+        plan = stake_plan(row.s_final, row.odds_ref, candidate_k(eff, quality, modes))
+        obs.update({"kind": "positive", "reason": "passed",
+                    "top": {**_obs_row(top_id, row), "signal": eff}, "amount": _plan_dict(plan)})
+        if plan.stake_display <= 0:
+            # 金额不可执行：保留观察并结束本场，不递补第二名，也不转探索
+            obs["reason"] = plan.reason if plan.reason != "reference_only" else "zero_stake"
+    elif result.positive_ids:
+        obs.update({"kind": "positive", "reason": "all_positive_blocked", "top": None})
+    else:
+        explore = explore_record(table, quality=quality, modes=modes)
+        obs.update({"kind": "explore" if explore else "none", "reason": "no_positive_edge",
+                    "top": None, "explore": explore})
+    if obs["top"] is None:
+        near = [(cid, r) for cid, r in by_id.items() if r.edge_final is not None and r.eligible]
+        if near:
+            cid, r = max(near, key=lambda x: (x[1].edge_final, -int(x[0][1:])))
+            obs["closest"] = {"id": cid, "key": _key_list(r.key), "edge_final": r.edge_final,
+                              "reasons": list(result.reasons[cid])}
+    obs["final_match"] = _final_match(final, rows, obs.get("top"))
+    return obs
+
+
+def _obs_row(cid: str, row: Any) -> dict[str, Any]:
+    return {"id": cid, "key": _key_list(row.key), "play": row.play, "book": row.book,
+            "odds_ref": row.odds_ref, "edge_base": row.edge_base, "edge_final": row.edge_final,
+            "p_final": row.p_final, "edge_at_median": row.edge_at_median,
+            "edge_stress": row.edge_stress, "edge_loo": row.edge_loo}
+
+
+def _final_match(final: DecisionSelection | None, rows: list, top: dict | None) -> dict[str, Any]:
+    """旧定稿与观察第一名按 key 对齐；旧文本追加项无法匹配时列 old_only，不猜。"""
+    if final is None:
+        return {"status": "no_final"}
+    if final.candidate is None:
+        return {"status": "final_pass", "same": top is None}
+    wanted = _header_key(final.candidate.play).replace("−", "-")
+    hits = [r for r in rows if _header_key(r.play).replace("−", "-") == wanted]
+    if len(hits) != 1:
+        return {"status": "old_only", "final_play": final.candidate.play, "same": False}
+    key = _key_list(hits[0].key)
+    return {"status": "matched", "final_key": key, "final_tier": final.tier,
+            "same": bool(top and top["key"] == key)}
+
+
+# ─── 新版注额（docs/投注决策分层改造计划.md 9.1~9.3）──────────────────────────────
+# 理论额（未截）→ 截单注上限 → 按分向下取的参考展示额 → 有真实报价、起投额和步长时才有可执行额。
+# 展示精度不参与决定；不把小额向上补齐；探索只记录样本，不占资金、不计当日额度、不可串关。
+from decimal import ROUND_FLOOR, Decimal  # noqa: E402
+
+_KELLY_HI = 1.0 - 1e-12
+_CENT = Decimal("0.01")
+
+
+def full_kelly(states: Mapping[str, float], odds: float) -> float:
+    """五态全凯利比例。单位收益 r = [O−1, (O−1)/2, 0, −0.5, −1]，最大化 Σ p_i·log(1 + f·r_i)。
+    纯二元取 edge/(O−1)；只有赢/走/输取 edge/((O−1)(win+lose))；含半赢/半输时在 [0, hi] 二分 60 次。
+    edge ≤ 0 返回 0。返回值未乘 k，也未截上限。"""
+    from . import goals_model
+    s = goals_model.complete_states(dict(states))
+    b = odds - 1.0
+    edge = goals_model.edge_from_states(s, odds)
+    if edge <= 0 or b <= 0:
+        return 0.0
+    if s["half_win"] == 0 and s["half_lose"] == 0:
+        win, loss = Decimal(str(s["win"])), Decimal(str(s["lose"]))
+        profit = Decimal(str(odds)) - 1
+        return min(float((win * profit - loss) / (profit * (win + loss))), _KELLY_HI)
+    returns = (b, b / 2, 0.0, -0.5, -1.0)
+    probs = tuple(s[k] for k in goals_model.STATES)
+
+    def slope(f: float) -> float:
+        return sum(p * r / (1.0 + f * r) for p, r in zip(probs, returns) if p)
+
+    if slope(_KELLY_HI) >= 0:
+        return _KELLY_HI
+    lo, hi = 0.0, _KELLY_HI
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if slope(mid) > 0:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+def floor_to_step(amount: float, step: str | float | Decimal) -> Decimal:
+    """按任意步长向下取整：floor(amount / step) × step（Decimal 从字符串构造，0.05 这类步长也对）。"""
+    step_d = Decimal(str(step))
+    value = Decimal(str(amount))
+    return (value / step_d).to_integral_value(rounding=ROUND_FLOOR) * step_d
+
+
+@dataclass(frozen=True, slots=True)
+class StakePlan:
+    k: float
+    fraction: float                # 全凯利比例（未乘 k）
+    stake_raw: float               # 本金 × k × f，未截
+    stake_capped: float            # 截单注上限
+    stake_display: float           # 按分向下取的参考额
+    stake_exec: float | None       # 有真实报价、起投额与步长才有值
+    amount_basis: str              # reference / verified_quote
+    reason: str                    # "" / below_display_unit / below_minimum / edge_exec_nonpositive / reference_only
+
+
+def stake_plan(states: Mapping[str, float], odds_ref: float, k: float) -> StakePlan:
+    """参考价下的理论金额。k ≤ 0 直接空仓。"""
+    if k <= 0:
+        return StakePlan(k, 0.0, 0.0, 0.0, 0.0, None, "reference", "zero_kelly")
+    f = full_kelly(states, odds_ref)
+    raw = config.PARLAY_STAKE_BANKROLL * k * f
+    capped = min(raw, config.PARLAY_STAKE_CAP)
+    display = float(floor_to_step(capped, _CENT))
+    reason = "below_display_unit" if 0 < capped < 0.01 else ("" if capped > 0 else "non_positive")
+    return StakePlan(k, f, raw, capped, display, None, "reference", reason or "reference_only")
+
+
+def review_exec(row: Mapping[str, Any], quote: Mapping[str, Any], k: float, *,
+                predicted_utc: str | None, kickoff_utc: str | None) -> dict[str, Any]:
+    """离线实价复核：固定预测分布 s_final，只替换赔率重算 edge_exec 与凯利。报价须同场同玩法同盘口、
+    晚于预测时点且早于开球；edge_exec ≤ 0 不执行，低于起投额不向上凑。不重选、不追改历史决定，
+    复核金额也不是已成交金额。"""
+    from . import market_facts
+    key = [row.get("market"), row.get("side"), row.get("line")]
+    if [quote.get("market"), quote.get("side"), quote.get("line")] != key:
+        return {"status": "key_mismatch", "stake_exec": None}
+    when = market_facts.utc_stamp(quote.get("quoted_at_utc"))
+    lo, hi = market_facts.utc_stamp(predicted_utc), market_facts.utc_stamp(kickoff_utc)
+    if not when or not lo or not hi or not lo < when < hi:
+        return {"status": "quote_out_of_window", "stake_exec": None}
+    if any(quote.get(key) is None for key in ("odds_exec", "min_stake", "stake_step")):
+        return {"status": "missing_quote_terms", "stake_exec": None}
+    odds = float(quote["odds_exec"])
+    step, minimum = Decimal(str(quote["stake_step"])), Decimal(str(quote["min_stake"]))
+    if not math.isfinite(odds) or odds <= 1 or not step.is_finite() or not minimum.is_finite() or step <= 0 or minimum < 0:
+        return {"status": "invalid_quote_terms", "stake_exec": None}
+    from . import goals_model
+    edge = goals_model.edge_from_states(row["s_final"], odds)
+    out = {"status": "ok", "odds_exec": odds, "edge_exec": edge, "amount_basis": "verified_quote",
+           "quoted_at_utc": when, "executed": None}
+    if edge <= 0 or k <= 0:
+        return {**out, "stake_exec": 0.0, "reason": "edge_exec_nonpositive" if edge <= 0 else "zero_kelly"}
+    raw = config.PARLAY_STAKE_BANKROLL * k * full_kelly(row["s_final"], odds)
+    capped = min(raw, config.PARLAY_STAKE_CAP)
+    stepped = floor_to_step(capped, step)
+    out.update(stake_raw=raw, stake_capped=capped)
+    if stepped < minimum or stepped <= 0:
+        return {**out, "stake_exec": 0.0, "reason": "below_minimum"}
+    return {**out, "stake_exec": float(stepped), "reason": ""}
+
+
+def candidate_k(signal: str | None, quality: int | None, modes: tuple[str, ...] = ()) -> float:
+    """新版 k：选中候选的生效信号 × 数据质量系数，侧重口径只调 k（不越过报价或质量限制）。"""
+    base = config.SIGNAL_BASE_K.get(signal or "none", config.SIGNAL_BASE_K["none"])
+    k = base * quality_factor(quality)
+    if "aggressive" in modes:
+        k = min(k * config.FOCUS_AGGRESSIVE_K_MULT, max(config.FOCUS_K_MAX, k))
+    if "conservative" in modes:
+        k = k * config.FOCUS_CONSERVATIVE_K_MULT
+    return k
+
+
+def _plan_dict(plan: StakePlan) -> dict[str, Any]:
+    return {"k": plan.k, "fraction": plan.fraction, "stake_raw": plan.stake_raw,
+            "stake_capped": plan.stake_capped, "stake_display": plan.stake_display,
+            "stake_exec": plan.stake_exec, "amount_basis": plan.amount_basis, "reason": plan.reason}
+
+
+def explore_record(table: Any, *, quality: int | None, modes: tuple[str, ...] = ()) -> dict[str, Any] | None:
+    """新版探索：只在没有原始正值时记录 EXPLORE_MIN_EDGE ≤ edge_final ≤ 0 的最高项（并列取靠前），
+    写单位模拟额。不调 _explore_budget_left / _count_explore，不占真实额度，不传给串关。"""
+    if (config.EXPLORE_MODE != "on" or "conservative" in modes
+            or (quality is not None and quality < config.QUALITY_MIN_TO_BET)):
+        return None
+    rows = [(f"C{i:02d}", r) for i, r in enumerate(table.priced, start=1)]
+    if any(r.eligible and r.edge_final is not None and r.edge_final > 0 for _cid, r in rows):
+        return None
+    pool = [(cid, r) for cid, r in rows if r.eligible and r.pool_status != "conflict"
+            and r.edge_final is not None and config.EXPLORE_MIN_EDGE <= r.edge_final <= 0]
+    if "ou" in modes and any(r.market in _OU_MARKETS for _c, r in pool):
+        pool = [(cid, r) for cid, r in pool if r.market in _OU_MARKETS]
+    if not pool:
+        return None
+    cid, row = max(pool, key=lambda x: (x[1].edge_final, -int(x[0][1:])))
+    return {"kind": "explore", "id": cid, "key": _key_list(row.key), "play": row.play,
+            "odds_ref": row.odds_ref, "edge_final": row.edge_final,
+            "unit_stake": config.EXPLORE_STAKE, "reason": "no_positive_edge_sample",
+            "counts_toward_daily": False, "parlay": False}
+
+
+# ─── DECISION_V2_MODE=active：新版程序池定稿（docs/投注决策分层改造计划.md 8.3 / 9.4 / 10.2）──
+# 候选、概率、注额与档位都由程序对象决定；Jev 只在通过规则 B 的候选 + PASS 中判断与第 7 节的
+# 方向一致性，不得改数字、引入新 ID 或放行观察项。表格对不上就明确 PASS（table_mismatch），
+# 不沿用未核验的模型金额，也不让 extract_decision 再交给 LLM 重选。
+V2_POLICY = "B"
+
+
+def _v2_candidate(index: int, row: Any) -> DecisionCandidate:
+    from . import candidates as _candidates
+    return DecisionCandidate(
+        candidate_id=f"C{index:02d}", play=row.play, odds=row.odds_ref, p_market=row.p_market,
+        p_final=row.p_final, edge=row.edge_final,
+        eligibility="eligible" if row.eligible and row.pool_status != "conflict" else "excluded",
+        raw_row=_candidates.format_row_v2(index, row))
+
+
+def v2_table_check(report: str, table: Any) -> dict[str, Any]:
+    """第 8 节候选表与程序表逐行核对（按代码自身的格式化结果）：
+    · 行数、ID 顺序、玩法必须一致，否则 mismatch；
+    · 数字不同或把程序排除项改回 eligible → 用代码行重绘（redraw）；
+    · 程序 eligible 而正文改为 excluded → 允许，记 writer_excluded。"""
+    from . import candidates as _candidates
+    section = extract_decision_section(report or "")
+    lines = (section or "").splitlines()
+    layout = _table_layout(lines) if section else None
+    if layout is None or layout.error:
+        return {"status": "mismatch", "issues": [layout.error if layout else "candidate_table_not_found"],
+                "redraw": [], "writer_excluded": []}
+    rows = list(table.priced)
+    issues, redraw, writer_excluded = [], [], []
+    if len(layout.rows) != len(rows):
+        issues.append(f"rows:{len(layout.rows)}≠{len(rows)}")
+    cols = layout.columns
+    if len(layout.headers) != 8 or cols != {"id": 0, "play": 1, "odds": 2, "p_market": 4,
+                                            "p_final": 5, "edge": 6, "eligibility": 7}:
+        return {"status": "mismatch", "issues": ["table_columns"], "redraw": [], "writer_excluded": []}
+    for index, ((_offset, cells), row) in enumerate(zip(layout.rows, rows), start=1):
+        cid = f"C{index:02d}"
+        if _plain(cells[cols["id"]]).upper() != cid:
+            issues.append(f"id:{cid}")
+        if _header_key(cells[cols["play"]]).replace("−", "-") != _header_key(row.play).replace("−", "-"):
+            issues.append(f"play:{cid}")
+            continue
+        code = _split_pipe_row(_candidates.format_row_v2(index, row)) or []
+        code_ok = code[-1] == "eligible"
+        shown = _eligibility(cells[7], cells[2], " | ".join(cells))
+        if not _plain(cells[7]) or shown == "invalid":
+            issues.append(f"eligibility:{cid}")
+        if any(_plain(cells[k]).replace("-", "−") != code[k] for k in range(2, 7)):
+            redraw.append(cid)
+        if shown == "excluded" and code_ok:
+            writer_excluded.append(cid)
+        elif shown != "excluded" and not code_ok:
+            redraw.append(cid)
+    status = "mismatch" if issues else ("redrawn" if redraw else "ok")
+    return {"status": status, "issues": issues, "redraw": sorted(set(redraw)),
+            "writer_excluded": writer_excluded}
+
+
+def redraw_table_v2(report: str, table: Any, ids: list[str], excluded=()) -> str:
+    """把指定候选行换成代码格式化的行（保留正文对其他行的排除标记）。"""
+    from . import candidates as _candidates
+    span = _section_span(report or "")
+    if span is None or not ids:
+        return report
+    start, end = span
+    lines = report[start:end].split("\n")
+    layout = _table_layout(lines)
+    if layout is None or layout.error:
+        return report
+    for index, (offset, _cells) in enumerate(layout.rows, start=1):
+        if f"C{index:02d}" in ids and index <= len(table.priced):
+            row = table.priced[index - 1]
+            if f"C{index:02d}" in excluded:
+                row = replace(row, eligible=False)
+            lines[offset] = _candidates.format_row_v2(index, row)
+    return report[:start] + "\n".join(lines) + report[end:]
+
+
+def select_v2(report: str, table: Any, home: str = "", away: str = "", league: str = "", *,
+              directions: tuple = (), min_confidence: float | None, use_jev: bool = True,
+              modes: tuple[str, ...] = (), writer_model: str = "",
+              check: Mapping[str, Any] | None = None) -> DecisionSelection:
+    """新版正式定稿：规则 B 通过的候选 + PASS 交给 Jev（最多一次），明确 PASS 保留；
+    Jev 不可用 / 低置信度 / 未知 ID → 先尊重模型明确 PASS，再取通过池里 edge 最高者。
+    选中后金额不可执行则 PASS（zero_stake），不递补第二名、不转探索。"""
+    from . import candidates as _candidates, hypotheses
+    modes = tuple(modes or ())
+    check = dict(check or v2_table_check(report, table))
+    rows = [replace(r, eligible=False, reason="writer_excluded")
+            if f"C{i:02d}" in check["writer_excluded"] else r
+            for i, r in enumerate(table.priced, 1)]
+    table = replace(table, priced=rows)
+    cands = tuple(_v2_candidate(i, r) for i, r in enumerate(rows, start=1))
+    signal_formal = parse_signal_strength(report)
+    quality = parse_data_quality(report)
+    lean = parse_shadow_lean(report, cands) if config.SHADOW_LEAN_MODE == "on" else None
+    obs = observe_pricing(table, V2_POLICY, quality=quality, signal=signal_formal,
+                          directions=directions, modes=modes)
+    obs.update({"strategy": "v2_active", "table_check": check})
+    by_id = {c.candidate_id: (c, r) for c, r in zip(cands, rows)}
+    passed = obs["passed"]
+    notes = [obs["focus_note"]] if obs.get("focus_note") else []
+
+    def make(selected_id: str, candidate: DecisionCandidate | None, source: str, *, k: float = 0.0,
+             stake: float = 0.0, signal: str | None = None, fallback: str = "",
+             judgment: ChoiceJudgment | None = None, amount: Mapping | None = None) -> DecisionSelection:
+        record = {**obs, "final_source": source}
+        if amount is not None:
+            record["amount"] = dict(amount)
+        eff = signal or (signal_formal if signal_formal in _SIGNAL_RANK else "none")
+        return DecisionSelection(
+            selected_id=selected_id, candidate=candidate, source=source, fallback_reason=fallback,
+            evidence=eff, confidence_score=None, k=k, stake=stake, candidates=cands,
+            positive_ids=tuple(obs["raw_positive"]), judgment=judgment, signal=eff, quality=quality,
+            tier="value" if candidate is not None else "pass", focus_modes=modes,
+            focus_note="；".join(notes), lean=lean, writer_model=writer_model or "",
+            pricing_v2=_candidates.pricing_payload(table, record))
+
+    if check["status"] == "mismatch":
+        return make("PASS", None, "table_mismatch")
+    if quality is not None and quality < config.QUALITY_MIN_TO_BET:
+        return make("PASS", None, "low_quality")
+    if not passed:
+        return make("PASS", None, "v2_blocked" if obs["raw_positive"] else "no_positive_edge")
+    authority = {cid: hypotheses.candidate_authority(by_id[cid][1].key, list(directions), signal_formal)
+                 for cid in passed}
+    judgment: ChoiceJudgment | None = None
+    reason: str | None = "jev_disabled"
+    if use_jev:
+        judgment, reason = _request_selection(
+            report, [by_id[cid][0] for cid in passed], home, away, league, None,
+            signal=signal_formal, quality=quality,
+            extra={cid: {"model": obs["labels"].get(cid), "signal": authority[cid].signal,
+                         "risk": obs["flags"].get(cid, [])} for cid in passed})
+    chosen_id: str | None = None
+    source, fallback = "edge_max", reason or ""
+    if judgment is not None:
+        if min_confidence is None:
+            fallback = "no_confidence_threshold"
+        elif judgment.confidence < min_confidence:
+            fallback = "low_confidence"
+        elif judgment.choice == "PASS":
+            return make("PASS", None, "jev_pass", judgment=judgment)
+        elif judgment.choice in passed:
+            chosen_id, source, fallback = judgment.choice, "jev", ""
+        else:
+            fallback = "unknown_choice"
+    if chosen_id is None:
+        if _model_pick_is_pass(report):
+            return make("PASS", None, "model_pass", fallback=fallback, judgment=judgment)
+        chosen_id = sorted(passed, key=lambda c: (-by_id[c][1].edge_final, int(c[1:])))[0]
+    cand, row = by_id[chosen_id]
+    eff = authority[chosen_id].signal
+    plan = stake_plan(row.s_final, row.odds_ref, candidate_k(eff, quality, modes))
+    if plan.stake_display <= 0:
+        return make("PASS", None, "zero_stake", k=plan.k, signal=eff, fallback=fallback,
+                    judgment=judgment, amount=_plan_dict(plan))
+    return make(chosen_id, cand, source, k=plan.k, stake=plan.stake_display, signal=eff,
+                fallback=fallback, judgment=judgment, amount=_plan_dict(plan))
+
+
+def pricing_failed_pass(report: str, writer_model: str) -> str:
+    selection = DecisionSelection(
+        selected_id="PASS", candidate=None, source="pricing_failed", fallback_reason="",
+        evidence="none", confidence_score=None, k=0.0, stake=0.0, candidates=(),
+        positive_ids=(), writer_model=writer_model)
+    return apply_selection_v2(report, selection, None)
+
+
+def apply_selection_v2(report: str, selection: DecisionSelection, table: Any) -> str:
+    """重绘不一致的代码行 → 写回定稿；候选表无法定位时把 PASS 定稿块插到第 8 节末尾（或报告末尾），
+    保证 read_final_decision 总能读到结论。"""
+    check = (selection.pricing_v2 or {}).get("observation", {}).get("table_check") or {}
+    if selection.source in ("pricing_failed", "table_mismatch"):
+        start, end = _section_span(report) or (len(report), len(report))
+        block = "\n".join(_selection_block(selection))
+        out = report[:start].rstrip() + "\n\n### 8. 投注决策\n\n" + block + "\n\n" + report[end:]
+        return sync_summary_v2(out, selection)
+    if check.get("status") == "redrawn":
+        report = redraw_table_v2(report, table, check["redraw"], check["writer_excluded"])
+    out = sync_summary_v2(apply_selection(report, selection), selection)
+    if _DECISION_FINAL_RE.search(out):
+        return out
+    block = "\n".join(_selection_block(selection))
+    span = _section_span(out)
+    if span is None:
+        return out.rstrip() + "\n\n" + block + "\n"
+    _start, end = span
+    return out[:end].rstrip() + "\n\n" + block + "\n\n" + out[end:].lstrip("\n")
+
+
+_SUMMARY_MONEY_RE = re.compile(r"(?m)^(>\s*[-*]\s*)(?:\*\*)?(资金决策|投注决策|注额)(?:\*\*)?\s*[：:].*$")
+
+
+def sync_summary_v2(report: str, selection: DecisionSelection) -> str:
+    """active：文首摘要里的资金行与程序定稿冲突时改写为程序结论（只动第 1 节之前的摘要）。"""
+    head_end = re.search(r"(?m)^###\s*1\s*[.、]", report or "")
+    if head_end is None:
+        return report
+    head, rest = report[:head_end.start()], report[head_end.start():]
+    cand = selection.candidate
+    text = ("PASS，空仓（程序定稿）" if cand is None else
+            f"{cand.play} @ {cand.odds:.2f}，参考额 ${selection.stake:.2f}（程序定稿，未核实成交条件）")
+    head = _SUMMARY_MONEY_RE.sub(lambda m: f"{m.group(1)}资金决策：{text}", head)
+    return head + rest

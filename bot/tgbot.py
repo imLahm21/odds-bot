@@ -684,9 +684,14 @@ def _cmd_status(chat_id: int) -> None:
         bms = [n for _, n, e in db.list_bookmakers(conn) if e]
     finally:
         conn.close()
+    v2 = config.DECISION_V2_MODE
+    v2_line = ("关闭" if v2 == "off" else
+               (v2 if config.decision_v2_mode() == v2 else
+                f"{v2}（未生效：需 TYPESAFE_DECISION_MODE=active，当前 {config.TYPESAFE_DECISION_MODE}）"))
     send(chat_id,
          f"<b>启用联赛（{len(leagues)}）</b>\n" + "、".join(leagues) +
-         f"\n\n<b>启用庄家（{len(bms)}）</b>\n" + "、".join(bms))
+         f"\n\n<b>启用庄家（{len(bms)}）</b>\n" + "、".join(bms) +
+         f"\n\n<b>投注决策分层</b>：{v2_line}")
 
 
 def _cmd_add(chat_id: int, args: list[str]) -> None:
@@ -1084,7 +1089,7 @@ def _build_csv(fid: int):
     try:
         fx = conn.execute(
             "SELECT home_team, away_team, league_name, commence_utc, "
-            "home_team_id, away_team_id FROM fixtures "
+            "home_team_id, away_team_id, league_id, season FROM fixtures "
             "WHERE fixture_id=?", (fid,)).fetchone()
         rows = conn.execute(
             "SELECT snapshot_utc, node_label, bookmaker, market, "
@@ -1150,6 +1155,9 @@ def _build_csv(fid: int):
         ])
     meta = {"home": home, "away": away, "league": league,
             "kick_cst": kick_cst, "rows": len(rows)}
+    if config.DECISION_V2_MODE != "off" and fx:
+        # 新版定价输入：比赛 ID、联赛、赛季与开球 UTC（CSV 仍保持 19 列）
+        meta.update({"fid": fid, "commence_utc": fx[3], "league_id": fx[6], "season": fx[7]})
     # 同节点时间一致性（审查第 7 项）：SQL 按 (节点,公司,市场,盘口) 各取最新行，
     # 并非为整个节点选共同快照。某公司/某条线较早停更时，其旧报价会与其他分组的
     # 新报价并列在同一节点里——若当成同一时刻的市场，会制造跨庄分歧/同步变盘的假象。
@@ -1581,6 +1589,14 @@ def _archive_report(meta: dict, report: str, suffix: str = "report",
         return None
 
 
+def _pricing_kwargs(meta: dict, fund_flags: dict | None) -> dict:
+    """新版定价输入：只在 DECISION_V2_MODE 实际生效时传（off 模式不多传空关键字）。
+    复用本次正式精算已取得的基本面快照，不为同一场再请求 API。"""
+    if config.decision_v2_mode() == "off" or not meta.get("fid"):
+        return {}
+    return {"pricing_input": analyzer.pricing_input_for(meta, fund_flags)}
+
+
 def _formal_fundamentals(chat_id: int | None, fid: int,
                          purpose: str) -> tuple[str, dict]:
     """正式精算入口取基本面：一次拿 text 与 flags，赛前存快照（F03）。
@@ -1944,7 +1960,8 @@ def _run_hypstats(chat_id: int) -> None:
         send(chat_id, f"❌ 取比分失败：{exc}", plain=True)
         return
     try:
-        md, _ = stats.build_report([db_path])
+        from pathlib import Path
+        md, _ = stats.build_report([(Path(db_path), "odds_history")])
     except ValueError as exc:
         send(chat_id, str(exc), plain=True)
         return
@@ -2719,7 +2736,7 @@ def _run_sop(chat_id: int, fid: int, extra_instruction: str = "",
     for ev in analyzer.analyze_stream(csv_str, funds, meta["home"],
                                       meta["away"], meta["league"],
                                       extra_instruction, effort,
-                                      visitor=_visitor):
+                                      visitor=_visitor, **_pricing_kwargs(meta, fund_flags)):
         # 每块数据都检查中断：用户点了停止按钮就立即收尾（不再等 LLM 跑完）
         if cancel is not None and cancel.is_set():
             if msg_id:
@@ -2885,6 +2902,7 @@ def _run_multi_sop(chat_id: int, fid: int, extra_instruction: str = "",
         csv_str, funds, meta["home"], meta["away"], meta["league"],
         goals_block=goals_block, extra_instruction=extra_instruction,
         cancel=cancel, progress=on_progress, settings=snapshot,
+        **_pricing_kwargs(meta, fund_flags),
     )
     if cancel is not None and cancel.is_set():
         if msg_id:
@@ -2964,7 +2982,8 @@ def _analyze_leg(chat_id: int, fid: int, effort: str,
     report = None
     for ev in analyzer.analyze_stream(csv_str, funds, meta["home"],
                                       meta["away"], meta["league"],
-                                      "", effort, visitor=_visitor):
+                                      "", effort, visitor=_visitor,
+                                      **_pricing_kwargs(meta, fund_flags)):
         if cancel is not None and cancel.is_set():
             return None, meta
         if ev[0] == "stage":

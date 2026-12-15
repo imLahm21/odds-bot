@@ -150,6 +150,94 @@ if __name__ == "__main__":
     unittest.main()
 
 
+AJAX_1X2 = [("Pinnacle", 1.30, 6.46, 8.45), ("Bet365", 1.30, 5.75, 8.50), ("Betano", 1.34, 6.10, 9.00),
+            ("1xBet", 1.30, 6.31, 8.90), ("BetVictor", 1.29, 5.75, 8.50), ("Betfair", 1.25, 6.00, 8.50),
+            ("Marathonbet", 1.27, 5.95, 8.40), ("SBO", 1.29, 5.51, 6.86), ("William Hill", 1.30, 5.50, 7.50)]
+FREIBURG_O15 = [("Pinnacle", 2.72, 1.49), ("Bet365", 2.50, 1.50), ("Betano", 2.47, 1.50), ("1xBet", 2.42, 1.53),
+                ("BetVictor", 2.50, 1.47), ("Marathonbet", 2.55, 1.45), ("SBO", 2.42, 1.55)]
+
+
+def plan_csv(league, euro=(), lines=(), reverse=False):
+    """euro: [(庄, 主, 平, 客)]；lines: [(庄, 盘口类型, 线, 主/大水, 客/小水)]。"""
+    rows = [[f"2026-12-06 21:08（即时）", league, "", "H", "A", b, "欧指", ho, do, ao, "", "", "",
+             "", "", "", "", "", "2026-12-06 16:31"] for b, ho, do, ao in euro]
+    rows += [[f"2026-12-06 21:08（即时）", league, "", "H", "A", b, kind, "", "", "", "", "", "",
+              ln, hw, aw, "", "", ""] for b, kind, ln, hw, aw in lines]
+    return make_csv([], [], extra=list(reversed(rows)) if reverse else rows)
+
+
+def v2_table(text, league):
+    quotes = market_facts.rows_from_csv(text)
+    return candidates.build_table_from_quotes(quotes, league, "H", "A", pricing_input=candidates.PricingInput())
+
+
+class TestReferenceBooks(unittest.TestCase):
+    def test_ajax_nine_books_devig_and_draw_sensitivity(self):
+        table = v2_table(plan_csv("Eredivisie", AJAX_1X2), "Eredivisie")
+        rows = {r.key: r for r in table.priced}
+        home, draw = rows[("h2h", "home", None)], rows[("h2h", "draw", None)]
+        self.assertAlmostEqual(home.p_market, 0.72684603, places=8)
+        self.assertAlmostEqual(draw.p_market, 0.15903553, places=8)
+        self.assertAlmostEqual(rows[("h2h", "away", None)].p_market, 0.11411844, places=8)
+        self.assertEqual((draw.book, draw.book_role, draw.odds_ref), ("Pinnacle", "primary", 6.46))
+        self.assertAlmostEqual(draw.edge_final, 0.0273695, places=6)
+        self.assertAlmostEqual(draw.fair_odds, 6.28790, places=4)
+        self.assertAlmostEqual(home.edge_final, -0.0551002, places=6)
+        self.assertAlmostEqual(goals_model_edge(draw, 5.75), -0.0855457, places=6)
+        self.assertAlmostEqual(draw.edge_loo, 0.16032154 * 6.46 - 1, places=7)     # 约 +3.568%
+        self.assertEqual(draw.loo_status, "ok")
+        self.assertLess(draw.edge_at_median, 0)                                   # 中位平赔 5.95
+        self.assertAlmostEqual(draw.edge_at_median, draw.p_final * 5.95 - 1, places=12)
+        self.assertEqual(home.loo_status, "not_computed")                         # 只对正值行算
+        self.assertEqual(draw.n_books, 9)
+
+    def test_freiburg_team_total_is_built_by_code(self):
+        lines = [(b, "客队大小球", 1.5, o, u) for b, o, u in FREIBURG_O15]
+        table = v2_table(plan_csv("Bundesliga", [("Pinnacle", 2.4, 3.6, 2.8)], lines), "Bundesliga")
+        over = next(r for r in table.priced if r.key == ("ou_away", "over", 1.5))
+        self.assertEqual((over.play, over.book, over.n_books, over.base_source),
+                         ("A 队进球 大 1.5", "Pinnacle", 7, "team_market"))
+        self.assertAlmostEqual(over.p_market, 0.37392939, places=8)
+        self.assertAlmostEqual(over.edge_final, 0.017088, places=6)
+        self.assertAlmostEqual(goals_model_edge(over, 2.55), -0.046480, places=6)
+        self.assertAlmostEqual(over.price_room, 0.0168, places=4)
+        self.assertLess(over.edge_stress, 0)                                      # 下调 2% 后转负
+        ids = candidates.format_table(table)
+        self.assertIn("A 队进球 大 1.5", ids)
+        bare = v2_table(plan_csv("Bundesliga", [("Pinnacle", 2.4, 3.6, 2.8)]), "Bundesliga")
+        self.assertEqual(len(bare.priced), len(table.priced) - 2)
+        self.assertNotIn("队进球", candidates.format_table(bare))
+        self.assertEqual([r.market for r in table.priced][-2:], ["ou_away", "ou_away"])
+
+    def test_reference_book_follows_league_order_per_line(self):
+        euro = [("BetVictor", 2.0, 3.4, 3.8), ("1xBet", 2.02, 3.3, 3.7), ("Bet365", 2.0, 3.5, 3.8)]
+        lines = [("BetVictor", "大小球", 3.0, 2.30, 1.62), ("1xBet", "大小球", 3.0, 2.35, 1.60)]
+        table = v2_table(plan_csv("Premier League", euro, lines), "Premier League")
+        over3 = next(r for r in table.priced if r.key == ("ou", "over", 3.0))
+        self.assertEqual((over3.book, over3.book_role), ("BetVictor", "league_backup"))
+        self.assertEqual(next(r for r in table.priced if r.market == "h2h").book, "Bet365")
+        only = v2_table(plan_csv("Premier League", euro, lines[1:]), "Premier League")
+        over3 = next(r for r in only.priced if r.key == ("ou", "over", 3.0))
+        self.assertEqual((over3.book, over3.book_role), ("1xBet", "global_backup"))
+        legacy = candidates.build_table(plan_csv("Premier League", euro, lines), "Premier League", "H", "A")
+        self.assertEqual(next(c for c in legacy.rows if c.play == "大小球 大 3").odds, 2.35)   # 旧口径按字母
+
+    def test_btts_without_primary_and_input_order(self):
+        euro = [("Pinnacle", 1.30, 6.46, 8.45), ("Bet365", 1.30, 5.75, 8.50)]
+        lines = [("Bet365", "双进", "", 1.51, 2.45), ("1xBet", "双进", "", 1.51, 2.39)]
+        a = v2_table(plan_csv("Eredivisie", euro, lines), "Eredivisie")
+        b = v2_table(plan_csv("Eredivisie", euro, lines, reverse=True), "Eredivisie")
+        yes = next(r for r in a.priced if r.key == ("btts", "yes", None))
+        self.assertEqual((yes.book, yes.book_role, yes.odds_ref), ("Bet365", "league_backup", 1.51))
+        self.assertEqual([candidates._row_payload(i, r) for i, r in enumerate(a.priced)],
+                         [candidates._row_payload(i, r) for i, r in enumerate(b.priced)])
+
+
+def goals_model_edge(row, odds):
+    from bot import goals_model
+    return goals_model.edge_from_states(row.s_final, odds)
+
+
 class TestConsistentLines(unittest.TestCase):
     def test_mispaired_line_is_dropped_before_main_line(self):
         # −0.5 主队约 42%，−1.5 却约 55%：后者自相矛盾（疑似配对错位），不得被选为主线

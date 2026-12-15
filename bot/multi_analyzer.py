@@ -541,7 +541,14 @@ def _audit_input(bundle: dict, report: str, cards: list[dict]) -> str:
 
 def _candidate_mismatches(report: str, bundle: dict) -> list[str]:
     """第 8 节候选表与代码候选表逐行比对：赔率差 >0.0051（两位小数的舍入误差以内不算）、edge 差 >0.2pp、缺行。
-    模型在表末追加的行（主/客队大小球）不比。代码表或报告表无法得到时返回空列表。"""
+    模型在表末追加的行（主/客队大小球）不比。代码表或报告表无法得到时返回空列表。
+    DECISION_V2_MODE=active：直接比对 bundle 里的程序表（ID、玩法、赔率、展示概率、edge、资格、单队行），
+    只允许正文进一步排除。"""
+    pricing = bundle.get("pricing")
+    if pricing is not None and config.decision_v2_mode() == "active":
+        check = typesafe_decisions.v2_table_check(report, pricing.table)
+        return ([f"候选表与程序表不一致：{'、'.join(check['issues'])}"] if check["status"] == "mismatch"
+                else [f"{cid} 数字与程序表不一致" for cid in check["redraw"]])
     try:
         table = candidates.build_table(bundle.get("csv_text", ""), bundle.get("league", ""),
                                        bundle.get("home", ""), bundle.get("away", ""))
@@ -724,7 +731,7 @@ def _synthesis_prompt(bundle: dict, cards: list[dict]) -> tuple[str, str, dict]:
     system, user = analyzer._analyze_prompts(
         bundle["csv_text"], bundle["fundamentals"], bundle["home"],
         bundle["away"], bundle["league"], instruction if focus_on else "",
-        metrics,
+        metrics, **({"pricing": bundle["pricing"]} if bundle.get("pricing") is not None else {}),
     )
     if not focus_on and instruction.strip():
         # 复盘盲推说明：是系统约束而非用户侧重，按原方式接在任务说明之后
@@ -977,6 +984,7 @@ def run(csv_text: str, fundamentals: str, home: str, away: str,
         progress: Callable[[str, dict | None], None] | None = None, *,
         profile: str = "analyze", settings: dict | None = None,
         apply_focus_modes: bool = True, count_explore: bool = True,
+        pricing_input=None,
         ) -> tuple[str, dict]:
     """执行全模型精算，返回 (报告, 执行摘要)。
 
@@ -1010,6 +1018,16 @@ def run(csv_text: str, fundamentals: str, home: str, away: str,
         "candidates_block": analyzer.candidates_block(
             csv_text or "", league or "", home or "", away or ""),
     }
+    pricing = analyzer._pricing_for_call(csv_text or "", league or "", home or "", away or "",
+                                         pricing_input)
+    if pricing is not None:
+        bundle["pricing"] = pricing
+        if config.decision_v2_mode() == "active":
+            # 模块、合稿、审计、修复与最后一次定稿共用同一份程序表，覆盖调用方传来的旧进球段
+            if pricing.table.goals_state:
+                from . import goals_model
+                bundle["goals_block"] = goals_model.format_states_block(pricing.table.goals_state)
+            bundle["candidates_block"] = candidates.format_table_v2(pricing.table) + "\n\n"
     results = _run_modules(tasks, bundle, cancel, progress, "module", "full-consult")
     if cancel is not None and cancel.is_set():
         return "", {"cancelled": True, "results": results}
@@ -1081,6 +1099,8 @@ def run(csv_text: str, fundamentals: str, home: str, away: str,
     # 最终出稿模型：合并实际产出正文的模型；修复稿被采纳时 _adopt_repair_route 已改成修复模型
     if synthesis.get("model"):
         finalize_kwargs["writer_model"] = str(synthesis["model"])
+    if pricing is not None:
+        finalize_kwargs["pricing"] = pricing
     # 最后一次修复之后、定稿之前锁定质量分（只执行这一次）；仍核不了时报告带警示行
     report, quality_issue = analyzer.apply_fund_quality(report, fundamentals)
     if quality_issue:

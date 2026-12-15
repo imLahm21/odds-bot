@@ -977,6 +977,305 @@ class TestFinalizeDecision(unittest.TestCase):
         self.assertEqual(record["positive_ids"], ["C01", "C02"])
 
 
+class V2StakeTests(unittest.TestCase):
+    """docs/投注决策分层改造计划.md 9.1~9.3：五态凯利、金额精度、实价复核与探索记录。"""
+
+    def setUp(self):
+        for name, value in {"PARLAY_STAKE_BANKROLL": 100.0, "PARLAY_STAKE_CAP": 12.0, "EXPLORE_MODE": "on",
+                            "EXPLORE_MIN_EDGE": -0.03, "EXPLORE_STAKE": 1.0, "QUALITY_MIN_TO_BET": 40}.items():
+            patcher = patch.object(config, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_full_kelly_cases_from_plan(self):
+        self.assertAlmostEqual(decisions.full_kelly({"win": .55, "lose": .45}, 2.0), 0.10, places=12)
+        self.assertAlmostEqual(decisions.full_kelly({"win": .40, "push": .25, "lose": .35}, 1.95),
+                               0.04210526, places=8)
+        self.assertEqual(decisions.full_kelly({"win": .40, "half_lose": .20, "lose": .40}, 2.25), 0.0)
+        self.assertEqual(decisions.full_kelly({"win": .30, "lose": .70}, 2.0), 0.0)
+        mixed = {"win": .35, "half_win": .15, "push": .05, "half_lose": .10, "lose": .35}
+        f = decisions.full_kelly(mixed, 2.1)
+        r = (1.1, .55, 0.0, -.5, -1.0)
+        p = [mixed[k] for k in ("win", "half_win", "push", "half_lose", "lose")]
+        import math
+        growth = lambda x: sum(pi * math.log(1 + x * ri) for pi, ri in zip(p, r))  # noqa: E731
+        self.assertGreater(f, 0)
+        self.assertGreaterEqual(growth(f), growth(f + 1e-4))
+        self.assertGreaterEqual(growth(f), growth(f - 1e-4))
+
+    def test_stake_fields_keep_full_precision_and_floor_to_cents(self):
+        self.assertEqual(decisions.stake_plan({"win": .6, "lose": .4}, 2, .125).stake_display, 2.50)
+        plan = decisions.stake_plan({"win": .55, "lose": .45}, 2.0, 0.125)
+        self.assertAlmostEqual(plan.stake_raw, 1.25, places=12)
+        self.assertEqual((plan.stake_display, plan.stake_exec, plan.amount_basis), (1.25, None, "reference"))
+        p = 0.15903553                                     # Ajax 平局九家去水
+        ajax = decisions.stake_plan({"win": p, "lose": 1 - p}, 6.46, 0.125)
+        self.assertAlmostEqual(ajax.stake_raw, 0.062659, places=6)
+        self.assertEqual(ajax.stake_display, 0.06)
+        self.assertAlmostEqual(100 * 0.125 * 0.027 / 5.46, 0.061813, places=6)     # 旧二位 edge 近似
+        tiny = decisions.stake_plan({"win": 0.2001, "lose": 0.7999}, 5.0, 0.125)
+        self.assertEqual((tiny.stake_display, tiny.reason), (0.0, "below_display_unit"))
+        self.assertGreater(tiny.stake_raw, 0)
+        big = decisions.stake_plan({"win": .9, "lose": .1}, 3.0, 0.5)
+        self.assertEqual((big.stake_capped, big.stake_display), (12.0, 12.0))
+        self.assertEqual(str(decisions.floor_to_step(0.17, "0.05")), "0.15")
+        self.assertEqual(decisions.stake_plan({"win": .55, "lose": .45}, 2.0, 0.0).reason, "zero_kelly")
+
+    def test_review_exec_window_minimum_and_no_rounding_up(self):
+        p = 0.15903553
+        row = {"market": "h2h", "side": "draw", "line": None, "s_final": {"win": p, "lose": 1 - p}}
+        quote = {"market": "h2h", "side": "draw", "line": None, "quoted_at_utc": "2026-12-06T13:00:00Z",
+                 "odds_exec": 6.46, "min_stake": 1, "stake_step": "0.5"}
+        window = {"predicted_utc": "2026-12-06T12:00:00Z", "kickoff_utc": "2026-12-06T13:30:00Z"}
+        res = decisions.review_exec(row, quote, 0.125, **window)
+        self.assertEqual((res["stake_exec"], res["reason"]), (0.0, "below_minimum"))
+        self.assertIsNone(res["executed"])                  # 复核额不是成交额
+        cheap = decisions.review_exec(row, {**quote, "odds_exec": 5.75}, 0.125, **window)
+        self.assertEqual(cheap["reason"], "edge_exec_nonpositive")
+        early = decisions.review_exec(row, {**quote, "quoted_at_utc": "2026-12-06T11:00:00Z"}, 0.125, **window)
+        self.assertEqual(early["status"], "quote_out_of_window")
+        wrong = decisions.review_exec(row, {**quote, "side": "home"}, 0.125, **window)
+        self.assertEqual(wrong["status"], "key_mismatch")
+        ok = decisions.review_exec(row, {**quote, "min_stake": 0.01, "stake_step": "0.01"}, 0.125, **window)
+        self.assertEqual((ok["stake_exec"], ok["amount_basis"]), (0.06, "verified_quote"))
+        for missing in ("min_stake", "stake_step", "odds_exec"):
+            partial = {k: v for k, v in quote.items() if k != missing}
+            self.assertIsNone(decisions.review_exec(row, partial, 0.125, **window)["stake_exec"])
+
+    def _table(self, edges):
+        from test_goal_pricing import v2_table
+        from dataclasses import replace
+        table = v2_table(0.0)
+        rows = [replace(r, edge_final=edges.get(i, -0.10), eligible=True, pool_status="market_only")
+                for i, r in enumerate(table.priced)]
+        return replace(table, priced=rows)
+
+    def test_explore_is_a_record_without_budget(self):
+        table = self._table({3: -0.02, 5: -0.01})
+        with patch.object(analyzer, "_count_explore") as counted, \
+                patch.object(analyzer, "_explore_budget_left") as budget:
+            obs = decisions.observe_pricing(table, "B", quality=100, signal="none")
+        counted.assert_not_called()
+        budget.assert_not_called()
+        self.assertEqual((obs["kind"], obs["explore"]["id"]), ("explore", "C06"))
+        self.assertEqual((obs["explore"]["counts_toward_daily"], obs["explore"]["parlay"]), (False, False))
+        self.assertIsNone(decisions.explore_record(table, quality=100, modes=("conservative",)))
+        self.assertIsNone(decisions.explore_record(table, quality=30))
+
+    def test_blocked_or_unexecutable_positive_never_explores_or_falls_back(self):
+        from dataclasses import replace
+        table = self._table({4: 0.0005, 6: 0.0004})
+        rows = list(table.priced)
+        for i in (4, 6):
+            rows[i] = replace(rows[i], n_books=5, book_role="primary", spread_minutes=5.0, loo_status="ok",
+                              edge_loo=0.0003, edge_stress=0.0001, s_final={"win": 0.2001, "half_win": 0.0,
+                              "push": 0.0, "half_lose": 0.0, "lose": 0.7999}, odds_ref=5.0)
+        obs = decisions.observe_pricing(replace(table, priced=rows), "B", quality=100, signal="none")
+        self.assertEqual((obs["kind"], obs["top"]["id"], obs["reason"]), ("positive", "C05", "below_display_unit"))
+        self.assertNotIn("explore", obs)
+        blocked = decisions.observe_pricing(self._table({4: 0.03}), "B", quality=100, signal="none")
+        self.assertEqual((blocked["kind"], blocked["reason"]), ("positive", "all_positive_blocked"))
+        self.assertNotIn("explore", blocked)
+
+
+def _v2_fixture():
+    """可通过规则 B 的一行（C06 平局）+ 其余负值行的新版程序表，以及照抄该表的报告。"""
+    from dataclasses import replace
+    from bot import candidates
+    from test_goal_pricing import v2_table
+    table = v2_table(0.0)
+    rows = []
+    for i, r in enumerate(table.priced):
+        if i == 5:
+            p = 0.30
+            r = replace(r, s_final={"win": p, "half_win": 0.0, "push": 0.0, "half_lose": 0.0, "lose": 1 - p},
+                        p_final=p, edge_final=p * r.odds_ref - 1, edge_base=p * r.odds_ref - 1,
+                        n_books=5, book_role="primary", spread_minutes=5.0, loo_status="ok",
+                        edge_loo=0.02, edge_stress=0.01, eligible=True, pool_status="market_only")
+        else:
+            r = replace(r, edge_final=-0.05, edge_base=-0.05)
+        rows.append(r)
+    table = replace(table, priced=rows)
+    body = [ln for ln in candidates.format_table_v2(table).splitlines() if ln.startswith("|")]
+    report = ("## 比赛：H vs A\n### 7. 最终精算结论\n- **亚盘判定**：无倾向\n- **信号强度**：无\n"
+              "- **数据质量**：100 / 100\n- **影子倾向**：C01 让球 H -0.25｜置信度 55 / 100｜依据：x\n"
+              "### 8. 投注决策\n" + "\n".join(body) + "\n- **选中候选 ID**：C06\n- **选中项**：胜平负 平局\n"
+              "- **注额**：$0.5\n")
+    return table, report
+
+
+class V2FinalizeTests(unittest.TestCase):
+    """docs/投注决策分层改造计划.md 10.1 / 10.2：off 不变、observe 只附记录、active 程序池定稿。"""
+
+    def setUp(self):
+        for name, value in {"TYPESAFE_DECISION_MODE": "active", "TYPESAFE_DECISION_MIN_CONFIDENCE": 0.8,
+                            "PARLAY_STAKE_BANKROLL": 100.0, "PARLAY_STAKE_CAP": 12.0, "EXPLORE_MODE": "on",
+                            "SHADOW_LEAN_MODE": "on", "QUALITY_MIN_TO_BET": 40}.items():
+            patcher = patch.object(config, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.table, self.report = _v2_fixture()
+        self.pricing = analyzer.PricingBundle(self.table, (), {"side": None, "pp": 0.0, "big": False})
+
+    def _finalize(self, mode, report=None, jev=None):
+        calls = []
+
+        def fake(state, criteria, instructions, *, question_id):
+            calls.append((dict(state), dict(criteria)))
+            return jev, (None if jev else "jev_disabled")
+        with patch.object(config, "DECISION_V2_MODE", mode), \
+                patch.object(decisions, "_request_choice_result", side_effect=fake), \
+                patch.object(analyzer, "_explore_budget_left", return_value=True), \
+                patch.object(analyzer, "_count_explore"):
+            out = analyzer.finalize_decision(report or self.report, "H", "A", "Premier League",
+                                             pricing=self.pricing)
+        return out, calls
+
+    def test_off_and_observe_keep_the_old_final(self):
+        off, off_calls = self._finalize("off")
+        observe, obs_calls = self._finalize("observe")
+        old, new = decisions.read_final_decision(off), decisions.read_final_decision(observe)
+        self.assertEqual(old, new)                               # 旧顶层结论不变
+        self.assertIsNone(decisions.read_pricing_v2(off))
+        pricing = decisions.read_pricing_v2(observe)
+        self.assertEqual(pricing["observation"]["strategy"], "v2_observe")
+        self.assertEqual(len(off_calls), len(obs_calls))         # Jev 次数不增加
+        self.assertEqual(off.replace("\r", "").count("<!-- decision_final"), 1)
+        self.assertNotIn("pricing_v2", analyzer.prepare_report_for_publish(observe))
+
+    def test_active_selects_from_rule_b_pool_with_cent_amount(self):
+        out, calls = self._finalize("active")
+        final = decisions.read_final_decision(out)
+        self.assertFalse(final["pass"])
+        self.assertEqual(final["play"], "胜平负 平局")
+        pricing = decisions.read_pricing_v2(out)
+        obs = pricing["observation"]
+        self.assertEqual((obs["strategy"], obs["final_source"], obs["passed"]), ("v2_active", "edge_max", ["C06"]))
+        self.assertEqual(final["stake"], obs["amount"]["stake_display"])
+        self.assertEqual(round(final["stake"], 2), final["stake"])
+        self.assertIn("- **定价依据**：新版程序池（规则 B）", out)
+        self.assertIn("- **模型初选注额**", out)
+        state, criteria = calls[0]
+        self.assertEqual(set(criteria), {"C06", "PASS"})        # Jev 只见通过池
+        self.assertNotIn("影子倾向", state["section_7_conclusion"])
+        again = decisions.apply_selection_v2(out, decisions.select_v2(
+            out, self.table, min_confidence=0.8, use_jev=False), self.table)
+        self.assertEqual(again.count("<!-- decision_final"), 1)    # 幂等
+        self.assertEqual(again.count("- **定价依据**"), 1)
+
+    def test_missing_pricing_or_failed_finalize_never_uses_unchecked_stake(self):
+        with patch.object(decisions, "select_v2", side_effect=ValueError("bad input")):
+            failed, calls = self._finalize("active")
+            self.assertTrue(decisions.read_final_decision(failed)["pass"])
+            self.assertEqual(calls, [])
+        self.pricing = None
+        missing, calls = self._finalize("active")
+        self.assertTrue(decisions.read_final_decision(missing)["pass"])
+        self.assertEqual(calls, [])
+
+    def test_active_rejects_wrong_sign_and_ambiguous_eligibility(self):
+        for report in (self.report.replace("H -0.25 |", "H +0.25 |"),
+                       self.report.replace("| eligible |", "| pending |")):
+            out, calls = self._finalize("active", report)
+            self.assertTrue(decisions.read_final_decision(out)["pass"])
+            self.assertEqual(calls, [])
+
+    def test_active_respects_jev_pass_and_falls_back_on_low_confidence(self):
+        judgment = decisions.ChoiceJudgment("PASS", 0.9, {"PASS": 0.9}, "m", "m", "r", 1)
+        out, _ = self._finalize("active", jev=judgment)
+        self.assertTrue(decisions.read_final_decision(out)["pass"])
+        self.assertEqual(decisions.read_pricing_v2(out)["observation"]["final_source"], "jev_pass")
+        low = decisions.ChoiceJudgment("PASS", 0.5, {"PASS": 0.5}, "m", "m", "r", 1)
+        out, _ = self._finalize("active", jev=low)
+        self.assertEqual(decisions.read_final_decision(out)["play"], "胜平负 平局")
+
+    def test_table_mismatch_is_a_readable_pass(self):
+        broken = self.report.replace("| C03 |", "| C03 | 多出来的一列 |", 1)
+        out, calls = self._finalize("active", report=broken)
+        final = decisions.read_final_decision(out)
+        self.assertTrue(final["pass"])
+        self.assertEqual(decisions.read_pricing_v2(out)["observation"]["final_source"], "table_mismatch")
+        self.assertEqual(calls, [])
+        renamed = self.report.replace("胜平负 平局 |", "胜平负 和局 |", 1)
+        out, _ = self._finalize("active", report=renamed)
+        self.assertEqual(decisions.read_pricing_v2(out)["observation"]["final_source"], "table_mismatch")
+
+    def test_wrong_numbers_are_redrawn_and_writer_exclusion_is_kept(self):
+        row6 = next(l for l in self.report.splitlines() if l.startswith("| C06 |"))
+        wrong = self.report.replace(row6, row6.replace(row6.split("|")[7].strip(), "+9.9%"), 1)
+        check = decisions.v2_table_check(wrong, self.table)
+        self.assertEqual((check["status"], check["redraw"]), ("redrawn", ["C06"]))
+        out, _ = self._finalize("active", report=wrong)
+        self.assertNotIn("+9.9%", out.split("<!-- decision_final")[0])
+        excluded = self.report.replace(row6, row6.replace("eligible", "excluded"), 1)
+        out, _ = self._finalize("active", report=excluded)
+        self.assertTrue(decisions.read_final_decision(out)["pass"])
+        self.assertEqual(decisions.v2_table_check(excluded, self.table)["writer_excluded"], ["C06"])
+        fixed, _ = self._finalize("active", excluded.replace(row6.split("|")[7].strip(), "+9.9%"))
+        self.assertEqual(decisions.v2_table_check(fixed, self.table)["writer_excluded"], ["C06"])
+        self.assertEqual(decisions.read_pricing_v2(fixed)["observation"]["passed"], [])
+
+    def test_active_never_places_an_explore_bet(self):
+        from dataclasses import replace
+        rows = [replace(r, edge_final=-0.01 if i == 3 else -0.05) for i, r in enumerate(self.table.priced)]
+        self.pricing = analyzer.PricingBundle(replace(self.table, priced=rows), (), {})
+        from bot import candidates
+        body = [ln for ln in candidates.format_table_v2(self.pricing.table).splitlines() if ln.startswith("|")]
+        report = self.report.split("### 8. 投注决策")[0] + "### 8. 投注决策\n" + "\n".join(body) + "\n"
+        out, _ = self._finalize("active", report=report)
+        final = decisions.read_final_decision(out)
+        self.assertTrue(final["pass"])
+        self.assertNotEqual(final.get("tier"), "explore")
+        obs = decisions.read_pricing_v2(out)["observation"]
+        self.assertEqual((obs["kind"], obs["explore"]["id"]), ("explore", "C04"))
+        from bot import parlay
+        self.assertFalse(parlay._leg_ok(final)[0])
+
+    def test_top_summary_money_line_follows_program_final(self):
+        summary = "> **赛前精算摘要**\n> - 资金决策：**C16 弗赖堡进球大 1.5，edge +1.7%**\n\n### 1. 数据提取\n"
+        report = self.report.replace("## 比赛：H vs A\n", "## 比赛：H vs A\n" + summary, 1)
+        out, _ = self._finalize("active", report=report)
+        head = out.split("### 1. 数据提取")[0]
+        self.assertNotIn("C16", head)
+        self.assertIn("> - 资金决策：胜平负 平局 @", head)
+        self.assertIn("（程序定稿，未核实成交条件）", head)
+
+    def test_rollback_drill_off_matches_no_pricing(self):
+        """13.4：DECISION_V2_MODE=off 时，热门、冷门、走盘线与空仓四种情形的输出和探索计数都与不传定价一致。"""
+        lines = self.report.splitlines()
+        rows = [i for i, l in enumerate(lines) if l.startswith("| C")]
+
+        def variant(positive_id):
+            out = list(lines)
+            for i in rows:
+                cells = out[i].split("|")
+                cid = cells[1].strip()
+                cells[7] = " +3.0% " if cid == positive_id else " −4.0% "
+                out[i] = "|".join(cells)
+            return "\n".join(out) + "\n"
+        cases = {"热门": variant("C05"), "冷门": variant("C07"), "走盘线": variant("C03"), "空仓": variant("")}
+        for name, report in cases.items():
+            with self.subTest(name), patch.object(config, "DECISION_V2_MODE", "off"), \
+                    patch.object(decisions, "_request_choice_result", return_value=(None, "jev_disabled")), \
+                    patch.object(analyzer, "_explore_budget_left", return_value=True), \
+                    patch.object(analyzer, "_count_explore") as counted:
+                plain = analyzer.finalize_decision(report, "H", "A", "Premier League")
+                plain_count = counted.call_count
+                with_pricing = analyzer.finalize_decision(report, "H", "A", "Premier League",
+                                                          pricing=self.pricing)
+                self.assertEqual(plain, with_pricing)
+                self.assertEqual(counted.call_count, 2 * plain_count)
+                self.assertIsNone(decisions.read_pricing_v2(with_pricing))
+
+    def test_typesafe_not_active_disables_v2(self):
+        with patch.object(config, "TYPESAFE_DECISION_MODE", "shadow"), \
+                patch.object(config, "DECISION_V2_MODE", "active"):
+            self.assertEqual(config.decision_v2_mode(), "off")
+            with patch.object(analyzer, "_start_typesafe_shadow"):
+                out = analyzer.finalize_decision(self.report, pricing=self.pricing)
+        self.assertEqual(out, self.report)
+
+
 if __name__ == "__main__":
     unittest.main()
 

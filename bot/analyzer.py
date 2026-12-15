@@ -11,6 +11,7 @@ import re
 import math
 import logging
 import threading
+from dataclasses import dataclass, replace as _replace
 
 from dotenv import load_dotenv
 
@@ -29,9 +30,76 @@ def _start_typesafe_shadow(target, *args, name: str) -> None:
         log.warning("无法启动 TypeSafe 影子线程（%s）", type(exc).__name__)
 
 
+@dataclass(frozen=True)
+class PricingBundle:
+    """本场新版定价对象（只属于当前调用）：候选表、已验证且可定向的触发、盘口热度。"""
+    table: object
+    directions: tuple
+    heat: dict
+
+
+def build_pricing(csv_text: str, league: str, home: str, away: str, pricing_input) -> PricingBundle | None:
+    """CSV 读一次（market_facts.rows_from_csv）：同一组报价算候选表、市场事实与假设触发。
+    数据不足返回 None（新版记录缺失，不改变旧定稿）。"""
+    from . import candidates, hypotheses, market_facts
+    quotes = market_facts.rows_from_csv(csv_text)
+    table = candidates.build_table_from_quotes(quotes, league, home, away, pricing_input=pricing_input)
+    if table is None:
+        return None
+    facts = market_facts.build_facts(table.prematch_quotes, league)
+    triggers = hypotheses.evaluate(facts)
+    directions = tuple(hypotheses.verified_directions(facts, triggers, hypotheses.registry_status()))
+    heat = {"side": facts.heat_side, "pp": facts.heat_pp, "big": facts.big_heat}
+    return PricingBundle(table, directions, heat)
+
+
+def pricing_input_for(meta: dict, fund_flags: dict | None, run_kind: str = "prematch"):
+    """赛前正式精算的 PricingInput：比赛元数据 + 基本面快照里的模型输入；权重按模式取试验值。"""
+    from datetime import datetime, timezone
+    from . import candidates, form_model
+    flags = fund_flags or {}
+    kickoff = meta.get("commence_utc")
+    snap, status = form_model.usable_snapshot(flags.get("form_snapshot"), flags.get("form_status"), kickoff)
+    weight = (candidates.ACTIVE_WEIGHT if config.decision_v2_mode() == "active"
+              else candidates.OBSERVE_WEIGHT)
+    return candidates.PricingInput(
+        fixture_id=meta.get("fid"), kickoff_utc=kickoff,
+        asof_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        league_id=meta.get("league_id"), season=meta.get("season"), run_kind=run_kind,
+        form_snapshot=snap, form_status=status, weight=weight)
+
+
+def _pricing_for_call(csv_text: str, league: str, home: str, away: str, pricing_input):
+    """analyze / analyze_stream / 全模型共用：只在 V2 实际生效且给了输入时构造；失败只记日志。"""
+    if pricing_input is None or config.decision_v2_mode() == "off":
+        return None
+    try:
+        return build_pricing(csv_text, league, home, away, pricing_input)
+    except Exception as exc:  # noqa: BLE001 — 新版定价失败不能拖垮旧精算
+        log.warning("新版定价计算失败（%s），本场不附观察记录", type(exc).__name__)
+        return None
+
+
+def _observe(selection, report: str, pricing: PricingBundle, modes: tuple[str, ...]):
+    """observe：旧定稿不变，只在 decision_final 附 pricing_v2 观察记录（不调 Jev、不占额度）。"""
+    from . import candidates
+    try:
+        obs = typesafe_decisions.observe_pricing(
+            pricing.table, typesafe_decisions.V2_POLICY, final=selection,
+            quality=typesafe_decisions.parse_data_quality(report),
+            signal=typesafe_decisions.parse_signal_strength(report),
+            directions=pricing.directions, modes=modes)
+    except Exception as exc:  # noqa: BLE001 — 观察失败只丢观察，不动旧定稿
+        log.warning("新版观察记录失败（%s），保留旧定稿", type(exc).__name__)
+        return selection
+    obs.update({"strategy": "v2_observe", "heat": pricing.heat})
+    return _replace(selection, pricing_v2=candidates.pricing_payload(pricing.table, obs))
+
+
 def finalize_decision(report: str, home: str = "", away: str = "",
                       league: str = "", *, modes: tuple[str, ...] = (),
-                      count_explore: bool = True, writer_model: str = "") -> str:
+                      count_explore: bool = True, writer_model: str = "",
+                      pricing: PricingBundle | None = None) -> str:
     """生成时定第 8 节选中项（TYPESAFE_DECISION_MODE）：
       off    —— 原样返回，沿用报告模型自己的选择；
       shadow —— 原样返回，后台跑一遍 Jev 选定并记 TYPESAFE_SHADOW 日志；
@@ -42,10 +110,15 @@ def finalize_decision(report: str, home: str = "", away: str = "",
     count_explore=False（复盘盲推）：不查也不占当日探索注额度，只看 EXPLORE_MODE。
     writer_model：实际出稿模型名，active 时只写进 decision_final（统计按模型拆开），
     不参与选择；shadow 不用。
-    任何异常都退回原报告，不影响精算主流程。"""
+    pricing（DECISION_V2_MODE 生效时由调用方构造）：observe 附观察记录；active 改由新版程序池定稿。
+    新版正式定价不可用时空仓。复盘盲推不传定价，沿用原路径。"""
     mode = config.TYPESAFE_DECISION_MODE
     if mode == "off" or not (report or "").strip():
         return report
+    v2 = config.decision_v2_mode()
+    if v2 == "active" and (pricing is not None or count_explore):
+        return _finalize_v2(report, home, away, league, pricing, modes=modes,
+                            writer_model=writer_model)
     if mode == "shadow":
         _start_typesafe_shadow(
             typesafe_decisions.log_selection_shadow, report, home, away, league,
@@ -64,10 +137,33 @@ def finalize_decision(report: str, home: str = "", away: str = "",
             return report
         if selection.tier == "explore" and count_explore:
             _count_explore()
+        if v2 == "observe" and pricing is not None:
+            selection = _observe(selection, report, pricing, tuple(modes or ()))
         return typesafe_decisions.apply_selection(report, selection)
     except Exception as exc:
         log.warning("生成时选定失败（%s），保留原报告", type(exc).__name__)
         return report
+
+
+def _finalize_v2(report: str, home: str, away: str, league: str, pricing: PricingBundle | None, *,
+                 modes: tuple[str, ...], writer_model: str) -> str:
+    """active：新版程序池定稿，只定稿一次。表格对不上 → 明确 PASS（table_mismatch）。
+    探索只记录在 pricing_v2，不占当日额度、不下真实注。"""
+    if pricing is None:
+        return typesafe_decisions.pricing_failed_pass(report, writer_model)
+    try:
+        selection = typesafe_decisions.select_v2(
+            report, pricing.table, home, away, league, directions=pricing.directions,
+            min_confidence=config.TYPESAFE_DECISION_MIN_CONFIDENCE, modes=tuple(modes or ()),
+            writer_model=writer_model)
+        selection = _replace(selection, pricing_v2={
+            **selection.pricing_v2,
+            "observation": {**selection.pricing_v2["observation"], "heat": pricing.heat}})
+        typesafe_decisions.log_selection(report, selection)
+        return typesafe_decisions.apply_selection_v2(report, selection, pricing.table)
+    except Exception as exc:
+        log.warning("新版定稿失败（%s），本场空仓", type(exc).__name__)
+        return typesafe_decisions.pricing_failed_pass(report, writer_model)
 
 
 FOCUS_MISSING_SECTION_9_NOTE = "\n\n> ⚠️ 模型未输出「### 9. 侧重专题」，本次侧重可能未被回应。"
@@ -75,7 +171,7 @@ FOCUS_MISSING_SECTION_9_NOTE = "\n\n> ⚠️ 模型未输出「### 9. 侧重专�
 
 def _finalize_with_focus(report: str, home: str, away: str, league: str,
                          extra_instruction: str = "", *, count_explore: bool = True,
-                         writer_model: str = "") -> str:
+                         writer_model: str = "", pricing: PricingBundle | None = None) -> str:
     """finalize_decision + 侧重标记：按侧重模式定稿，在「## 赛事：」行后标注本场侧重；
     有侧重但模型漏写第 9 节时在末尾提示。无侧重时与 finalize_decision 完全一致。
     count_explore=False 透传给 finalize_decision（复盘盲推不占探索注额度）；
@@ -88,6 +184,8 @@ def _finalize_with_focus(report: str, home: str, away: str, league: str,
         kwargs["count_explore"] = False
     if writer_model:
         kwargs["writer_model"] = writer_model
+    if pricing is not None:
+        kwargs["pricing"] = pricing
     report = finalize_decision(report, home, away, league, **kwargs)
     report = focus.stamp(report, focus_obj)
     if not focus_obj.empty and not focus.has_section_9(report):
@@ -514,10 +612,16 @@ def shadow_lean_instruction() -> str:
     return SHADOW_LEAN_INSTRUCTION if config.SHADOW_LEAN_MODE == "on" else ""
 
 
+V2_PRICING_RULE = (
+    "第 8 节候选表的 p_最终 与 edge 已由程序计算（市场基线与独立基本面模型按固定权重只融合一次），"
+    "照抄，不得另行平移或重算；不得自增候选行；未经验证不得提升信号强度。")
+
+
 def _analyze_prompts(csv_text: str, fundamentals: str,
                      home: str, away: str, league: str,
                      extra_instruction: str = "",
-                     input_metrics: dict | None = None) -> tuple[str, str]:
+                     input_metrics: dict | None = None,
+                     pricing: PricingBundle | None = None) -> tuple[str, str]:
     """构造精算的 (system, user) prompt，供阻塞版与流式版共用。
 
     extra_instruction: 用户自定义侧重（focus.encode 编码的模式 + 自由文字）。
@@ -558,12 +662,19 @@ def _analyze_prompts(csv_text: str, fundamentals: str,
     # 侧重不进 system：带/不带侧重的 system 完全相同，可命中同一份输入缓存；
     # 侧重任务段放在 user 最末尾（见 focus_task_block），避免被十几万字规则和数据淹没。
     st = goals_model.states_from_csv(csv_text)
+    cands = candidates_block(csv_text, league, home, away)
+    if pricing is not None and config.decision_v2_mode() == "active":
+        # 出稿与审计用同一份新版定价：进球段直接取候选表的 λ，候选表换成程序表
+        from . import candidates
+        system = system.replace("过渡期第 8 节 p_最终 = p_市场，不做校准平移。", V2_PRICING_RULE)
+        st = pricing.table.goals_state or st
+        cands = candidates.format_table_v2(pricing.table) + "\n\n"
     user = (
         f"## 比赛：{home} vs {away}\n## 联赛：{league}\n\n"
         f"### 盘口快照（CSV）\n{csv_text}\n\n"
         f"{goals_model.format_states_block(st)}\n"
         f"{market_hypotheses_block(csv_text, league)}"
-        f"{candidates_block(csv_text, league, home, away)}"
+        f"{cands}"
         f"### 基本面\n{fundamentals}\n"
         f"{fund_quality_instruction(fundamentals)}"
     )
@@ -648,21 +759,25 @@ def focus_task_block(focus_obj: "focus.Focus") -> str:
 def analyze(csv_text: str, fundamentals: str,
             home: str, away: str, league: str,
             extra_instruction: str = "", effort: str = "",
-            visitor: bool = False, *, count_explore: bool = True) -> str:
-    """调 LLM 跑精算 SOP，返回报告文本；失败返回错误说明串。visitor 透传角色。"""
+            visitor: bool = False, *, count_explore: bool = True,
+            pricing_input=None) -> str:
+    """调 LLM 跑精算 SOP，返回报告文本；失败返回错误说明串。visitor 透传角色。
+    pricing_input：DECISION_V2_MODE 生效时由调用方给出（off 模式不传）。"""
     if not available():
         return "未配置 LLM_ROUTE_ENDPOINTS，无法分析。请在 .env 配置。"
+    pricing = _pricing_for_call(csv_text, league, home, away, pricing_input)
     input_metrics: dict[str, int | str] = {}
     system, user = _analyze_prompts(
         csv_text, fundamentals, home, away, league, extra_instruction,
-        input_metrics)
+        input_metrics, **({"pricing": pricing} if pricing is not None else {}))
     report = _call_llm(system, user, effort, tier="heavy", visitor=visitor,
                        input_metrics=input_metrics)
     if report and not report.startswith(_LLM_ERR_PREFIXES):
         report, _ = apply_fund_quality(report, fundamentals)   # 定稿前锁定质量分
         report = _finalize_with_focus(report, home, away, league,
                                       extra_instruction, count_explore=count_explore,
-                                      writer_model=str(input_metrics.get("actual_model", "")))
+                                      writer_model=str(input_metrics.get("actual_model", "")),
+                                      **({"pricing": pricing} if pricing is not None else {}))
         has_h2h, has_form = fund_has(fundamentals)
         mf = rules_manifest(
             league_name=league, has_h2h=has_h2h, has_form=has_form)
@@ -1441,7 +1556,8 @@ _TOTAL_STAGES = 8
 def analyze_stream(csv_text: str, fundamentals: str,
                    home: str, away: str, league: str,
                    extra_instruction: str = "", effort: str = "",
-                   visitor: bool = False, *, count_explore: bool = True):
+                   visitor: bool = False, *, count_explore: bool = True,
+                   pricing_input=None):
     """流式精算。yield 进度/结果事件，供 bot 实时播报：
       ('warning', 预警串)   —— 预计输入超过 warn-only 阈值，请求仍继续
       ('stage', n, 阶段名)  —— 模型开始写第 n 段（n=1..7）
@@ -1456,10 +1572,11 @@ def analyze_stream(csv_text: str, fundamentals: str,
     if not available():
         yield ("error", "未配置 LLM_ROUTE_ENDPOINTS，无法分析。请在 .env 配置。")
         return
+    pricing = _pricing_for_call(csv_text, league, home, away, pricing_input)
     input_metrics: dict[str, int | str] = {}
     system, user = _analyze_prompts(
         csv_text, fundamentals, home, away, league, extra_instruction,
-        input_metrics)
+        input_metrics, **({"pricing": pricing} if pricing is not None else {}))
     # 匹配行首的 "### 3." / "###3." 等主段标题，捕获段号
     head_re = re.compile(r"(?m)^#{2,3}\s*(\d+)\s*[\.、]")
     seen: set[int] = set()
@@ -1487,7 +1604,8 @@ def analyze_stream(csv_text: str, fundamentals: str,
             report = _finalize_with_focus(
                 payload, home, away, league, extra_instruction,
                 count_explore=count_explore,
-                writer_model=str(input_metrics.get("actual_model", "")))
+                writer_model=str(input_metrics.get("actual_model", "")),
+                **({"pricing": pricing} if pricing is not None else {}))
             yield ("done", report + "\n\n" + format_rules_manifest(mf))
         elif kind == "error":
             yield ("error", payload)

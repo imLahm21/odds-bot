@@ -11,7 +11,8 @@
   · 从大小球盘口去抽水反推**全场期望总进球** λ_total
   · 从亚盘让球线把 λ_total 拆成主客两队期望 λ_home / λ_away
   · 假设两队进球各自服从泊松，联合分布 P(i,j) = Pois(i;λ_h) × Pois(j;λ_a) × τ(i,j)
-  · τ 为 Dixon-Coles 低分修正：纯泊松低估 0:0/1:0/0:1、高估 1:1
+  · τ 为 Dixon-Coles 低分修正，只作用于 0:0/0:1/1:0/1:1；rho<0 时提升 0:0 与 1:1、
+    压低 0:1 与 1:0（τ(0,0)=1−λhλaρ，τ(0,1)=1+λhρ，τ(1,0)=1+λaρ，τ(1,1)=1−ρ）
 
 ⚠️ 模型局限（用前必读）：
   · 泊松假设「进球独立、强度恒定」，真实足球并非如此（红牌、战术变化、比赛状态）。
@@ -22,11 +23,29 @@
 """
 
 import math
+from dataclasses import dataclass
 
-# Dixon-Coles 低分修正强度。负值=提升 0:0/1:0/0:1、压低 1:1（纯泊松的已知偏差）。
+# Dixon-Coles 低分修正强度。负值 = 提升 0:0 与 1:1、压低 0:1 与 1:0（见 _dc_tau）。
 DC_RHO = -0.05
-# 比分枚举上界：单队进球数算到 MAX_GOALS，尾部概率极小可忽略（8 球时 <1e-5）
+# 比分枚举上界（旧口径）：单队进球数算到 MAX_GOALS 后归一。λ 较高时尾部并不可忽略
+# （λ=2.865 时超过 8 球约 0.28%），新口径用 goals_cutoff 按尾部概率自适应，至少仍为 8。
 MAX_GOALS = 8
+TAIL_EPS = 1e-8
+
+
+@dataclass(frozen=True, slots=True)
+class FitOptions:
+    """泊松计算口径开关（docs/投注决策分层改造计划.md 5.1~5.3，每次只改一项做对照）。
+    strict_ou：整数/四分之一大小球线只用单调的相邻半线市场价，非单调标 non_monotone 不裁剪；
+    effective_fit：λ 拟合用 W/D（四分之一盘半赢/半输各扣一半本金）；
+    tail：比分枚举的尾部阈值（None = 旧的固定 MAX_GOALS）。"""
+    strict_ou: bool = False
+    effective_fit: bool = False
+    tail: float | None = None
+
+
+LEGACY_FIT = FitOptions()
+V2_FIT = FitOptions(strict_ou=True, effective_fit=True, tail=TAIL_EPS)
 
 
 def _pois(k: int, lam: float) -> float:
@@ -49,14 +68,54 @@ def _dc_tau(i: int, j: int, lam_h: float, lam_a: float, rho: float) -> float:
     return 1.0
 
 
+def _marginal(lam: float, n: int) -> list[float]:
+    """Pois(0..n; λ)，递推一次，不在每格重算阶乘。"""
+    if lam <= 0:
+        return [1.0] + [0.0] * n
+    out = [math.exp(-lam)]
+    for k in range(1, n + 1):
+        out.append(out[-1] * lam / k)
+    return out
+
+
+def goals_cutoff(lam_home: float, lam_away: float, tail: float = TAIL_EPS,
+                 floor: int = MAX_GOALS) -> int:
+    """两队各自尾和 P(X > n) < tail 所需的最小 n，取两者较大值，至少 floor。"""
+    def need(lam: float) -> int:
+        if lam <= 0:
+            return 0
+        p = cdf = math.exp(-lam)
+        k = 0
+        while 1.0 - cdf >= tail and k < 200:
+            k += 1
+            p *= lam / k
+            cdf += p
+        return k
+    return max(floor, need(lam_home), need(lam_away))
+
+
 def score_matrix(lam_home: float, lam_away: float,
-                 rho: float = DC_RHO) -> dict[tuple[int, int], float]:
-    """比分联合概率 {(主进球, 客进球): 概率}，已归一。"""
+                 rho: float = DC_RHO, *, max_goals: int | None = None,
+                 tail: float | None = None) -> dict[tuple[int, int], float]:
+    """比分联合概率 {(主进球, 客进球): 概率}，已归一。
+
+    默认沿用旧口径（各算到 MAX_GOALS）；max_goals 指定固定上限；tail 给出时按
+    goals_cutoff 自适应上限（新口径）。新口径下 DC 修正因子出现非正值时该输入不可用，
+    抛 ValueError，不靠删掉格子掩盖。"""
+    if tail is not None:
+        n = goals_cutoff(lam_home, lam_away, tail)
+        for i, j in ((0, 0), (0, 1), (1, 0), (1, 1)):
+            if _dc_tau(i, j, lam_home, lam_away, rho) <= 0:
+                raise ValueError("dc_tau_nonpositive")
+    else:
+        n = MAX_GOALS if max_goals is None else max_goals
+    ph, pa = _marginal(lam_home, n), _marginal(lam_away, n)
     m: dict[tuple[int, int], float] = {}
-    for i in range(MAX_GOALS + 1):
-        for j in range(MAX_GOALS + 1):
-            p = _pois(i, lam_home) * _pois(j, lam_away) * _dc_tau(
-                i, j, lam_home, lam_away, rho)
+    for i in range(n + 1):
+        for j in range(n + 1):
+            p = ph[i] * pa[j]
+            if i <= 1 and j <= 1:
+                p *= _dc_tau(i, j, lam_home, lam_away, rho)
             if p > 0:
                 m[(i, j)] = p
     tot = sum(m.values())
@@ -86,7 +145,7 @@ def split_lambdas(total_goals: float, handicap: float) -> tuple[float, float]:
 
 
 def split_lambdas_from_1x2(total_goals: float, p_home: float, p_draw: float,
-                           p_away: float, rho: float = DC_RHO,
+                           p_away: float, rho: float = DC_RHO, *, tail: float | None = None,
                            ) -> tuple[float, float, float]:
     """按**去抽水胜平负**反标定 λ 拆分（首选方法）。
 
@@ -107,7 +166,7 @@ def split_lambdas_from_1x2(total_goals: float, p_home: float, p_draw: float,
         lam_a = total_goals - lam_h
         if lam_a <= 0.01:
             return 9.9
-        o = outcome_probs(score_matrix(lam_h, lam_a, rho))
+        o = outcome_probs(score_matrix(lam_h, lam_a, rho, tail=tail))
         return (abs(o["home"] - ph) + abs(o["draw"] - pd)
                 + abs(o["away"] - pa))
 
@@ -219,6 +278,55 @@ def ou_states_from_market(ou_rows: list[tuple[float, float, float]],
             "half_lose": 0.0, "lose": 1.0 - p}
 
 
+def ou_market_states(ou_rows: list[tuple[float, float, float]],
+                     line: float) -> tuple[dict[str, float] | None, str]:
+    """新口径的市场大小球状态：半球线直接用同线价；整数线由相邻半线还原；四分之一线由两条
+    相邻线组合。所需相邻半线 P(>低线) < P(>高线) 时返回 (None, "non_monotone")，不把负走盘
+    裁成 0 后继续用；缺相邻线返回 (None, "missing_line")，由调用方改用矩阵并注明原因。"""
+    mkt = {}
+    for ln, over, under in ou_rows:
+        p_over, _ = _devig_two(over, under)
+        if 0.0 < p_over < 1.0:
+            mkt[round(ln, 2)] = p_over
+
+    def need(points: list[float]) -> str:
+        values = [mkt.get(round(x, 2)) for x in points]
+        if any(v is None for v in values):
+            return "missing_line"
+        return "ok" if all(a >= b - 1e-12 for a, b in zip(values, values[1:])) else "non_monotone"
+
+    quarter = abs(line * 4) % 2 == 1
+    if quarter:
+        lo, hi = line - 0.25, line + 0.25
+        halves = sorted({x for x in (lo, hi) if abs(x * 2) % 2 == 1}
+                        | {x + d for x in (lo, hi) if abs(x - round(x)) < 1e-9 for d in (-0.5, 0.5)})
+    elif abs(line - round(line)) < 1e-9:
+        halves = [line - 0.5, line + 0.5]
+    else:
+        halves = [line]
+    status = need(halves)
+    if status != "ok":
+        return None, status
+    return ou_states_from_market(ou_rows, line), "ok"
+
+
+def ou_gaps(matrix: dict, ou_rows: list[tuple[float, float, float]]) -> dict | None:
+    """模型与市场的大小球偏差：每条线用矩阵状态的 W/D 对照该线去抽水大球价（不再拿市场状态
+    与市场自身比较）。返回最大偏差及其线、模型值与市场值。"""
+    best = None
+    for line, over, under in ou_rows:
+        p_mkt, _ = _devig_two(over, under)
+        if p_mkt <= 0:
+            continue
+        p_mod = pricing_terms(ou_states(matrix, line)).p_eff
+        if p_mod is None:
+            continue
+        gap = abs(p_mod - p_mkt)
+        if best is None or gap > best["gap"]:
+            best = {"gap": gap, "line": line, "model": p_mod, "market": p_mkt}
+    return best
+
+
 def ou_states(matrix: dict, line: float) -> dict[str, float]:
     """大小球某条线的状态概率（**大球视角**）。整数线（2.0/3.0）有走盘。"""
     out = {k: 0.0 for k in
@@ -284,6 +392,77 @@ def edge_from_states(states: dict[str, float], odds: float) -> float:
             - states.get("lose", 0.0) * 1.0)
 
 
+# ─── 五态定价契约（docs/投注决策分层改造计划.md 3.2）────────────────────────────
+STATES = ("win", "half_win", "push", "half_lose", "lose")
+MIRROR = {"win": "lose", "half_win": "half_lose", "push": "push",
+          "half_lose": "half_win", "lose": "win"}
+
+
+def complete_states(states: dict[str, float]) -> dict[str, float]:
+    """稀疏五态补全为五个键（进入定价对象时补一次）。"""
+    return {k: float(states.get(k, 0.0)) for k in STATES}
+
+
+def binary_states(p: float) -> dict[str, float]:
+    """二元玩法：win=p、lose=1−p，其余三态为 0。"""
+    return {"win": p, "half_win": 0.0, "push": 0.0, "half_lose": 0.0, "lose": 1.0 - p}
+
+
+def mirror_states(states: dict[str, float]) -> dict[str, float]:
+    """对侧视角（主 −1 ↔ 客 +1、大 ↔ 小）。"""
+    return {MIRROR[k]: v for k, v in complete_states(states).items()}
+
+
+@dataclass(frozen=True, slots=True)
+class PricingTerms:
+    """W = 全赢 + ½半赢；L = 全输 + ½半输；D = W + L（扣掉走盘的有效本金）；
+    p_eff = W/D；fair_odds = D/W；edge(O) = W(O−1) − L = D(p_eff·O − 1)。
+    D=0（全走盘）无有效价格；W=0 时没有有限破本价，均为 None。
+    D<1 时不能用 p_eff·O − 1 直接当单位收益。"""
+
+    W: float
+    L: float
+    D: float
+    p_eff: float | None
+    fair_odds: float | None
+
+    def edge(self, odds: float) -> float:
+        return self.W * (odds - 1.0) - self.L
+
+    def price_room(self, odds: float) -> float | None:
+        """参考赔率可下调的相对幅度：1 − 破本价 / 参考价。"""
+        return None if self.fair_odds is None else 1.0 - self.fair_odds / odds
+
+
+def pool_distribution(base: dict[str, float], fund: dict[str, float],
+                      weight: float) -> dict[str, float] | None:
+    """同一组互斥结果的几何加权融合（计划 8.1）：r_i = base_i^(1−w) · fund_i^w，再归一。
+
+    w=0 原样返回 base。两边同为 0 的结构性状态保留 0；一边有概率、另一边为 0 时返回 None
+    （support_mismatch：调用方保留基线，不靠加任意小数制造可融合结果）。二元场景等价于加权
+    log-odds；三路保持互斥归一。"""
+    if weight <= 0:
+        return dict(base)
+    raw = {}
+    for k, b in base.items():
+        f = fund.get(k, 0.0)
+        if b <= 0 and f <= 0:
+            raw[k] = 0.0
+        elif b <= 0 or f <= 0:
+            return None
+        else:
+            raw[k] = b ** (1.0 - weight) * f ** weight
+    total = sum(raw.values())
+    return {k: v / total for k, v in raw.items()} if total > 0 else None
+
+
+def pricing_terms(states: dict[str, float]) -> PricingTerms:
+    s = complete_states(states)
+    w, l = s["win"] + 0.5 * s["half_win"], s["lose"] + 0.5 * s["half_lose"]
+    d = w + l
+    return PricingTerms(w, l, d, w / d if d > 0 else None, d / w if w > 0 else None)
+
+
 # ─── CSV → 状态分布：供 /analyze 注入 prompt ─────────────────────────────────
 def _devig_two(a: float, b: float) -> tuple[float, float]:
     """两出口按隐含概率比例去抽水。"""
@@ -295,7 +474,8 @@ def _devig_two(a: float, b: float) -> tuple[float, float]:
 
 
 def implied_total_goals(ou_rows: list[tuple[float, float, float]],
-                        rho: float = DC_RHO) -> float | None:
+                        rho: float = DC_RHO, *, effective: bool = False,
+                        tail: float | None = None) -> float | None:
     """从大小球各线反推期望总进球 λ_total。
 
     ou_rows: [(盘口线, 大球赔率, 小球赔率), ...]（同一节点、多庄可先取均值）
@@ -307,6 +487,9 @@ def implied_total_goals(ou_rows: list[tuple[float, float, float]],
 
     另：拟合用的 P(>line) 与最终状态求值**同口径**（都走 DC 修正矩阵），
     避免「拟合用纯泊松、求值用 DC」造成的系统性错位。
+
+    effective=True（新口径）：模型侧取 W/D——四分之一盘半赢/半输各有一半本金走盘，分母
+    还要扣掉它们的一半；旧口径分母只扣走盘（例：全赢 .40、半赢 .20、全输 .40 → 旧 .50，新 .5556）。
     """
     obs = []
     for line, over, under in ou_rows:
@@ -319,14 +502,18 @@ def implied_total_goals(ou_rows: list[tuple[float, float, float]],
 
     def total_err(lam: float) -> float:
         # 与求值同口径：用 DC 矩阵。λ 未拆分时按均势对半拆（总进球分布对拆分不敏感）
-        m = score_matrix(lam / 2, lam / 2, rho)
+        m = score_matrix(lam / 2, lam / 2, rho, tail=tail)
         err = 0.0
         for line, p_mkt in obs:
             s = ou_states(m, line)
-            p_mod = s["win"] + 0.5 * s.get("half_win", 0.0)
-            denom = 1.0 - s.get("push", 0.0)
-            if denom > 0.01:
-                p_mod /= denom                   # 排除走盘，与市场两出口同口径
+            if effective:
+                p_mod = pricing_terms(s).p_eff
+                p_mod = 0.0 if p_mod is None else p_mod
+            else:
+                p_mod = s["win"] + 0.5 * s.get("half_win", 0.0)
+                denom = 1.0 - s.get("push", 0.0)
+                if denom > 0.01:
+                    p_mod /= denom               # 排除走盘，与市场两出口同口径
             err += abs(p_mod - p_mkt)
         return err
 
@@ -461,9 +648,12 @@ def format_states_block(st: dict | None) -> str:
         f"- 模型双进 Yes {st['outcome']['btts_yes']:.1%}",
     ]
     ou_gap = st.get("ou_gap")
+    detail = st.get("ou_gap_detail")
     if ou_gap is not None:
+        where = (f"（{detail['line']:g} 球线：模型大球 {detail['model']:.1%}，市场 {detail['market']:.1%}）"
+                 if detail else "")
         lines.append(
-            f"- 大小球一致性：模型 vs 市场最大偏差 {ou_gap * 100:.1f} 个百分点"
+            f"- 大小球一致性：模型 vs 市场最大偏差 {ou_gap * 100:.1f} 个百分点{where}"
             + ("（已对齐）" if ou_gap <= 0.03 else
                ("（尚可）" if ou_gap <= 0.10 else
                 "，⚠️ **大小球方向请以 p_市场 为准**"

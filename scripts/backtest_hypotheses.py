@@ -125,8 +125,11 @@ def fetch_scores(paths, table: str = "fixtures") -> int:
         for m in (data or {}).get("response", []):
             fx = m.get("fixture") or {}
             goals = m.get("goals") or {}
+            fulltime = (m.get("score") or {}).get("fulltime") or {}
+            # home/away 是最终进球（含加时）；ft_* 是 90 分钟常规时间比分，结算以它为准
             rows.append({"id": fx.get("id"), "status": (fx.get("status") or {}).get("short"),
-                         "home": goals.get("home"), "away": goals.get("away")})
+                         "home": goals.get("home"), "away": goals.get("away"),
+                         "ft_home": fulltime.get("home"), "ft_away": fulltime.get("away")})
         (SCORES / f"{day}.json").write_text(json.dumps(rows), encoding="utf-8")
         print(day, len(rows))
         time.sleep(0.3)
@@ -137,12 +140,46 @@ def cmd_scores(args) -> None:
     fetch_scores(args.db or default_sources())
 
 
-def load_scores() -> dict[int, tuple[int, int]]:
+VOID_STATUSES = ("CANC", "PST", "ABD", "AWD", "WO")
+
+
+def load_score_records(scores_dir: Path | None = None) -> dict[int, dict]:
+    """比分缓存原始记录 {fixture_id: {status, home, away, ft_home?, ft_away?, date}}。"""
     out = {}
-    for f in SCORES.glob("*.json"):
+    for f in sorted((scores_dir or SCORES).glob("*.json")):
         for r in json.loads(f.read_text(encoding="utf-8")):
-            if r.get("status") in ("FT", "AET", "PEN") and r.get("home") is not None and r.get("away") is not None:
-                out[int(r["id"])] = (int(r["home"]), int(r["away"]))
+            if r.get("id") is not None:
+                out[int(r["id"])] = {**r, "date": f.stem}
+    return out
+
+
+def regular_score(rec: dict | None) -> tuple[tuple[int, int] | None, str]:
+    """常规时间（90 分钟）比分与原因码。FT 直接用；AET/PEN 只有明确 fulltime 才纳入；
+    取消/延期/中止/判负与无比分都不结算（不当输）。"""
+    if not rec:
+        return None, "no_score"
+    status = rec.get("status")
+    ft = (rec.get("ft_home"), rec.get("ft_away"))
+    if status in VOID_STATUSES:
+        return None, "void"
+    if status == "FT":
+        pair = ft if None not in ft else (rec.get("home"), rec.get("away"))
+        return (None, "no_score") if None in pair else ((int(pair[0]), int(pair[1])), "ok")
+    if status in ("AET", "PEN"):
+        return (None, "extra_time_without_fulltime") if None in ft else ((int(ft[0]), int(ft[1])), "ok")
+    return None, "not_final"
+
+
+def load_scores(regular_time: bool = False, scores_dir: Path | None = None) -> dict[int, tuple[int, int]]:
+    """regular_time=False：旧基线口径（AET/PEN 用最终进球）；True：常规时间口径（新回测）。"""
+    out = {}
+    for fid, r in load_score_records(scores_dir).items():
+        if regular_time:
+            score, _reason = regular_score(r)
+            if score is not None:
+                out[fid] = score
+        elif r.get("status") in ("FT", "AET", "PEN") and r.get("home") is not None and r.get("away") is not None:
+            out[fid] = (int(r["home"]), int(r["away"]))
     return out
 
 

@@ -511,6 +511,8 @@ TYPESAFE_DECISION_MODE=off
 # 置信度阈值不提供默认值；active 未配置经评测阈值时启动会降级为 shadow。
 # TYPESAFE_LESSON_MIN_CONFIDENCE=
 # TYPESAFE_DECISION_MIN_CONFIDENCE=
+# 投注决策分层（需 TYPESAFE_DECISION_MODE=active）：off / observe / active
+DECISION_V2_MODE=off
 
 # 可选：把精算报告一键发布到 Ghost 博客（/publish）
 # GHOST_ADMIN_API_KEY=id:secret     # Ghost 后台 Integrations 里生成
@@ -538,6 +540,13 @@ Telegram、Ghost 和微信发布流程会自动隐藏该列；被排除的候选
 - `active`：代码筛出 eligible 且 edge>0 的候选（价值注），Jev 在其中 + PASS 里选；无正 edge 时，若有 eligible 候选 edge ≥ `EXPLORE_MIN_EDGE`（默认 −3%）则下**探索注**（固定平注 `EXPLORE_STAKE`，默认 $1，每日 ≤ `EXPLORE_DAILY_MAX` 注，不可串关），否则 pass；数据质量 < 40 一律 pass。
   Jev 失败或置信度低于阈值时，若原报告已明确判 PASS 则保留 PASS，否则退回 edge 最高项，报告注明「Jev 未参与」。注额由代码按 SOP 7.5 重算（k = 信号强度基础 k × 数据质量系数；假设登记表没有「已验证」假设时信号强度上限为「弱」），
   模型原选择改名为「模型初选」保留，第 8 节写入 `decision_final` 注释供 `/parlay` 读取（TG/发布出口会剥掉）。
+
+`DECISION_V2_MODE`（默认 `off`，仅在 `TYPESAFE_DECISION_MODE=active` 时生效）接入 `docs/投注决策分层改造计划.md`
+的分层定价：逐线真实取价庄、代码生成的主客队进球行、五态定价、不读赔率的基本面模型、报价敏感度与五态凯利。
+- `observe`：提示词与第 7、8 节原样，旧策略定稿不变，只在 `decision_final` 附 `pricing_v2` 观察记录（不多调 Jev、不占探索额度）。
+- `active`：出稿模型照抄程序候选表，程序在规则 B 通过的候选 + PASS 中定稿（最多一次 Jev），探索只记录不下注，
+  正文候选表与程序表对不上时明确 PASS（`table_mismatch`）。`/status` 会显示是否实际生效。
+旧报告只读复算：`python -B -m scripts.audit_decisions baseline --root report/2026/12`。
 
 `SHADOW_LEAN_MODE`（默认 `on`）：要求报告第 7 节写「影子倾向」行。active 模式下代码把它解析后连同实际出稿模型
 写进 `decision_final` 的 `lean` / `writer_model` 键，喂给 Jev 与串关抽取前会先剥掉该行，不参与任何选择与注额；

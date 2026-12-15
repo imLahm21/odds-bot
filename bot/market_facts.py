@@ -20,6 +20,7 @@ import csv
 import io
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 
 from . import config
 
@@ -88,6 +89,25 @@ class Quote:
     home_water: float | None = None
     away_water: float | None = None
     snapshot: str = ""
+    source_updated: str | None = None    # 上游报价更新时间；旧数据未采集时为 None，不用抓取时间冒充
+
+
+_CST = timezone(timedelta(hours=8))
+
+
+def to_utc(stamp: str | None) -> datetime | None:
+    """抓取 / 上游时间 → 带时区 UTC。CSV 是东八区「YYYY-MM-DD HH:MM（节点）」，库里是 ISO UTC。"""
+    if not stamp:
+        return None
+    text = re.sub(r"（[^）]*）", "", stamp).strip()
+    try:
+        if "T" in text:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        return (datetime.strptime(text[:16], "%Y-%m-%d %H:%M")
+                .replace(tzinfo=_CST).astimezone(timezone.utc))
+    except ValueError:
+        return None
 
 
 def _num(value) -> float | None:
@@ -115,26 +135,50 @@ def rows_from_csv(csv_text: str) -> list[Quote]:
             away_odds=_num(r.get("客胜赔率")), kelly_home=_num(r.get("凯利(主胜)")),
             kelly_draw=_num(r.get("凯利(平局)")), kelly_away=_num(r.get("凯利(客胜)")),
             handicap=_num(r.get("让球")), home_water=_num(r.get("主队水位")),
-            away_water=_num(r.get("客队水位")), snapshot=snap))
+            away_water=_num(r.get("客队水位")), snapshot=snap,
+            source_updated=_upstream(r.get("数据更新(CST)"))))
     return out
 
 
-def rows_from_db(conn, fixture_id: int, table: str = "odds_history") -> list[Quote]:
-    """线上库 / 导出精简库 → Quote 列表（每节点 × 庄 × 市场 × 线取最后一行）。"""
+def _upstream(value: str | None) -> str | None:
+    text = (value or "").strip()
+    return None if not text or "未提供" in text else text
+
+
+def utc_stamp(value: str | datetime | None) -> str | None:
+    """任意时间 → 库内快照同口径的 `YYYY-MM-DDTHH:MM:SSZ`（字符串可直接比较）。"""
+    dt = value if isinstance(value, datetime) else to_utc(value)
+    return None if dt is None else dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def rows_from_db(conn, fixture_id: int, table: str = "odds_history", *,
+                 asof: str | None = None, before: str | None = None) -> list[Quote]:
+    """线上库 / 导出精简库 → Quote 列表（每节点 × 庄 × 市场 × 线取最后一行）。
+    asof：只用抓取时间 ≤ asof 的行；before：只用严格早于该时刻（开球）的行。
+    截止条件放在 ROW_NUMBER 之前，不能先选全时段最后一条再过滤。"""
     if not re.fullmatch(r"[A-Za-z_]+", table):
         raise ValueError("非法表名")
     from .db import ah_handicap_sql           # 修复前的亚盘行让球符号相反，读时翻回
     hc = ah_handicap_sql()
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    upstream = "source_updated_utc" if "source_updated_utc" in columns else "NULL"
+    where, params = "fixture_id=?", [fixture_id]
+    if asof:
+        where += " AND julianday(snapshot_utc) <= julianday(?)"
+        params.append(utc_stamp(asof))
+    if before:
+        where += " AND julianday(snapshot_utc) < julianday(?)"
+        params.append(utc_stamp(before))
     cur = conn.execute(
         "SELECT node_label, bookmaker, market, home_odds, draw_odds, away_odds, "
-        "kelly_home, kelly_draw, kelly_away, hc, home_water, away_water, snapshot_utc "
-        f"FROM (SELECT *, {hc} AS hc, ROW_NUMBER() OVER (PARTITION BY node_label, bookmaker_id, "
-        f"market, {hc} ORDER BY snapshot_utc DESC) AS rn FROM {table} WHERE fixture_id=?) "
-        "WHERE rn=1", (fixture_id,))
+        "kelly_home, kelly_draw, kelly_away, hc, home_water, away_water, snapshot_utc, up "
+        f"FROM (SELECT *, {hc} AS hc, {upstream} AS up, ROW_NUMBER() OVER (PARTITION BY node_label, "
+        f"bookmaker_id, market, {hc} ORDER BY julianday(snapshot_utc) DESC) AS rn FROM {table} WHERE {where}) "
+        "WHERE rn=1", params)
     return [Quote(node=r[0] or "", bookmaker=r[1] or "", market=r[2], home_odds=r[3],
                   draw_odds=r[4], away_odds=r[5], kelly_home=r[6], kelly_draw=r[7],
                   kelly_away=r[8], handicap=r[9], home_water=r[10], away_water=r[11],
-                  snapshot=r[12] or "")
+                  snapshot=r[12] or "", source_updated=r[13] or None)
             for r in cur.fetchall() if (r[0] or "") in NODE_HOURS]
 
 
@@ -220,13 +264,32 @@ def water_band(net: float | None) -> str | None:
     return "超高"
 
 
-def pick_bookmaker(league_name: str, available: set[str]) -> str | None:
+def bookmaker_order(league_name: str) -> tuple[list[str], list[str]]:
+    """(本联赛首要 + 备选庄, 全局备选庄)；联赛不在表内时前者为空。"""
     lg = (league_name or "").lower()
-    order = FALLBACK_BOOKMAKERS
     for keys, books in PRIMARY_BOOKMAKERS:
         if any(k in lg for k in keys):
-            order = books + [b for b in FALLBACK_BOOKMAKERS if b not in books]
-            break
+            return list(books), [b for b in FALLBACK_BOOKMAKERS if b not in books]
+    return [], list(FALLBACK_BOOKMAKERS)
+
+
+def bookmaker_role(league_name: str, book: str) -> str:
+    """取价公司在本联赛顺序里的位置：primary / league_backup / global_backup / other。"""
+    league_books, global_books = bookmaker_order(league_name)
+    first = (league_books or global_books)[0].lower()
+    low = (book or "").lower()
+    if low == first:
+        return "primary"
+    if low in {b.lower() for b in league_books}:
+        return "league_backup"
+    if low in {b.lower() for b in global_books}:
+        return "global_backup"
+    return "other"
+
+
+def pick_bookmaker(league_name: str, available: set[str]) -> str | None:
+    league_books, global_books = bookmaker_order(league_name)
+    order = league_books + global_books
     lowered = {b.lower(): b for b in available}
     for book in order:
         if book.lower() in lowered:

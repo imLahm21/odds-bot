@@ -266,5 +266,38 @@ class TestMultiJev(unittest.TestCase):
         self.shadow.assert_not_called()
 
 
+class TestMultiJevDecisionV2(unittest.TestCase):
+    """全模型在 DECISION_V2_MODE=active 时：模块、合稿、审计与最后一次定稿共用同一份程序表。"""
+    _run = TestMultiJev._run
+
+    def setUp(self):
+        TestMultiJev.setUp(self)
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from test_typesafe_decisions import _v2_fixture
+        self.table, self.v2_report = _v2_fixture()
+        self.pricing = analyzer.PricingBundle(self.table, (), {})
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(config, "DECISION_V2_MODE", "active"))
+        stack.enter_context(patch.object(analyzer, "build_pricing", return_value=self.pricing))
+        self.request.return_value = (None, "timeout")
+
+    def test_active_full_model_uses_program_table_once(self):
+        from bot import candidates
+        report, _ = self._run(self.v2_report, pricing_input=candidates.PricingInput())
+        bundle = self.synthesize.call_args.args[0]
+        self.assertIs(bundle["pricing"], self.pricing)
+        self.assertIn("取价公司", bundle["candidates_block"])
+        self.assertEqual(multi_analyzer._candidate_mismatches(self.v2_report, bundle), [])
+        broken = self.v2_report.replace("胜平负 平局 |", "胜平负 和局 |", 1)
+        self.assertTrue(multi_analyzer._candidate_mismatches(broken, bundle))
+        self.finalize.assert_called_once()
+        self.assertIs(self.finalize.call_args.kwargs["pricing"], self.pricing)
+        final = decisions.read_final_decision(report)
+        self.assertEqual(final["play"], "胜平负 平局")
+        self.assertEqual(report.count("<!-- decision_final"), 1)
+        self.assertEqual(decisions.read_pricing_v2(report)["observation"]["strategy"], "v2_active")
+
+
 if __name__ == "__main__":
     unittest.main()
