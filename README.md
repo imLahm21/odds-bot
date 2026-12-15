@@ -170,24 +170,6 @@ When `TELEGRAM_BOT_TOKEN` is set, the daemon also runs a Telegram bot with inlin
 | `/llm` | LLM endpoint tests / failover / circuit-breaker parameters / three model tiers and full-model analysis & review settings **(admin)** |
 | `/hypstats` | Fetch missing scores and report hit rates of registered hypotheses since registration, with status suggestions (never writes the registry) **(admin)** |
 
-> **`/analyze` runs in two steps.** Step one reads the database and shows an odds-movement preview, then pulls
-> fundamentals (a lighter balanced-tier model writes a short fundamentals read first; the heavy tier is not used). The last
-> message carries two inline buttons: **🎯 预设精算** (preset) runs the standard SOP directly; **✍️ 自定义侧重**
-> (custom focus) first asks for a **reasoning effort**, then opens a focus keyboard where you can pick several
-> modes or add one line of text (injury news, a node you want examined, a scenario). The focus task goes at the
-> end of the input and the report gains a `### 9. 侧重专题` (focus topic) section after section 8; the preset
-> prompt and decision are not affected. The heavy model then runs (streamed, with live progress) and the report
-> is archived under `report/<year>/<month>/<date>/`.
-> **Four focus modes** (enforced by code; none changes the direction rules, and data quality below 40 still
-> means no bet):
-> 📊 over/under — injects the total-goals distribution and the final pick prefers over/under candidates;
-> 🎯 correct score — injects a score probability table and fair odds (no prices, so not a candidate and no edge);
-> 🔥 aggressive — value-bet Kelly fraction × `FOCUS_AGGRESSIVE_K_MULT` (default 2, capped at 1/2);
-> 🛡 conservative — value-bet Kelly fraction × `FOCUS_CONSERVATIVE_K_MULT` (default 0.5), and no exploration bet.
-> **`/review`** is fully independent of `/analyze`: the AI first forecasts from the odds movement without knowing
-> the score, then the real score is revealed for comparison. The report is archived as
-> `report/<year>/<month>/<date>/<home>_vs_<away>_review.md`.
-
 **Security and two-tier permissions**: the bot only answers chat IDs on the `.env` whitelist. Anyone else is
 told their own chat_id but cannot control the bot. With no whitelist configured, everyone is refused.
 
@@ -394,105 +376,49 @@ pip install -r requirements.txt
 ```bash
 cat > .env <<'EOF'
 APIFOOTBALL_KEY=your-api-football-key
-# Optional: enable the Telegram bot for remote control
+
+# Optional: Telegram bot (if ADMIN is empty, everyone in ALLOWED is an admin)
 TELEGRAM_BOT_TOKEN=token-from-@BotFather
 TELEGRAM_ALLOWED_CHAT_IDS=your_chat_id,visitor_chat_id
-# Optional: admins (can change league/bookmaker config, publish, run operations). If empty, everyone in ALLOWED is an admin.
 TELEGRAM_ADMIN_CHAT_IDS=your_chat_id
-# Optional: groups/channels to broadcast to after /publish, "label|chat_id" comma-separated (starting with -100)
-# TELEGRAM_BROADCAST_TARGETS=group|-1001111111,channel|-1002222222
 
-# LLM keys are configured by key group; comma-separated, format: group|key|base_url|label
-# A group may repeat several keys, which the bot rotates within the group; a key must never be in more than one group.
-LLM_ROUTE_ENDPOINTS=ik_gpt|<IK_GPT_KEY>|https://api.ikuncode.cc/v1|IK-GPT,ik_grok|<IK_GROK_KEY>|https://api.ikuncode.cc/v1|IK-Grok,ik_deepseek|<IK_DEEPSEEK_KEY>|https://api.ikuncode.cc/v1|IK-DeepSeek,ik_glm|<IK_GLM_KEY>|https://api.ikuncode.cc/v1|IK-GLM,ik_gemini|<IK_GEMINI_KEY>|https://api.ikuncode.cc/v1|IK-Gemini,ik_claude|<IK_CLAUDE_KEY>|https://api.ikuncode.ai/v1|IK-Claude,cpa_gpt|<CPA_GPT_KEY>|https://cpa.example.com:8443/v1|CPA-GPT,cpa_claude|<CPA_CLAUDE_KEY>|https://cpa.example.com:8443/v1|CPA-CLAUDE,cpa_gemini|<CPA_GEMINI_KEY>|https://cpa.example.com:8443/v1|CPA-GEMINI,op_gpt|<OP_GPT_KEY>|https://openrouter.ai/api/v1|OP-GPT,op_gemini|<OP_GEMINI_KEY>|https://openrouter.ai/api/v1|OP-Gemini,op_claude|<OP_CLAUDE_KEY>|https://openrouter.ai/api/v1|OP-Claude,op_grok|<OP_GROK_KEY>|https://openrouter.ai/api/v1|OP-Grok
-# Replace the CPA address with your own and use a different key for each of the three CPA groups; delete groups you do not use.
-# Each of the four OpenRouter groups uses its own key (scripts/set_openrouter_keys.ps1 writes them with hidden input).
-# Separate with ASCII commas; do not paste Markdown link []() syntax into .env.
-# Heavy-report output budget (reasoning tokens + visible answer). Default: 32000.
+# LLM key groups, comma-separated: group|key|base_url|label (a key belongs to one group only)
+LLM_ROUTE_ENDPOINTS=ik_gpt|<IK_GPT_KEY>|https://api.ikuncode.cc/v1|IK-GPT,cpa_gpt|<CPA_GPT_KEY>|https://cpa.example.com:8443/v1|CPA-GPT
+# Heavy-report output budget (default 32000)
 LLM_MAX_TOKENS=64000
-# Optional per-model overrides; models not listed keep using LLM_MAX_TOKENS.
-# LLM_MODEL_MAX_TOKENS=gpt-6.1-sol:128000,gpt-6.3-astra:128000,glm-5.3-flash:131072,claude-opus-5-5:128000,claude-sonnet-5-5:128000,claude-opus-5-5-high:128000,claude-sonnet-5-5-high:128000,gemini-4-argon-high:65536,gemini-3.8-flash-high:65536
-# Estimated input-token warning threshold; it only warns and logs, never truncates, compresses or blocks a request.
-LLM_INPUT_WARN_TOKENS=240000
-# Optional per-model warning thresholds.
-# LLM_MODEL_INPUT_WARN_TOKENS=gpt-6.1-sol:700000,gpt-6.3-astra:700000,glm-5.3-flash:700000,claude-opus-5-5:700000,claude-sonnet-5-5:700000,claude-opus-5-5-high:700000,claude-sonnet-5-5-high:700000,gemini-4-argon-high:700000,gemini-3.8-flash-high:700000
-# Optional: heavy/full-model concurrency per key group, and the cache warm-up stagger in seconds (0 disables).
-# LLM_GROUP_MAX_CONCURRENT=cpa_gpt:3,cpa_gemini:3,cpa_claude:2
-# LLM_CACHE_WARMUP_SECONDS=25
-# The legacy LLM_BASE_URL/LLM_API_KEY/LLM_ENDPOINTS no longer take part in routing at all (whether or not this new variable is set);
-# leaving them causes no error, but the /llm panel asks you to delete them so nobody thinks they still apply.
-# Admins send /llm to test by key group, toggle endpoints and tune circuit-breaker parameters live.
-# After saving, run first: ./venv/bin/python -m bot.llm_client
-# The static check never prints keys; issues must be empty and every group_counts entry you need must be at least 1.
-# Optional: TypeSafe/Jev is independent of LLM_ROUTE_ENDPOINTS; keep it off until evaluated and separately approved.
-# TYPESAFE_API_KEY=
-# TYPESAFE_BASE_URL=
-# TYPESAFE_MODEL=jev-1.13.0
-# TYPESAFE_HTTP_TIMEOUT_SECONDS=5
-# TYPESAFE_MAX_RETRIES=2
-# TYPESAFE_RETRY_BUDGET_SECONDS=12
-TYPESAFE_LESSON_MODE=off
+
+# Decision layers: keep off until evaluated (see below)
 TYPESAFE_DECISION_MODE=off
-# Confidence thresholds have no defaults; active without an evaluated threshold falls back to shadow at startup.
-# TYPESAFE_LESSON_MIN_CONFIDENCE=
-# TYPESAFE_DECISION_MIN_CONFIDENCE=
-# Layered betting decision (needs TYPESAFE_DECISION_MODE=active): off / observe / active
 DECISION_V2_MODE=off
 
-# Optional: publish reports to a Ghost blog with one tap (/publish)
-# GHOST_ADMIN_API_KEY=id:secret     # created under Integrations in the Ghost admin
+# Optional: /publish to a Ghost blog, /wxpublish to WeChat drafts
+# GHOST_ADMIN_API_KEY=id:secret
 # GHOST_ADMIN_API_URL=https://<your-ghost-blog>
-# GHOST_DEFAULT_VISIBILITY=paid     # public / members / paid (paywall: the section-7 conclusion is unlocked by paying)
-
-# Optional: /wxpublish rewrites a report as a compliant fundamentals article saved as a WeChat draft (add the server's public IP to the account's IP whitelist)
 # WECHAT_APPID=
 # WECHAT_APPSECRET=
-# WECHAT_DEFAULT_COVER=/path/to/cover.jpg   # drafts require a cover; this is the fallback
 EOF
 ```
 
-TypeSafe/Jev is an optional, separate decision service and not part of LLM routing. Both modes default to off, so no
-request is made and nothing is charged. Shadow only records a comparison; the existing LLM result still applies. Active
-requires an evaluated confidence threshold, otherwise it falls back to shadow at startup. Jev can only pick a candidate
-ID; it never produces odds, probabilities, edge or stake. Keep the API key on the server only, and do not enable active
-before offline evaluation and separate approval.
+After saving, run `./venv/bin/python -m bot.llm_client` to check the key groups (it never prints keys; `issues`
+should be empty). Other optional variables (per-model token budgets, concurrency limits, broadcast targets, TypeSafe
+timeouts and so on) are read in `bot/config.py`, each with a comment; leave them out to use the defaults.
 
-The candidate table's "资格" (eligibility) column is an internal filter field: `eligible` only means the row may take
-part in selection, not that it is recommended. Telegram, Ghost and WeChat output hide this column automatically; an
-excluded candidate keeps a Chinese "已排除" (excluded) note after its market. The original archive keeps the full
-eligibility and machine decision data, and Jev selection, stakes and parlay extraction read it unchanged; old reports
-are cleaned the same way when they are re-sent or published.
+**Decision layers** (optional; the first two default to `off`, so nothing is called or charged):
 
-`TYPESAFE_DECISION_MODE` applies to the section-8 pick after the report is generated:
-- `off`: the report keeps the model's own pick.
-- `shadow`: the report is unchanged; Jev picks once in the background and only a `TYPESAFE_SHADOW` log line is written
-  (hash + candidate ID, no report text).
-- `active`: code keeps candidates that are eligible with edge > 0 (value bets), and Jev picks among them or PASS. With
-  no positive edge, if an eligible candidate has edge ≥ `EXPLORE_MIN_EDGE` (default −3%), it becomes an
-  **exploration bet** (flat `EXPLORE_STAKE`, default $1, at most `EXPLORE_DAILY_MAX` a day, never in a parlay);
-  otherwise PASS. Data quality below 40 always means PASS.
-  If Jev fails or its confidence is below the threshold, an explicit PASS in the original report is kept; otherwise the
-  highest-edge candidate is used and the report says "Jev 未参与" (Jev did not participate). Code recomputes the stake
-  per SOP 7.5 (k = signal-strength base k × data-quality factor; with no "verified" hypothesis in the registry, signal
-  strength is capped at "weak"). The model's original pick is renamed "模型初选" (model's initial pick) and kept, and
-  section 8 gets a `decision_final` comment that `/parlay` reads (stripped from Telegram and published output).
+- `TYPESAFE_DECISION_MODE` — TypeSafe/Jev is a separate service that can only pick a candidate ID from the section-8
+  table; it never produces odds, probabilities, edge or stake. `shadow` logs its pick and leaves the report alone.
+  `active` keeps eligible candidates with edge > 0, lets Jev choose one or PASS, then code recomputes the stake; with
+  no positive edge, a candidate at edge ≥ −3% becomes a $1 exploration bet (defaults), and data quality below 40
+  always means PASS. Set `TYPESAFE_API_KEY` and `TYPESAFE_BASE_URL` to use it; `active` also needs an evaluated
+  `TYPESAFE_DECISION_MIN_CONFIDENCE`, otherwise it falls back to `shadow` at startup.
+- `DECISION_V2_MODE` — the layered pricing from `docs/投注决策分层改造计划.md`; needs `TYPESAFE_DECISION_MODE=active`.
+  `observe` only attaches a record; `active` lets the program build the candidate table and make the final pick.
+  `/status` shows whether it is in effect. Read-only replay of old reports:
+  `python -B -m scripts.audit_decisions baseline --root report/2026/12`.
+- `SHADOW_LEAN_MODE` (default `on`) — asks for a record-only "影子倾向" (shadow lean) line in section 7; it never
+  affects a pick or stake. Statistics: `python -m scripts.backtest_reports lean`.
 
-`DECISION_V2_MODE` (default `off`, effective only with `TYPESAFE_DECISION_MODE=active`) adds the layered pricing from
-`docs/投注决策分层改造计划.md`: a real reference bookmaker per line, code-built home/away team-total rows, five-state
-pricing, a fundamentals model that does not read odds, price sensitivity and five-state Kelly.
-- `observe`: the prompt and sections 7 and 8 are unchanged and the old policy still makes the final pick; only a
-  `pricing_v2` observation record is attached to `decision_final` (no extra Jev call, no exploration quota used).
-- `active`: the writer model copies the program's candidate table, and the program makes the final pick from the
-  candidates that pass rule B + PASS (at most one Jev call). Exploration is recorded only, never staked. If the
-  report's candidate table does not match the program's table, it is an explicit PASS (`table_mismatch`). `/status`
-  shows whether it is actually in effect.
-Read-only replay of old reports: `python -B -m scripts.audit_decisions baseline --root report/2026/12`.
-
-`SHADOW_LEAN_MODE` (default `on`) requires the "影子倾向" (shadow lean) line in section 7. In active mode, code parses
-it and writes it, together with the actual writer model, into the `lean` / `writer_model` keys of `decision_final`; the
-line is removed before Jev and parlay extraction and takes no part in any selection or stake. With `off`, the prompt does
-not ask for the line, finalization does not write `lean`, and the full-model audit does not check for a missing line.
-Statistics: `python -m scripts.backtest_reports lean`.
+The candidate table's "资格" (eligibility) column is internal and is hidden in Telegram, Ghost and WeChat output.
 
 > If you do not need the Telegram bot, set only `APIFOOTBALL_KEY`; the daemon falls back to a pure scheduler.
 > `odds.db` is created automatically on first run; there is no need to create it by hand.

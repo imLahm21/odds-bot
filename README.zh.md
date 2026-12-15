@@ -146,18 +146,6 @@ scripts/             # 本地维护、校准和 API/LLM 探针工具；清单见
 | `/llm` | LLM 端点测试 / 故障转移 / 熔断参数 / 三档模型及全模型精算、复盘设置 **（管理员）** |
 | `/hypstats` | 补取比分并统计假设登记后的样本命中率、给出状态建议（不写登记表）**（管理员）** |
 
-> **`/analyze` 两步式**：第一步读库展示盘口走势预览 + 拉基本面（用轻量模型先出一份基本面研判，不耗重档）；
-> 末条消息带两个内联按钮——【🎯 预设精算】直接按标准 SOP 跑；【✍️ 自定义侧重】
-> 先选一档**推理强度**，再在侧重键盘上多选模式或补充一句文字（伤停消息、想深挖的节点、情景假设），
-> 侧重任务放在输入末尾，报告在第 8 节后新增 `### 9. 侧重专题`；预设精算的提示词与决策不受影响。
-> 然后跑重档模型（流式，实时播报进度）并归档到 `report/<年>/<月>/<日期>/`。
-> **四种侧重模式**（由代码执行，均不改方向判定规则，数据质量 <40 仍一律空仓）：
-> 📊 大小球——注入总进球分布，定稿优先在大小球候选里选；🎯 波胆——注入比分概率表与公平赔率（无报价，不进候选、不算 edge）；
-> 🔥 激进——价值注凯利分数 ×`FOCUS_AGGRESSIVE_K_MULT`（默认 2，上限 1/2）；
-> 🛡 保守——价值注凯利分数 ×`FOCUS_CONSERVATIVE_K_MULT`（默认 0.5），且不下探索注。
-> **`/review`** 与 `/analyze` 完全独立：先不告诉 AI 比分、只给盘口走势正向推一遍，再揭晓真实比分做对照，
-> 报告归档为 `report/<年>/<月>/<日期>/<主队>_vs_<客队>_review.md`。
-
 **安全与两级权限**：bot 只响应 `.env` 白名单里的 chat_id，其他人发消息会被告知
 自己的 chat_id 但无法操控。未配置白名单时拒绝所有人。
 
@@ -340,88 +328,45 @@ pip install -r requirements.txt
 ```bash
 cat > .env <<'EOF'
 APIFOOTBALL_KEY=你的API-Football密钥
-# 可选：启用 Telegram bot 远程操控
+
+# 可选：Telegram bot（ADMIN 留空则 ALLOWED 全员皆管理员）
 TELEGRAM_BOT_TOKEN=从@BotFather获取的token
 TELEGRAM_ALLOWED_CHAT_IDS=你的chat_id,访客的chat_id
-# 可选：管理员（能改联赛/庄家配置、发布、运维）。留空则 ALLOWED 全员皆管理员。
 TELEGRAM_ADMIN_CHAT_IDS=你的chat_id
-# 可选：/publish 成功后可广播的群/频道，格式「标签|chat_id」逗号分隔（-100 开头）
-# TELEGRAM_BROADCAST_TARGETS=群聊|-1001111111,频道|-1002222222
 
-# LLM 密钥按授权组配置；逗号分隔，格式：group|key|base_url|标签
-# 同一组可重复多条 key，bot 只在组内轮转；一条 key 不得重复放进多个组。
-LLM_ROUTE_ENDPOINTS=ik_gpt|<IK_GPT_KEY>|https://api.ikuncode.cc/v1|IK-GPT,ik_grok|<IK_GROK_KEY>|https://api.ikuncode.cc/v1|IK-Grok,ik_deepseek|<IK_DEEPSEEK_KEY>|https://api.ikuncode.cc/v1|IK-DeepSeek,ik_glm|<IK_GLM_KEY>|https://api.ikuncode.cc/v1|IK-GLM,ik_gemini|<IK_GEMINI_KEY>|https://api.ikuncode.cc/v1|IK-Gemini,ik_claude|<IK_CLAUDE_KEY>|https://api.ikuncode.ai/v1|IK-Claude,cpa_gpt|<CPA_GPT_KEY>|https://cpa.example.com:8443/v1|CPA-GPT,cpa_claude|<CPA_CLAUDE_KEY>|https://cpa.example.com:8443/v1|CPA-CLAUDE,cpa_gemini|<CPA_GEMINI_KEY>|https://cpa.example.com:8443/v1|CPA-GEMINI,op_gpt|<OP_GPT_KEY>|https://openrouter.ai/api/v1|OP-GPT,op_gemini|<OP_GEMINI_KEY>|https://openrouter.ai/api/v1|OP-Gemini,op_claude|<OP_CLAUDE_KEY>|https://openrouter.ai/api/v1|OP-Claude,op_grok|<OP_GROK_KEY>|https://openrouter.ai/api/v1|OP-Grok
-# CPA 地址换成自己的地址，三组分别填不同 Key；未使用的组整条删除。
-# OpenRouter 四组各用一条独立 Key（可用 scripts/set_openrouter_keys.ps1 隐藏输入写入）。
-# 使用英文逗号分隔，不要把 Markdown 链接的 []() 复制进 .env。
-# 重档报告输出预算（推理 token + 可见正文），不写时默认 32000。
+# LLM 密钥授权组，逗号分隔：group|key|base_url|标签（一条 key 只放一个组）
+LLM_ROUTE_ENDPOINTS=ik_gpt|<IK_GPT_KEY>|https://api.ikuncode.cc/v1|IK-GPT,cpa_gpt|<CPA_GPT_KEY>|https://cpa.example.com:8443/v1|CPA-GPT
+# 重档报告输出预算（默认 32000）
 LLM_MAX_TOKENS=64000
-# 可选：按模型覆盖；没有列出的模型继续使用 LLM_MAX_TOKENS。
-# LLM_MODEL_MAX_TOKENS=gpt-6.1-sol:128000,gpt-6.3-astra:128000,glm-5.3-flash:131072,claude-opus-5-5:128000,claude-sonnet-5-5:128000,claude-opus-5-5-high:128000,claude-sonnet-5-5-high:128000,gemini-4-argon-high:65536,gemini-3.8-flash-high:65536
-# 输入 token 估算预警线；仅提醒和记录，绝不截断、压缩或阻止请求。
-LLM_INPUT_WARN_TOKENS=240000
-# 可选：按模型设置预警线。
-# LLM_MODEL_INPUT_WARN_TOKENS=gpt-6.1-sol:700000,gpt-6.3-astra:700000,glm-5.3-flash:700000,claude-opus-5-5:700000,claude-sonnet-5-5:700000,claude-opus-5-5-high:700000,claude-sonnet-5-5-high:700000,gemini-4-argon-high:700000,gemini-3.8-flash-high:700000
-# 可选：重档/全模型按授权组的并发上限，与缓存预热错峰秒数（0 关闭）。
-# LLM_GROUP_MAX_CONCURRENT=cpa_gpt:3,cpa_gemini:3,cpa_claude:2
-# LLM_CACHE_WARMUP_SECONDS=25
-# 旧 LLM_BASE_URL/LLM_API_KEY/LLM_ENDPOINTS 已彻底不参与路由（无论是否设置这个新变量都一样）；
-# 留着不会报错，但 /llm 面板会提示删除，避免误以为它们仍生效。
-# 管理员发 /llm 可按密钥组测试、开关端点并实时调整熔断参数。
-# 保存后先运行：./venv/bin/python -m bot.llm_client
-# 静态检查不会显示密钥；issues 应为空，需要使用的 group_counts 都应至少为 1。
-# 可选：TypeSafe/Jev 独立于 LLM_ROUTE_ENDPOINTS；评测及单独批准前保持 off。
-# TYPESAFE_API_KEY=
-# TYPESAFE_BASE_URL=
-# TYPESAFE_MODEL=jev-1.13.0
-# TYPESAFE_HTTP_TIMEOUT_SECONDS=5
-# TYPESAFE_MAX_RETRIES=2
-# TYPESAFE_RETRY_BUDGET_SECONDS=12
-TYPESAFE_LESSON_MODE=off
+
+# 决策层：评测前保持 off（见下文）
 TYPESAFE_DECISION_MODE=off
-# 置信度阈值不提供默认值；active 未配置经评测阈值时启动会降级为 shadow。
-# TYPESAFE_LESSON_MIN_CONFIDENCE=
-# TYPESAFE_DECISION_MIN_CONFIDENCE=
-# 投注决策分层（需 TYPESAFE_DECISION_MODE=active）：off / observe / active
 DECISION_V2_MODE=off
 
-# 可选：把精算报告一键发布到 Ghost 博客（/publish）
-# GHOST_ADMIN_API_KEY=id:secret     # Ghost 后台 Integrations 里生成
+# 可选：/publish 发布到 Ghost 博客，/wxpublish 存公众号草稿
+# GHOST_ADMIN_API_KEY=id:secret
 # GHOST_ADMIN_API_URL=https://<your-ghost-blog>
-# GHOST_DEFAULT_VISIBILITY=paid     # public / members / paid（付费墙：第7节结论付费解锁）
-
-# 可选：/wxpublish 把报告改写成合规基本面文章存公众号草稿（服务器公网 IP 须加入公众号 IP 白名单）
 # WECHAT_APPID=
 # WECHAT_APPSECRET=
-# WECHAT_DEFAULT_COVER=/path/to/cover.jpg   # 草稿必填封面，用它兜底
 EOF
 ```
 
-TypeSafe/Jev 是独立的可选决策服务，不属于 LLM 路由。两个模式默认均为 off，不会发起请求或产生费用。
-Shadow 只记录比较，现有 LLM 结果仍然生效。Active 必须配置经评测的置信度阈值，否则启动时会降级为 shadow。
-Jev 只能选择候选 ID，不能生成赔率、概率、edge 或注额。API Key 只放在服务器；离线评测和单独批准前不要启用 active。
+保存后先运行 `./venv/bin/python -m bot.llm_client` 检查密钥组（不会显示密钥，`issues` 应为空）。
+其余可选变量（逐模型输出预算、并发上限、广播目标、TypeSafe 超时等）都在 `bot/config.py` 里读取并附注释，不写就用默认值。
 
-候选表的“资格”列是内部筛选字段，`eligible` 仅表示可参与筛选，不代表建议下注。
-Telegram、Ghost 和微信发布流程会自动隐藏该列；被排除的候选在玩法后保留中文“已排除”提示。
-原始归档保留完整资格和机器决策数据，Jev 筛选、注额及串关读取不变；旧报告再次发送或发布时同样清理展示。
+**决策层**（可选；前两项默认 `off`，不发请求、不产生费用）：
 
-`TYPESAFE_DECISION_MODE` 作用于报告生成后的第 8 节选中项：
-- `off`：报告保持模型自己的选择。
-- `shadow`：报告不变，后台让 Jev 选一次，只记 `TYPESAFE_SHADOW` 日志（哈希 + 候选 ID，不含报告正文）。
-- `active`：代码筛出 eligible 且 edge>0 的候选（价值注），Jev 在其中 + PASS 里选；无正 edge 时，若有 eligible 候选 edge ≥ `EXPLORE_MIN_EDGE`（默认 −3%）则下**探索注**（固定平注 `EXPLORE_STAKE`，默认 $1，每日 ≤ `EXPLORE_DAILY_MAX` 注，不可串关），否则 pass；数据质量 < 40 一律 pass。
-  Jev 失败或置信度低于阈值时，若原报告已明确判 PASS 则保留 PASS，否则退回 edge 最高项，报告注明「Jev 未参与」。注额由代码按 SOP 7.5 重算（k = 信号强度基础 k × 数据质量系数；假设登记表没有「已验证」假设时信号强度上限为「弱」），
-  模型原选择改名为「模型初选」保留，第 8 节写入 `decision_final` 注释供 `/parlay` 读取（TG/发布出口会剥掉）。
+- `TYPESAFE_DECISION_MODE`：TypeSafe/Jev 是独立服务，只能在第 8 节候选表里选一个候选 ID，不生成赔率、概率、edge 或注额。
+  `shadow` 只记录它的选择，报告不变；`active` 由代码筛出 eligible 且 edge>0 的候选，Jev 在其中或 PASS 里选，再由代码重算注额；
+  没有正 edge 时，edge ≥ −3% 的候选下 $1 探索注（均为默认值），数据质量 <40 一律 PASS。
+  启用需填 `TYPESAFE_API_KEY`、`TYPESAFE_BASE_URL`；`active` 还需经评测的 `TYPESAFE_DECISION_MIN_CONFIDENCE`，否则启动时降级为 `shadow`。
+- `DECISION_V2_MODE`：接入 `docs/投注决策分层改造计划.md` 的分层定价，需 `TYPESAFE_DECISION_MODE=active`。
+  `observe` 只附观察记录；`active` 由程序生成候选表并定稿。`/status` 会显示是否实际生效。
+  旧报告只读复算：`python -B -m scripts.audit_decisions baseline --root report/2026/12`。
+- `SHADOW_LEAN_MODE`（默认 `on`）：要求第 7 节写一行只作记录的「影子倾向」，不参与任何选择与注额。
+  统计：`python -m scripts.backtest_reports lean`。
 
-`DECISION_V2_MODE`（默认 `off`，仅在 `TYPESAFE_DECISION_MODE=active` 时生效）接入 `docs/投注决策分层改造计划.md`
-的分层定价：逐线真实取价庄、代码生成的主客队进球行、五态定价、不读赔率的基本面模型、报价敏感度与五态凯利。
-- `observe`：提示词与第 7、8 节原样，旧策略定稿不变，只在 `decision_final` 附 `pricing_v2` 观察记录（不多调 Jev、不占探索额度）。
-- `active`：出稿模型照抄程序候选表，程序在规则 B 通过的候选 + PASS 中定稿（最多一次 Jev），探索只记录不下注，
-  正文候选表与程序表对不上时明确 PASS（`table_mismatch`）。`/status` 会显示是否实际生效。
-旧报告只读复算：`python -B -m scripts.audit_decisions baseline --root report/2026/12`。
-
-`SHADOW_LEAN_MODE`（默认 `on`）：要求报告第 7 节写「影子倾向」行。active 模式下代码把它解析后连同实际出稿模型
-写进 `decision_final` 的 `lean` / `writer_model` 键，喂给 Jev 与串关抽取前会先剥掉该行，不参与任何选择与注额；
-`off` 时提示词不要求这一行、定稿不写 `lean`、全模型审计不检查缺行。统计见 `python -m scripts.backtest_reports lean`。
+候选表的「资格」列是内部字段，Telegram、Ghost 和微信出口会自动隐藏。
 
 > 不需要 Telegram bot 就只填 `APIFOOTBALL_KEY`，守护进程会自动退化为纯调度器模式。
 > `odds.db` 会在首次运行时自动创建，无需手动建。
