@@ -98,6 +98,26 @@ if ((TYPESAFE_LESSON_MODE != "off" or TYPESAFE_DECISION_MODE != "off")
     TYPESAFE_STARTUP_ISSUES.append(
         "TypeSafe 模式已开启但未配置 TYPESAFE_API_KEY，功能不可用并将走现有 fallback"
     )
+
+# 投注决策分层（docs/投注决策分层改造计划.md 10.1）：独立开关，默认 off，只在这里解析一次。
+#   off     —— 完全按旧策略，不做任何新计算；
+#   observe —— 第 7、8 节与提示词原样，旧策略定稿，另在 decision_final.pricing_v2 附观察记录；
+#   active  —— 出稿与审计用同一份新版定价，新版程序池定稿（最多一次 Jev）。
+# 只在 TYPESAFE_DECISION_MODE=active 时生效；off/shadow 下不升级、不伪造正式定稿。
+DECISION_V2_MODE = os.getenv("DECISION_V2_MODE", "off").strip().lower()
+if DECISION_V2_MODE not in {"off", "observe", "active"}:
+    TYPESAFE_STARTUP_ISSUES.append("DECISION_V2_MODE 无效，已设为 off")
+    DECISION_V2_MODE = "off"
+if DECISION_V2_MODE != "off" and TYPESAFE_DECISION_MODE != "active":
+    TYPESAFE_STARTUP_ISSUES.append(
+        f"DECISION_V2_MODE={DECISION_V2_MODE} 需要 TYPESAFE_DECISION_MODE=active，当前未生效")
+
+
+def decision_v2_mode() -> str:
+    """实际生效的新版决策模式：TypeSafe 定稿不是 active 时一律视为 off。"""
+    return DECISION_V2_MODE if TYPESAFE_DECISION_MODE == "active" else "off"
+
+
 for _issue in TYPESAFE_STARTUP_ISSUES:
     _typesafe_log.warning("TypeSafe 启动检查：%s", _issue)
 

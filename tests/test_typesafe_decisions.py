@@ -1074,6 +1074,157 @@ class V2StakeTests(unittest.TestCase):
         self.assertNotIn("explore", blocked)
 
 
+def _v2_fixture():
+    """可通过规则 B 的一行（C06 平局）+ 其余负值行的新版程序表，以及照抄该表的报告。"""
+    from dataclasses import replace
+    from bot import candidates
+    from test_goal_pricing import v2_table
+    table = v2_table(0.0)
+    rows = []
+    for i, r in enumerate(table.priced):
+        if i == 5:
+            p = 0.30
+            r = replace(r, s_final={"win": p, "half_win": 0.0, "push": 0.0, "half_lose": 0.0, "lose": 1 - p},
+                        p_final=p, edge_final=p * r.odds_ref - 1, edge_base=p * r.odds_ref - 1,
+                        n_books=5, book_role="primary", spread_minutes=5.0, loo_status="ok",
+                        edge_loo=0.02, edge_stress=0.01, eligible=True, pool_status="market_only")
+        else:
+            r = replace(r, edge_final=-0.05, edge_base=-0.05)
+        rows.append(r)
+    table = replace(table, priced=rows)
+    body = [ln for ln in candidates.format_table_v2(table).splitlines() if ln.startswith("|")]
+    report = ("## 比赛：H vs A\n### 7. 最终精算结论\n- **亚盘判定**：无倾向\n- **信号强度**：无\n"
+              "- **数据质量**：100 / 100\n- **影子倾向**：C01 让球 H -0.25｜置信度 55 / 100｜依据：x\n"
+              "### 8. 投注决策\n" + "\n".join(body) + "\n- **选中候选 ID**：C06\n- **选中项**：胜平负 平局\n"
+              "- **注额**：$0.5\n")
+    return table, report
+
+
+class V2FinalizeTests(unittest.TestCase):
+    """docs/投注决策分层改造计划.md 10.1 / 10.2：off 不变、observe 只附记录、active 程序池定稿。"""
+
+    def setUp(self):
+        for name, value in {"TYPESAFE_DECISION_MODE": "active", "TYPESAFE_DECISION_MIN_CONFIDENCE": 0.8,
+                            "PARLAY_STAKE_BANKROLL": 100.0, "PARLAY_STAKE_CAP": 12.0, "EXPLORE_MODE": "on",
+                            "SHADOW_LEAN_MODE": "on", "QUALITY_MIN_TO_BET": 40}.items():
+            patcher = patch.object(config, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.table, self.report = _v2_fixture()
+        self.pricing = analyzer.PricingBundle(self.table, (), {"side": None, "pp": 0.0, "big": False})
+
+    def _finalize(self, mode, report=None, jev=None):
+        calls = []
+
+        def fake(state, criteria, instructions, *, question_id):
+            calls.append((dict(state), dict(criteria)))
+            return jev, (None if jev else "jev_disabled")
+        with patch.object(config, "DECISION_V2_MODE", mode), \
+                patch.object(decisions, "_request_choice_result", side_effect=fake), \
+                patch.object(analyzer, "_explore_budget_left", return_value=True), \
+                patch.object(analyzer, "_count_explore"):
+            out = analyzer.finalize_decision(report or self.report, "H", "A", "Premier League",
+                                             pricing=self.pricing)
+        return out, calls
+
+    def test_off_and_observe_keep_the_old_final(self):
+        off, off_calls = self._finalize("off")
+        observe, obs_calls = self._finalize("observe")
+        old, new = decisions.read_final_decision(off), decisions.read_final_decision(observe)
+        self.assertEqual(old, new)                               # 旧顶层结论不变
+        self.assertIsNone(decisions.read_pricing_v2(off))
+        pricing = decisions.read_pricing_v2(observe)
+        self.assertEqual(pricing["observation"]["strategy"], "v2_observe")
+        self.assertEqual(len(off_calls), len(obs_calls))         # Jev 次数不增加
+        self.assertEqual(off.replace("\r", "").count("<!-- decision_final"), 1)
+        self.assertNotIn("pricing_v2", analyzer.prepare_report_for_publish(observe))
+
+    def test_active_selects_from_rule_b_pool_with_cent_amount(self):
+        out, calls = self._finalize("active")
+        final = decisions.read_final_decision(out)
+        self.assertFalse(final["pass"])
+        self.assertEqual(final["play"], "胜平负 平局")
+        pricing = decisions.read_pricing_v2(out)
+        obs = pricing["observation"]
+        self.assertEqual((obs["strategy"], obs["final_source"], obs["passed"]), ("v2_active", "edge_max", ["C06"]))
+        self.assertEqual(final["stake"], obs["amount"]["stake_display"])
+        self.assertEqual(round(final["stake"], 2), final["stake"])
+        self.assertIn("- **定价依据**：新版程序池（规则 B）", out)
+        self.assertIn("- **模型初选注额**", out)
+        state, criteria = calls[0]
+        self.assertEqual(set(criteria), {"C06", "PASS"})        # Jev 只见通过池
+        self.assertNotIn("影子倾向", state["section_7_conclusion"])
+        again = decisions.apply_selection_v2(out, decisions.select_v2(
+            out, self.table, min_confidence=0.8, use_jev=False), self.table)
+        self.assertEqual(again.count("<!-- decision_final"), 1)    # 幂等
+        self.assertEqual(again.count("- **定价依据**"), 1)
+
+    def test_active_respects_jev_pass_and_falls_back_on_low_confidence(self):
+        judgment = decisions.ChoiceJudgment("PASS", 0.9, {"PASS": 0.9}, "m", "m", "r", 1)
+        out, _ = self._finalize("active", jev=judgment)
+        self.assertTrue(decisions.read_final_decision(out)["pass"])
+        self.assertEqual(decisions.read_pricing_v2(out)["observation"]["final_source"], "jev_pass")
+        low = decisions.ChoiceJudgment("PASS", 0.5, {"PASS": 0.5}, "m", "m", "r", 1)
+        out, _ = self._finalize("active", jev=low)
+        self.assertEqual(decisions.read_final_decision(out)["play"], "胜平负 平局")
+
+    def test_table_mismatch_is_a_readable_pass(self):
+        broken = self.report.replace("| C03 |", "| C03 | 多出来的一列 |", 1)
+        out, calls = self._finalize("active", report=broken)
+        final = decisions.read_final_decision(out)
+        self.assertTrue(final["pass"])
+        self.assertEqual(decisions.read_pricing_v2(out)["observation"]["final_source"], "table_mismatch")
+        self.assertEqual(calls, [])
+        renamed = self.report.replace("胜平负 平局 |", "胜平负 和局 |", 1)
+        out, _ = self._finalize("active", report=renamed)
+        self.assertEqual(decisions.read_pricing_v2(out)["observation"]["final_source"], "table_mismatch")
+
+    def test_wrong_numbers_are_redrawn_and_writer_exclusion_is_kept(self):
+        row6 = next(l for l in self.report.splitlines() if l.startswith("| C06 |"))
+        wrong = self.report.replace(row6, row6.replace(row6.split("|")[7].strip(), "+9.9%"), 1)
+        check = decisions.v2_table_check(wrong, self.table)
+        self.assertEqual((check["status"], check["redraw"]), ("redrawn", ["C06"]))
+        out, _ = self._finalize("active", report=wrong)
+        self.assertNotIn("+9.9%", out.split("<!-- decision_final")[0])
+        excluded = self.report.replace(row6, row6.replace("eligible", "excluded"), 1)
+        out, _ = self._finalize("active", report=excluded)
+        self.assertTrue(decisions.read_final_decision(out)["pass"])
+        self.assertEqual(decisions.v2_table_check(excluded, self.table)["writer_excluded"], ["C06"])
+
+    def test_active_never_places_an_explore_bet(self):
+        from dataclasses import replace
+        rows = [replace(r, edge_final=-0.01 if i == 3 else -0.05) for i, r in enumerate(self.table.priced)]
+        self.pricing = analyzer.PricingBundle(replace(self.table, priced=rows), (), {})
+        from bot import candidates
+        body = [ln for ln in candidates.format_table_v2(self.pricing.table).splitlines() if ln.startswith("|")]
+        report = self.report.split("### 8. 投注决策")[0] + "### 8. 投注决策\n" + "\n".join(body) + "\n"
+        out, _ = self._finalize("active", report=report)
+        final = decisions.read_final_decision(out)
+        self.assertTrue(final["pass"])
+        self.assertNotEqual(final.get("tier"), "explore")
+        obs = decisions.read_pricing_v2(out)["observation"]
+        self.assertEqual((obs["kind"], obs["explore"]["id"]), ("explore", "C04"))
+        from bot import parlay
+        self.assertFalse(parlay._leg_ok(final)[0])
+
+    def test_top_summary_money_line_follows_program_final(self):
+        summary = "> **赛前精算摘要**\n> - 资金决策：**C16 弗赖堡进球大 1.5，edge +1.7%**\n\n### 1. 数据提取\n"
+        report = self.report.replace("## 比赛：H vs A\n", "## 比赛：H vs A\n" + summary, 1)
+        out, _ = self._finalize("active", report=report)
+        head = out.split("### 1. 数据提取")[0]
+        self.assertNotIn("C16", head)
+        self.assertIn("> - 资金决策：胜平负 平局 @", head)
+        self.assertIn("（程序定稿，未核实成交条件）", head)
+
+    def test_typesafe_not_active_disables_v2(self):
+        with patch.object(config, "TYPESAFE_DECISION_MODE", "shadow"), \
+                patch.object(config, "DECISION_V2_MODE", "active"):
+            self.assertEqual(config.decision_v2_mode(), "off")
+            with patch.object(analyzer, "_start_typesafe_shadow"):
+                out = analyzer.finalize_decision(self.report, pricing=self.pricing)
+        self.assertEqual(out, self.report)
+
+
 if __name__ == "__main__":
     unittest.main()
 

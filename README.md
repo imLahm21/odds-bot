@@ -291,6 +291,8 @@ TYPESAFE_DECISION_MODE=off
 # Thresholds have no defaults; active without an evaluated threshold falls back to shadow.
 # TYPESAFE_LESSON_MIN_CONFIDENCE=
 # TYPESAFE_DECISION_MIN_CONFIDENCE=
+# Layered betting decision (needs TYPESAFE_DECISION_MODE=active): off / observe / active
+DECISION_V2_MODE=off
 
 # Optional: publish reports to Ghost (/publish)
 # GHOST_ADMIN_API_KEY=id:secret
@@ -320,6 +322,14 @@ probabilities, edge or stake. `TYPESAFE_DECISION_MODE` applies to the section-8 
 `SHADOW_LEAN_MODE` (default `on`) requires the shadow-lean line in section 7. In active mode it is stored in
 `decision_final` as `lean` / `writer_model` and removed before Jev or parlay extraction. Analyse it with
 `python -m scripts.backtest_reports lean`.
+
+`DECISION_V2_MODE` (default `off`, effective only with `TYPESAFE_DECISION_MODE=active`) adds the layered
+pricing from `docs/投注决策分层改造计划.md`: per-line reference books, code-built team totals, five-state
+pricing, an odds-free fundamentals model, price sensitivity and five-state Kelly. `observe` leaves prompts and
+the final pick unchanged and only stores a `pricing_v2` record in `decision_final`; `active` lets the writer copy
+the program table, picks from the rule-B pool (at most one Jev call), records exploration instead of staking it,
+and writes an explicit PASS when the report's table does not match. `/status` shows whether it is in effect.
+Replay archived reports with `python -B -m scripts.audit_decisions baseline --root report/2026/12`.
 
 The candidate table's eligibility column is internal; Telegram, Ghost and WeChat output hide it.
 

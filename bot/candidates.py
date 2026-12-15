@@ -825,6 +825,47 @@ def format_table(table: CandidateTable | None) -> str:
     return "\n".join(out)
 
 
+_ROLE_ZH = {"primary": "首要", "league_backup": "联赛备选", "global_backup": "全局备选", "other": "其他（只观察）"}
+
+
+def format_row_v2(index: int, row: PricedRow) -> str:
+    """新版候选表一行：列与旧表完全相同（8 列），数字取程序对象的完整精度再按展示精度渲染。"""
+    edge = "无法估" if row.edge_final is None else f"{row.edge_final * 100:+.1f}%".replace("-", "−")
+    pm = "—" if row.p_market is None else f"{row.p_market * 100:.1f}%"
+    pf = "—" if row.p_final is None else f"{row.p_final * 100:.1f}%"
+    ok = row.eligible and row.pool_status != "conflict"
+    return (f"| C{index:02d} | {row.play} | {row.odds_ref:.2f} | {100 / row.odds_ref:.1f}% | {pm} | {pf} "
+            f"| {edge} | {'eligible' if ok else 'excluded'} |")
+
+
+def format_table_v2(table: CandidateTable | None) -> str:
+    """DECISION_V2_MODE=active 注入 prompt 的候选表：同一张 8 列主表 + 表后短行（不另起含赔率/edge 的表）。"""
+    if table is None or not table.priced:
+        return ""
+    meta = table.meta
+    weight = meta.get("weight_effective") or 0.0
+    out = ["### 代码候选表（第 8 节以此为准：行与数字逐字照抄，不得追加或重算）",
+           "| ID | 玩法 | 赔率 | 门槛=1/赔率 | p_市场 | p_最终 | edge | 资格 |",
+           "|----|------|------|-------------|--------|--------|------|------|"]
+    out += [format_row_v2(i, r) for i, r in enumerate(table.priced, start=1)]
+    out.append(f"- 节点：{table.node}；p_市场 为同盘口多庄平均去抽水；p_最终 与 edge 由程序按五态分布计算"
+               f"（独立基本面模型权重 {weight:g}，状态 {meta.get('model_status', '—')}）")
+    out.append("- 取价公司：" + "；".join(
+        f"C{i:02d} {r.book}（{_ROLE_ZH.get(r.book_role, r.book_role or '—')}）"
+        for i, r in enumerate(table.priced, start=1)))
+    notes = [f"C{i:02d}：{_legacy_note(r) or ('盘口间不一致，只观察' if r.pool_status == 'conflict' else '')}"
+             for i, r in enumerate(table.priced, start=1)
+             if _legacy_note(r) or r.pool_status == "conflict"]
+    if notes:
+        out.append("- 排除 / 说明：" + "；".join(notes))
+    lean_hint = shadow_lean_hint(table)
+    if lean_hint:
+        out.append(lean_hint)
+    out.append("- 程序已生成主客队进球行，不得再追加任何行；发现报价可疑只能把资格改为 excluded 并写明理由，"
+               "不能恢复程序已排除的候选")
+    return "\n".join(out)
+
+
 def candidates_block(csv_text: str, league: str = "", home: str = "主", away: str = "客") -> str:
     try:
         text = format_table(build_table(csv_text, league, home, away))
