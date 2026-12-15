@@ -434,6 +434,28 @@ class PricingTerms:
         return None if self.fair_odds is None else 1.0 - self.fair_odds / odds
 
 
+def pool_distribution(base: dict[str, float], fund: dict[str, float],
+                      weight: float) -> dict[str, float] | None:
+    """同一组互斥结果的几何加权融合（计划 8.1）：r_i = base_i^(1−w) · fund_i^w，再归一。
+
+    w=0 原样返回 base。两边同为 0 的结构性状态保留 0；一边有概率、另一边为 0 时返回 None
+    （support_mismatch：调用方保留基线，不靠加任意小数制造可融合结果）。二元场景等价于加权
+    log-odds；三路保持互斥归一。"""
+    if weight <= 0:
+        return dict(base)
+    raw = {}
+    for k, b in base.items():
+        f = fund.get(k, 0.0)
+        if b <= 0 and f <= 0:
+            raw[k] = 0.0
+        elif b <= 0 or f <= 0:
+            return None
+        else:
+            raw[k] = b ** (1.0 - weight) * f ** weight
+    total = sum(raw.values())
+    return {k: v / total for k, v in raw.items()} if total > 0 else None
+
+
 def pricing_terms(states: dict[str, float]) -> PricingTerms:
     s = complete_states(states)
     w, l = s["win"] + 0.5 * s["half_win"], s["lose"] + 0.5 * s["half_lose"]

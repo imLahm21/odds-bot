@@ -1913,3 +1913,165 @@ def log_selection(report: str, selection: DecisionSelection | None) -> None:
         "TYPESAFE_DECISION %s",
         json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
     )
+
+
+# ─── 新版定价的候选分类与观察（docs/投注决策分层改造计划.md 8.3）────────────────
+# A 只要求正 edge（对照）；B 再要求覆盖、来源、同步、留一与压力都站得住（第一轮观察输出）；
+# C 在 B 上再要求独立模型同向且已实际融合，或同盘口已验证支持。阈值是试验提案，可能降低入池率。
+REASON_ORDER = ("excluded", "unpriced", "conflict", "non_positive", "few_books", "other_book",
+                "stale_group", "loo_missing", "loo_nonpositive", "stress_nonpositive",
+                "no_independent_support")
+POOL_MIN_BOOKS = 3
+POOL_MAX_SPREAD_MINUTES = 60
+THIN_EDGE = 0.05                    # 原薄优势标记：只做回测分桶，不作自动门槛
+_OU_MARKETS = ("ou", "ou_home", "ou_away")
+
+
+@dataclass(frozen=True, slots=True)
+class PoolResult:
+    policy: str                                  # A / B / C
+    positive_ids: tuple[str, ...]                # 原始正值池（edge_final>0 且合格）
+    passed_ids: tuple[str, ...]                  # 通过本规则的价值池
+    reasons: Mapping[str, tuple[str, ...]]       # 每行全部未通过原因（按 REASON_ORDER）
+    flags: Mapping[str, tuple[str, ...]]         # 只解释不扣分：depends_on_price / thin_edge
+    focus_note: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "positive_ids", tuple(self.positive_ids))
+        object.__setattr__(self, "passed_ids", tuple(self.passed_ids))
+        object.__setattr__(self, "reasons", _frozen_map(self.reasons))
+        object.__setattr__(self, "flags", _frozen_map(self.flags))
+
+
+def _row_reasons(row: Any, policy: str, weight_effective: float, verified: bool) -> tuple[str, ...]:
+    found: set[str] = set()
+    if not row.eligible:
+        found.add("excluded" if row.reason == "suspect_pair" else "unpriced")
+    if row.pool_status == "conflict":
+        found.add("conflict")
+    if row.edge_final is None:
+        found.add("unpriced")
+    elif row.edge_final <= 0:
+        found.add("non_positive")
+    if policy in ("B", "C"):
+        if row.n_books < POOL_MIN_BOOKS:
+            found.add("few_books")
+        if row.book_role == "other":
+            found.add("other_book")
+        if row.spread_minutes is None or row.spread_minutes > POOL_MAX_SPREAD_MINUTES:
+            found.add("stale_group")
+        if row.loo_status != "ok":
+            found.add("loo_missing")
+        elif row.edge_loo is None or row.edge_loo <= 0:
+            found.add("loo_nonpositive")
+        if row.edge_stress is None or row.edge_stress <= 0:
+            found.add("stress_nonpositive")
+    if policy == "C":
+        fund_ok = (weight_effective > 0 and row.pool_status == "pooled"
+                   and row.edge_fund is not None and row.edge_fund > 0)
+        if not (fund_ok or verified):
+            found.add("no_independent_support")
+    return tuple(code for code in REASON_ORDER if code in found)
+
+
+def classify_candidates(rows, policy: str = "B", *, weight_effective: float = 0.0,
+                        verified: frozenset | set = frozenset(), modes: tuple[str, ...] = ()) -> PoolResult:
+    """逐行给出原始正值池与按 policy 通过的价值池；被挡的正值项保留全量原因。
+    ou 侧重：合格池存在大小球（含主客队进球）时只看大小球，否则按原池。"""
+    if policy not in ("A", "B", "C"):
+        raise ValueError(f"unknown policy {policy}")
+    reasons, flags, positive, passed = {}, {}, [], []
+    for index, row in enumerate(rows, start=1):
+        cid = f"C{index:02d}"
+        reasons[cid] = _row_reasons(row, policy, weight_effective, row.key in verified)
+        notes = []
+        if row.edge_at_median is not None and row.edge_at_median < 0:
+            notes.append("depends_on_price")
+        if row.edge_final is not None and 0 < row.edge_final < THIN_EDGE:
+            notes.append("thin_edge")
+        flags[cid] = tuple(notes)
+        if row.eligible and row.pool_status != "conflict" and row.edge_final is not None and row.edge_final > 0:
+            positive.append(cid)
+            if not reasons[cid]:
+                passed.append(cid)
+    note = ""
+    if "ou" in modes:
+        ou_ids = {f"C{i:02d}" for i, r in enumerate(rows, start=1) if r.market in _OU_MARKETS}
+        if any(cid in ou_ids for cid in positive):
+            passed = [cid for cid in passed if cid in ou_ids]
+            note = "大小球重点：仅在大小球候选中选定"
+        else:
+            note = "大小球重点：大小球无合格候选，按常规选定"
+    return PoolResult(policy, positive, passed, reasons, flags, note)
+
+
+def _key_list(key: tuple) -> list:
+    return [key[0], key[1], key[2]]
+
+
+def observe_pricing(table: Any, policy: str = "B", *, final: DecisionSelection | None = None,
+                    quality: int | None = None, authority: Mapping | None = None,
+                    modes: tuple[str, ...] = ()) -> dict[str, Any]:
+    """观察期第一名：按 edge_final 降序、同值按 ID 数值升序，不调用 Jev。
+    与旧定稿按 key 对齐（不把 C 编号当跨策略主键）。只记录，不改变旧顶层结论。"""
+    from . import candidates as _candidates
+    rows = list(table.priced)
+    weight = float(table.meta.get("weight_effective") or 0.0)
+    authority = dict(authority or {})
+    verified = frozenset(k for k, a in authority.items() if getattr(a, "matched", ()))
+    result = classify_candidates(rows, policy, weight_effective=weight, verified=verified, modes=modes)
+    by_id = {f"C{i:02d}": r for i, r in enumerate(rows, start=1)}
+    obs: dict[str, Any] = {
+        "policy": policy, "weight_effective": weight,
+        "raw_positive": list(result.positive_ids), "passed": list(result.passed_ids),
+        "blocked": [{"id": cid, "key": _key_list(by_id[cid].key), "reasons": list(result.reasons[cid]),
+                     "primary": result.reasons[cid][0]}
+                    for cid in result.positive_ids if cid not in result.passed_ids],
+        "labels": {cid: _candidates.model_label(r) for cid, r in by_id.items()},
+        "flags": {cid: list(f) for cid, f in result.flags.items() if f},
+        "focus_note": result.focus_note,
+        "market_view": _candidates.market_view(table),
+    }
+    if authority:
+        obs["authority"] = {cid: {"signal": a.signal, "matched": list(a.matched),
+                                  "conflicts": list(a.conflicts), "notes": list(a.notes)}
+                            for cid, r in by_id.items() if (a := authority.get(r.key)) is not None}
+    if quality is not None and quality < config.QUALITY_MIN_TO_BET:
+        obs.update({"kind": "pass", "reason": "low_quality", "top": None})
+    elif result.passed_ids:
+        top_id = sorted(result.passed_ids, key=lambda c: (-by_id[c].edge_final, int(c[1:])))[0]
+        obs.update({"kind": "positive", "reason": "passed", "top": _obs_row(top_id, by_id[top_id])})
+    elif result.positive_ids:
+        obs.update({"kind": "positive", "reason": "all_positive_blocked", "top": None})
+    else:
+        obs.update({"kind": "none", "reason": "no_positive_edge", "top": None})
+    if obs["top"] is None:
+        near = [(cid, r) for cid, r in by_id.items() if r.edge_final is not None and r.eligible]
+        if near:
+            cid, r = max(near, key=lambda x: (x[1].edge_final, -int(x[0][1:])))
+            obs["closest"] = {"id": cid, "key": _key_list(r.key), "edge_final": r.edge_final,
+                              "reasons": list(result.reasons[cid])}
+    obs["final_match"] = _final_match(final, rows, obs.get("top"))
+    return obs
+
+
+def _obs_row(cid: str, row: Any) -> dict[str, Any]:
+    return {"id": cid, "key": _key_list(row.key), "play": row.play, "book": row.book,
+            "odds_ref": row.odds_ref, "edge_base": row.edge_base, "edge_final": row.edge_final,
+            "p_final": row.p_final, "edge_at_median": row.edge_at_median,
+            "edge_stress": row.edge_stress, "edge_loo": row.edge_loo}
+
+
+def _final_match(final: DecisionSelection | None, rows: list, top: dict | None) -> dict[str, Any]:
+    """旧定稿与观察第一名按 key 对齐；旧文本追加项无法匹配时列 old_only，不猜。"""
+    if final is None:
+        return {"status": "no_final"}
+    if final.candidate is None:
+        return {"status": "final_pass", "same": top is None}
+    wanted = _normalized_play(final.candidate.play)
+    hits = [r for r in rows if _normalized_play(r.play) == wanted]
+    if len(hits) != 1:
+        return {"status": "old_only", "final_play": final.candidate.play, "same": False}
+    key = _key_list(hits[0].key)
+    return {"status": "matched", "final_key": key, "final_tier": final.tier,
+            "same": bool(top and top["key"] == key)}

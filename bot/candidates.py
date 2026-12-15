@@ -32,6 +32,10 @@ _SUSPECT_EDGE = -0.15
 _SUSPECT_NOTE = "疑似串市场/非可执行副线（两侧 edge 均 < −15%）"
 _NO_LAMBDA_NOTE = "无法估 λ（缺大小球）"
 PRICING_VERSION = "pricing/2"
+# 融合权重（计划 8.1 / 12.2 固定选择方法）：试验只比较 0、0.10、0.20；观察页暂显示 0.10。
+# 正式决策只能用通过第 12 节时间外验证的权重，验证前保持 0（只用市场基线）。
+OBSERVE_WEIGHT = 0.10
+ACTIVE_WEIGHT = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +101,7 @@ class PricedRow:
     loo_status: str = ""                  # ok / unavailable / not_computed
     spread_minutes: float | None = None   # 同线完整报价的抓取时间跨度
     stale_minutes: float | None = None    # 参考报价抓取时距上游最后更新
+    pool_status: str = ""                 # market_only / pooled / support_mismatch / conflict
 
     @property
     def key(self) -> tuple[str, str, float | None]:
@@ -514,8 +519,15 @@ def build_table_from_quotes(quotes: list[Quote], league: str = "", home: str = "
         if mk.matrix is not None:
             goals_state = _goals_state(lam_split, lam, mk.p1x2, mk.matrix, sorted(mk.ah_groups),
                                        mk.ou_rows, fit)
-        priced = _attach_fund(priced, pricing_input, meta)
-        priced = _sensitivity(priced, mk, cur, fit, league)
+        fund = _fund_source(pricing_input, meta)
+        weight = pricing_input.weight if fund is not None else 0.0
+        meta.update({"weight": pricing_input.weight, "weight_effective": weight,
+                     "model_status": ("pooled" if weight > 0 else
+                                      "market_only:" + ("weight_zero" if fund is not None
+                                                        else meta.get("fund_status", "missing")))})
+        priced = _attach_fund(priced, fund)
+        priced = _pool_rows(priced, mk, fit, fund, weight)
+        priced = _sensitivity(priced, mk, cur, fit, league, fund, weight)
     return CandidateTable(node=node, bookmaker=base, snapshot=snap,
                           rows=[_candidate(r) for r in priced], lam_total=lam,
                           priced=priced, meta=meta, quotes_used=list(out.used.values()),
@@ -530,7 +542,7 @@ def _minutes(a, b) -> float | None:
 
 
 def _sensitivity(rows: list[PricedRow], mk: _Market, cur: list[Quote], fit: goals_model.FitOptions,
-                 league: str) -> list[PricedRow]:
+                 league: str, fund=None, weight: float = 0.0) -> list[PricedRow]:
     """计划 7.3：中位价、−2% 压力、留一法（仅正值行）、同线抓取跨度与上游停更时长。
     只在同一节点、相同盘口和同一结算范围内比较；留一法固定节点/盘口/主客/价格，不重挑线、不递归。"""
     without: dict[str, _Market] = {}
@@ -554,38 +566,120 @@ def _sensitivity(rows: list[PricedRow], mk: _Market, cur: list[Quote], fit: goal
             if row.book not in without:
                 without[row.book] = _market([q for q in cur if q.bookmaker != row.book], fit, strict=True)
             rest = without[row.book]
-            base, _src, _why = _states_for(rest, row.market, row.side, row.line, fit)
-            if base is None or len(_group_for(rest, row.market, row.side, row.line)) < 2:
+            final, _status = _pooled(rest, row.market, row.side, row.line, fit, fund, weight)
+            if final is None or len(_group_for(rest, row.market, row.side, row.line)) < 2:
                 changes["loo_status"] = "unavailable"
             else:
-                final = _final_states(base, row.s_fund, row)
                 changes["edge_loo"] = goals_model.edge_from_states(final, row.odds_ref)
                 changes["loo_status"] = "ok"
         out.append(replace(row, **changes))
     return out
 
 
-def _final_states(base: dict, fund: dict | None, row: PricedRow) -> dict:
-    """留一法重建后的实际计算分布（与正常行同一规则）。"""
-    return goals_model.complete_states(base)
+def _pooled(mk: _Market, market: str, side: str, line: float | None, fit: goals_model.FitOptions,
+            fund, weight: float) -> tuple[dict | None, str]:
+    """实际计算用分布 s_final（计划 8.1，每组只融合一次）：
+    · 胜平负三项一起融合；|让球| ≤ 0.5 由融合后的胜平负拆五态，不再单独融合；
+    · 双进、半球大小球与单队进球按二元成组融合；
+    · 其余让球 / 大小球按同一侧完整五态融合后镜像（走盘不并入输）。
+    w=0 或无独立预测时原样返回市场基线；支撑不一致保留基线并标 support_mismatch。"""
+    base, _src, _why = _states_for(mk, market, side, line, fit)
+    if base is None:
+        return None, "unpriced"
+    base = goals_model.complete_states(base)
+    if fund is None or weight <= 0:
+        return base, "market_only"
+    home_line = None if line is None else (line if side in ("home", "over", "yes") or market != "ah"
+                                           else -line + 0.0)
+    if market == "h2h" or (market == "ah" and abs(home_line) <= 0.5 + 1e-9):
+        sides = ("home", "draw", "away")
+        f = [fund("h2h", s, None)["win"] for s in sides]
+        pooled = goals_model.pool_distribution(dict(zip(sides, mk.p1x2)), dict(zip(sides, f)), weight)
+        if pooled is None:
+            return base, "support_mismatch"
+        if market == "h2h":
+            return goals_model.binary_states(pooled[side]), "pooled"
+        st = goals_model.complete_states(_ah_states_1x2(home_line, *(pooled[s] for s in sides)))
+        return (st if side == "home" else goals_model.mirror_states(st)), "pooled"
+    half = line is not None and abs(line * 2) % 2 == 1
+    if market in ("btts", "ou_home", "ou_away") or (market == "ou" and half):
+        fs = fund(market, side, line)
+        pooled = goals_model.pool_distribution({"x": base["win"], "y": base["lose"]},
+                                               {"x": fs["win"], "y": fs["lose"]}, weight)
+        if pooled is None:
+            return base, "support_mismatch"
+        return goals_model.binary_states(pooled["x"]), "pooled"
+    ref_side = "home" if market == "ah" else "over"
+    ref_line = home_line if market == "ah" else line
+    ref_base, _s, _w = _states_for(mk, market, ref_side, ref_line, fit)
+    pooled = goals_model.pool_distribution(goals_model.complete_states(ref_base),
+                                           fund(market, ref_side, ref_line), weight)
+    if pooled is None:
+        return base, "support_mismatch"
+    return (pooled if side == ref_side else goals_model.mirror_states(pooled)), "pooled"
 
 
-def _attach_fund(rows: list[PricedRow], pricing_input: PricingInput, meta: dict) -> list[PricedRow]:
-    """独立基本面分布（计划 6.2）：只读赛前快照，不读本场任何赔率；缺输入时写明原因，
-    不填默认 λ，也不拿盘口 λ 冒充独立预测。"""
+def _pool_rows(rows: list[PricedRow], mk: _Market, fit: goals_model.FitOptions, fund,
+               weight: float) -> list[PricedRow]:
+    out = []
+    for row in rows:
+        if row.s_base is None:
+            out.append(replace(row, pool_status="unpriced"))
+            continue
+        final, status = _pooled(mk, row.market, row.side, row.line, fit, fund, weight)
+        terms = goals_model.pricing_terms(final)
+        out.append(replace(row, s_final=final, p_final=terms.p_eff,
+                           edge_final=goals_model.edge_from_states(final, row.odds_ref),
+                           fair_odds=terms.fair_odds, price_room=terms.price_room(row.odds_ref),
+                           pool_status=status))
+    return _mark_conflicts(out)
+
+
+def _mark_conflicts(rows: list[PricedRow]) -> list[PricedRow]:
+    """不同盘口各自估计后的一致性：让球主队全赢率随受让增加不降、大球全赢率随线升高不升。
+    冲突的行只观察（pool_status=conflict）。镜像与胜平负互斥由构造保证。"""
+    bad: set[int] = set()
+    for market, ref_side, rising in (("ah", "home", True), ("ou", "over", False)):
+        refs = sorted(((r.line, i) for i, r in enumerate(rows)
+                       if r.market == market and r.side == ref_side and r.s_final is not None),
+                      key=lambda x: x[0])
+        for (l1, i1), (l2, i2) in zip(refs, refs[1:]):
+            w1, w2 = rows[i1].s_final["win"], rows[i2].s_final["win"]
+            if (rising and w2 < w1 - 1e-12) or (not rising and w2 > w1 + 1e-12):
+                bad |= {i for i, r in enumerate(rows)
+                        if r.market == market and _ref_line(r) in (l1, l2)}
+    return [replace(r, pool_status="conflict") if i in bad else r for i, r in enumerate(rows)]
+
+
+def _ref_line(row: PricedRow) -> float | None:
+    """让球统一到主队视角盘口；其他玩法原样。"""
+    if row.market == "ah" and row.side == "away" and row.line is not None:
+        return -row.line + 0.0
+    return row.line
+
+
+def _fund_source(pricing_input: PricingInput, meta: dict):
+    """独立基本面分布（计划 6.2）：只读赛前快照，不读本场任何赔率；缺输入时写明原因并返回 None，
+    不填默认 λ，也不拿盘口 λ 冒充独立预测。返回 (market, side, line) → 五态 的函数。"""
     snap = pricing_input.form_snapshot
     if snap is None or pricing_input.form_status != "ok":
         meta["fund_status"] = pricing_input.form_status
-        return rows
+        return None
     lam_h, lam_a = form_model.fundamental_lambdas(snap)
     matrix = form_model.fund_matrix(lam_h, lam_a)
     meta.update({"fund_status": "ok", "lam_home_fund": lam_h, "lam_away_fund": lam_a,
                  "lam_home_gap": None if meta.get("lam_home") is None else lam_h - meta["lam_home"],
                  "lam_away_gap": None if meta.get("lam_away") is None else lam_a - meta["lam_away"],
                  "fund_outcome": goals_model.outcome_probs(matrix)})
+    return lambda market, side, line: form_model.fund_states(matrix, market, side, line)
+
+
+def _attach_fund(rows: list[PricedRow], fund) -> list[PricedRow]:
+    if fund is None:
+        return rows
     out = []
     for row in rows:
-        st = form_model.fund_states(matrix, row.market, row.side, row.line)
+        st = fund(row.market, row.side, row.line)
         if st is None:
             out.append(row)
             continue
@@ -619,6 +713,49 @@ def _goals_state(lam_split, lam, p1x2, matrix, ah_lines, ou_rows, fit) -> dict:
     return st
 
 
+MODEL_LABELS = {
+    "model_turned_positive": "模型使估值转正",
+    "price_and_model": "报价有优势，模型增强",
+    "price_led": "报价主导，模型未增强",
+    "model_turned_nonpositive": "模型使估值转为非正",
+    "no_positive": "无正期望",
+    "market_only": "仅市场估值",
+    "unpriced": "无法定价",
+}
+
+
+def model_label(row: PricedRow) -> str:
+    """计划 8.2：同一候选、同一参考价下，把收益拆成「报价」与「模型」两部分。
+    model_delta = edge_final − edge_base（单位收益改变量）；p_fund − p_market 另报，不混用。"""
+    if row.edge_base is None or row.edge_final is None:
+        return "unpriced"
+    if row.pool_status != "pooled":
+        return "market_only"
+    b, f = row.edge_base, row.edge_final
+    if b <= 0:
+        return "model_turned_positive" if f > 0 else "no_positive"
+    if f <= 0:
+        return "model_turned_nonpositive"
+    return "price_and_model" if f - b > 0 else "price_led"
+
+
+def market_view(table: CandidateTable) -> dict | None:
+    """市场最可能赛果（1X2 中 p_market 最大者）。它与盘口热度不是一回事，热度另由 market_facts 给出；
+    只有同一市场同一盘口才谈是否偏离主流，不把受让或大球写成「预测某队胜」。"""
+    h2h = [r for r in table.priced if r.market == "h2h" and r.p_market is not None]
+    if not h2h:
+        return None
+    top = max(h2h, key=lambda r: r.p_market)
+    view = {"side": top.side, "p_market": top.p_market}
+    fund = table.meta.get("fund_outcome")
+    if fund:
+        side = max(("home", "draw", "away"), key=lambda s: fund[s])
+        view.update({"fund_side": side, "p_fund": fund[side],
+                     "gap": {s: fund[s] - next(r.p_market for r in h2h if r.side == s)
+                             for s in ("home", "draw", "away") if any(r.side == s for r in h2h)}})
+    return view
+
+
 def _row_payload(index: int, row: PricedRow) -> dict:
     return {"id": f"C{index:02d}", "market": row.market, "side": row.side, "line": row.line,
             "play": row.play, "book": row.book, "node": row.node, "snapshot": row.snapshot,
@@ -632,7 +769,12 @@ def _row_payload(index: int, row: PricedRow) -> dict:
             "eligible": row.eligible, "reason": row.reason, "book_role": row.book_role,
             "edge_at_median": row.edge_at_median, "edge_stress": row.edge_stress,
             "edge_loo": row.edge_loo, "loo_status": row.loo_status,
-            "spread_minutes": row.spread_minutes, "stale_minutes": row.stale_minutes}
+            "spread_minutes": row.spread_minutes, "stale_minutes": row.stale_minutes,
+            "pool_status": row.pool_status, "label": model_label(row),
+            "model_delta": (None if row.edge_base is None or row.edge_final is None
+                            else row.edge_final - row.edge_base),
+            "p_fund_gap": (None if row.p_fund is None or row.p_market is None
+                           else row.p_fund - row.p_market)}
 
 
 def pricing_payload(table: CandidateTable, observation: dict | None = None) -> dict:

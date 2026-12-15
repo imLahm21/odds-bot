@@ -270,5 +270,152 @@ class PoissonFixTests(unittest.TestCase):
         self.assertIn("2.25 球线", goals_model.format_states_block(v2.goals_state))
 
 
+def _form_input(weight):
+    from test_fundamentals import ALL_TEAMS, FORM_KW, KICKOFF, _league_table
+    from bot import form_model, fundamentals
+    data, status = fundamentals.make_form_snapshot(_league_table(), expected_team_ids=ALL_TEAMS, **FORM_KW)
+    snap, why = form_model.usable_snapshot(data, status, KICKOFF)
+    return candidates.PricingInput(form_snapshot=snap, form_status=why, weight=weight)
+
+
+def v2_table(weight=0.0, **kw):
+    return candidates.build_table_from_quotes(market_facts.rows_from_csv(market_csv(**kw)), "Premier League",
+                                              "H", "A", pricing_input=_form_input(weight))
+
+
+class PoolingTests(unittest.TestCase):
+    def test_pool_distribution_contract(self):
+        pooled = goals_model.pool_distribution({"a": 0.5, "b": 0.5}, {"a": 0.6, "b": 0.4}, 0.20)
+        self.assertAlmostEqual(pooled["a"], 0.52026215, places=8)
+        base = {"h": 0.5, "d": 0.3, "a": 0.2}
+        self.assertEqual(goals_model.pool_distribution(base, {"h": 0.2, "d": 0.2, "a": 0.6}, 0.0), base)
+        same = goals_model.pool_distribution(base, base, 0.2)
+        for k in base:
+            self.assertAlmostEqual(same[k], base[k], places=12)
+        five = goals_model.pool_distribution({"win": .4, "half_win": .2, "push": 0, "half_lose": 0, "lose": .4},
+                                             {"win": .5, "half_win": .1, "push": 0, "half_lose": 0, "lose": .4}, .1)
+        self.assertEqual((five["push"], five["half_lose"]), (0.0, 0.0))     # 结构性零保留
+        self.assertAlmostEqual(sum(five.values()), 1.0, places=12)
+        self.assertIsNone(goals_model.pool_distribution({"x": 0.0, "y": 1.0}, {"x": 0.1, "y": 0.9}, 0.1))
+
+    def test_rows_pool_once_per_group(self):
+        t = v2_table(0.2)
+        rows = {r.key: r for r in t.priced}
+        h2h = [rows[("h2h", s, None)] for s in ("home", "draw", "away")]
+        self.assertAlmostEqual(sum(r.s_final["win"] for r in h2h), 1.0, places=12)
+        self.assertTrue(all(r.pool_status == "pooled" for r in t.priced))
+        home_q = rows[("ah", "home", -0.25)]
+        self.assertAlmostEqual(home_q.s_final["win"], h2h[0].s_final["win"], places=12)   # ±0.25 由融合后胜平负拆
+        self.assertAlmostEqual(home_q.s_final["half_lose"], h2h[1].s_final["win"], places=12)
+        quarter = rows[("ou", "over", 2.75)]                          # 五态融合后镜像
+        self.assertEqual(rows[("ou", "under", 2.75)].s_final, goals_model.mirror_states(quarter.s_final))
+        self.assertGreater(quarter.s_final["half_win"], 0)
+        self.assertNotEqual(quarter.s_final, quarter.s_base)
+        for r in t.priced:
+            self.assertAlmostEqual(r.edge_final, goals_model.edge_from_states(r.s_final, r.odds_ref), places=12)
+        self.assertEqual(t.meta["model_status"], "pooled")
+
+    def test_weight_zero_or_missing_model_returns_market(self):
+        t = v2_table(0.0)
+        self.assertTrue(all(r.s_final == r.s_base and r.edge_final == r.edge_base for r in t.priced))
+        self.assertEqual(t.meta["model_status"], "market_only:weight_zero")
+        self.assertTrue(all(candidates.model_label(r) == "market_only" for r in t.priced))
+        bare = candidates.build_table_from_quotes(market_facts.rows_from_csv(market_csv()), "Premier League",
+                                                  "H", "A", pricing_input=candidates.PricingInput(weight=0.2))
+        self.assertEqual(bare.meta["model_status"], "market_only:missing_snapshot")
+        self.assertEqual(bare.meta["weight_effective"], 0.0)
+
+    def test_model_labels(self):
+        row = v2_table(0.1).priced[0]
+        cases = {(-0.01, 0.01): "model_turned_positive", (0.01, 0.02): "price_and_model",
+                 (0.02, 0.01): "price_led", (0.01, -0.01): "model_turned_nonpositive",
+                 (-0.02, -0.01): "no_positive"}
+        for (b, f), label in cases.items():
+            self.assertEqual(candidates.model_label(replace(row, edge_base=b, edge_final=f)), label)
+        self.assertEqual(candidates.model_label(replace(row, pool_status="market_only")), "market_only")
+
+    def test_conflicting_lines_are_observation_only(self):
+        t = v2_table(0.0)
+        rows = list(t.priced)
+        ou = [i for i, r in enumerate(rows) if r.market == "ou" and r.side == "over"]
+        lo, hi = sorted(ou, key=lambda i: rows[i].line)
+        rows[hi] = replace(rows[hi], s_final={**rows[hi].s_final, "win": rows[lo].s_final["win"] + 0.05})
+        marked = candidates._mark_conflicts(rows)
+        self.assertEqual({r.pool_status for r in marked if r.market == "ou"}, {"conflict"})
+        self.assertNotIn("conflict", {r.pool_status for r in marked if r.market != "ou"})
+
+
+class ClassificationTests(unittest.TestCase):
+    def setUp(self):
+        self.table = v2_table(0.1)
+
+    def _with(self, index, **changes):
+        rows = list(self.table.priced)
+        rows[index] = replace(rows[index], **changes)
+        return rows
+
+    def test_policy_a_b_c_reasons(self):
+        good = dict(edge_final=0.03, edge_base=0.02, edge_fund=0.04, n_books=5, book_role="primary",
+                    spread_minutes=10.0, loo_status="ok", edge_loo=0.02, edge_stress=0.01,
+                    pool_status="pooled", eligible=True)
+        rows = self._with(4, **good)
+        for policy in ("A", "B", "C"):
+            res = td.classify_candidates(rows, policy, weight_effective=0.1)
+            self.assertIn("C05", res.passed_ids, policy)
+        weak = self._with(4, **{**good, "n_books": 2, "book_role": "other", "spread_minutes": 90.0,
+                                "loo_status": "unavailable", "edge_stress": -0.01, "edge_fund": -0.01})
+        a = td.classify_candidates(weak, "A", weight_effective=0.1)
+        b = td.classify_candidates(weak, "B", weight_effective=0.1)
+        c = td.classify_candidates(weak, "C", weight_effective=0.1)
+        self.assertIn("C05", a.passed_ids)
+        self.assertEqual(b.reasons["C05"], ("few_books", "other_book", "stale_group", "loo_missing",
+                                            "stress_nonpositive"))
+        self.assertEqual(c.reasons["C05"][-1], "no_independent_support")
+        self.assertIn("C05", b.positive_ids)
+        verified = td.classify_candidates(self._with(4, **{**good, "edge_fund": -0.01}), "C",
+                                          weight_effective=0.1, verified={self.table.priced[4].key})
+        self.assertIn("C05", verified.passed_ids)
+
+    def test_flags_explain_without_blocking(self):
+        rows = self._with(4, edge_final=0.03, edge_at_median=-0.02)
+        res = td.classify_candidates(rows, "A")
+        self.assertEqual(res.flags["C05"], ("depends_on_price", "thin_edge"))
+        self.assertIn("C05", res.passed_ids)
+
+    def test_ou_focus_limits_pool_only_when_totals_are_positive(self):
+        good = dict(edge_final=0.03, edge_base=0.03, eligible=True, pool_status="pooled")
+        rows = self._with(4, **good)
+        ou_index = next(i for i, r in enumerate(rows) if r.market == "ou")
+        rows[ou_index] = replace(rows[ou_index], **good)
+        res = td.classify_candidates(rows, "A", modes=("ou",))
+        self.assertEqual(res.passed_ids, (f"C{ou_index + 1:02d}",))
+        only_h2h = td.classify_candidates(self._with(4, **good), "A", modes=("ou",))
+        self.assertEqual(only_h2h.passed_ids, ("C05",))
+
+    def test_observation_records_blocked_positives_and_final_alignment(self):
+        rows = self._with(4, edge_final=0.03, eligible=True, n_books=2)
+        table = replace_table(self.table, rows)
+        final = td.DecisionSelection(selected_id="C02", candidate=td.DecisionCandidate(
+            "C02", rows[4].play, rows[4].odds_ref, 0.5, 0.5, 0.03, "eligible", ""),
+            source="edge_max", fallback_reason="", evidence="none", confidence_score=None, k=0.125,
+            stake=0.1, candidates=(), positive_ids=(), tier="value")
+        obs = td.observe_pricing(table, "B", final=final, quality=100)
+        self.assertEqual((obs["kind"], obs["reason"], obs["top"]), ("positive", "all_positive_blocked", None))
+        self.assertEqual(obs["blocked"][0]["primary"], "few_books")
+        self.assertEqual(obs["final_match"]["status"], "matched")      # 按 key 对齐，不看 C 编号
+        self.assertFalse(obs["final_match"]["same"])
+        self.assertIn("closest", obs)
+        passed = td.observe_pricing(table, "A", final=final, quality=100)
+        self.assertEqual(passed["top"]["id"], "C05")
+        self.assertTrue(passed["final_match"]["same"])
+        low = td.observe_pricing(table, "A", final=final, quality=30)
+        self.assertEqual((low["kind"], low["reason"]), ("pass", "low_quality"))
+
+
+def replace_table(table, rows):
+    from dataclasses import replace as dc_replace
+    return dc_replace(table, priced=rows)
+
+
 if __name__ == "__main__":
     unittest.main()
