@@ -46,7 +46,7 @@ def build_pricing(csv_text: str, league: str, home: str, away: str, pricing_inpu
     table = candidates.build_table_from_quotes(quotes, league, home, away, pricing_input=pricing_input)
     if table is None:
         return None
-    facts = market_facts.build_facts(quotes, league)
+    facts = market_facts.build_facts(table.prematch_quotes, league)
     triggers = hypotheses.evaluate(facts)
     directions = tuple(hypotheses.verified_directions(facts, triggers, hypotheses.registry_status()))
     heat = {"side": facts.heat_side, "pp": facts.heat_pp, "big": facts.big_heat}
@@ -111,12 +111,12 @@ def finalize_decision(report: str, home: str = "", away: str = "",
     writer_model：实际出稿模型名，active 时只写进 decision_final（统计按模型拆开），
     不参与选择；shadow 不用。
     pricing（DECISION_V2_MODE 生效时由调用方构造）：observe 附观察记录；active 改由新版程序池定稿。
-    任何异常都退回原报告，不影响精算主流程。"""
+    新版正式定价不可用时空仓。复盘盲推不传定价，沿用原路径。"""
     mode = config.TYPESAFE_DECISION_MODE
     if mode == "off" or not (report or "").strip():
         return report
-    v2 = config.decision_v2_mode() if pricing is not None else "off"
-    if mode == "active" and v2 == "active":
+    v2 = config.decision_v2_mode()
+    if v2 == "active" and (pricing is not None or count_explore):
         return _finalize_v2(report, home, away, league, pricing, modes=modes,
                             writer_model=writer_model)
     if mode == "shadow":
@@ -137,7 +137,7 @@ def finalize_decision(report: str, home: str = "", away: str = "",
             return report
         if selection.tier == "explore" and count_explore:
             _count_explore()
-        if v2 == "observe":
+        if v2 == "observe" and pricing is not None:
             selection = _observe(selection, report, pricing, tuple(modes or ()))
         return typesafe_decisions.apply_selection(report, selection)
     except Exception as exc:
@@ -145,10 +145,12 @@ def finalize_decision(report: str, home: str = "", away: str = "",
         return report
 
 
-def _finalize_v2(report: str, home: str, away: str, league: str, pricing: PricingBundle, *,
+def _finalize_v2(report: str, home: str, away: str, league: str, pricing: PricingBundle | None, *,
                  modes: tuple[str, ...], writer_model: str) -> str:
     """active：新版程序池定稿，只定稿一次。表格对不上 → 明确 PASS（table_mismatch）。
     探索只记录在 pricing_v2，不占当日额度、不下真实注。"""
+    if pricing is None:
+        return typesafe_decisions.pricing_failed_pass(report, writer_model)
     try:
         selection = typesafe_decisions.select_v2(
             report, pricing.table, home, away, league, directions=pricing.directions,
@@ -160,8 +162,8 @@ def _finalize_v2(report: str, home: str, away: str, league: str, pricing: Pricin
         typesafe_decisions.log_selection(report, selection)
         return typesafe_decisions.apply_selection_v2(report, selection, pricing.table)
     except Exception as exc:
-        log.warning("新版定稿失败（%s），保留原报告", type(exc).__name__)
-        return report
+        log.warning("新版定稿失败（%s），本场空仓", type(exc).__name__)
+        return typesafe_decisions.pricing_failed_pass(report, writer_model)
 
 
 FOCUS_MISSING_SECTION_9_NOTE = "\n\n> ⚠️ 模型未输出「### 9. 侧重专题」，本次侧重可能未被回应。"

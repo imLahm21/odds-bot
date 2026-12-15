@@ -392,6 +392,26 @@ class ClassificationTests(unittest.TestCase):
         only_h2h = td.classify_candidates(self._with(4, **good), "A", modes=("ou",))
         self.assertEqual(only_h2h.passed_ids, ("C05",))
 
+    def test_focus_after_filters_keeps_fallback_and_explains_omissions(self):
+        good = dict(edge_final=0.04, eligible=True, n_books=4, book_role="primary",
+                    spread_minutes=5, loo_status="ok", edge_loo=0.03, edge_stress=0.01)
+        rows = [replace(self.table.priced[i], **good) for i in (4, 7)]
+        table = replace_table(self.table, rows)
+        obs = td.observe_pricing(table, modes=("ou",))
+        self.assertEqual(obs["passed"], ["C02"])
+        self.assertEqual(obs["blocked"][0]["primary"], "focus_ou")
+        rows[1] = replace(rows[1], n_books=2)
+        self.assertEqual(td.observe_pricing(replace_table(self.table, rows), modes=("ou",))["passed"], ["C01"])
+
+    def test_time_cutoff_precedes_node_selection(self):
+        quote = next(q for q in market_facts.rows_from_csv(market_csv()) if q.market == "h2h")
+        early = replace(quote, node="临场④", snapshot="2026-12-13T15:00:00Z")
+        for cutoff in ("15:30:00", "17:00:00"):
+            pin = candidates.PricingInput(kickoff_utc="2026-12-13T15:58:00Z",
+                                          asof_utc="2026-12-13T" + cutoff + "Z")
+            self.assertEqual(candidates.build_table_from_quotes([early, quote], pricing_input=pin).node,
+                             "临场④")
+
     def test_observation_records_blocked_positives_and_final_alignment(self):
         rows = self._with(4, edge_final=0.03, eligible=True, n_books=2)
         table = replace_table(self.table, rows)

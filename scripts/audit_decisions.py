@@ -443,9 +443,10 @@ def _db_samples(sources, records, since, until, limit):
     return samples, gaps
 
 
-def _report_samples(root: Path | None, records):
+def _report_samples(root: Path | None, records, since=None, until=None):
     """含 pricing_v2 的赛前报告 → 样本；旧报告只列为 report_only（只验文本决定与金额）。"""
     from bot import typesafe_decisions as td
+    from bot.market_facts import utc_stamp
     import backtest_hypotheses as bt
     out, only = [], []
     if root is None or not root.exists():
@@ -458,14 +459,23 @@ def _report_samples(root: Path | None, records):
         if not pricing or not fid:
             only.append(sample_key(path))
             continue
-        asof = pricing["input"].get("asof_utc") or ""
+        meta = pricing["input"]
+        asof, kickoff = utc_stamp(meta.get("asof_utc")), utc_stamp(meta.get("kickoff_utc"))
+        if meta.get("run_kind") != "prematch" or not asof or not kickoff or asof >= kickoff:
+            continue
+        day = kickoff[:10]
+        if (since and day < since) or (until and day > until):
+            continue
+        fid = int(fid)
         if fid not in latest or asof > latest[fid]["asof"]:
-            score, reason = bt.regular_score(records.get(int(fid)))
-            latest[fid] = {"kind": "report_v2", "fixture_id": int(fid), "source": sample_key(path),
-                           "day": (pricing["input"].get("kickoff_utc") or "")[:10],
-                           "kickoff": pricing["input"].get("kickoff_utc") or "", "asof": asof,
+            score, reason = bt.regular_score(records.get(fid))
+            rows = [_row_ns(r) for r in pricing["rows"]]
+            authority = (pricing.get("observation") or {}).get("authority", {})
+            latest[fid] = {"kind": "report_v2", "fixture_id": fid, "source": sample_key(path),
+                           "day": day, "kickoff": kickoff, "asof": asof,
                            "score": score, "missing": None if score else reason,
-                           "rows": [_row_ns(r) for r in pricing["rows"]], "meta": pricing["input"]}
+                           "verified": {r.key for r in rows if authority.get(r.id, {}).get("matched")},
+                           "rows": rows, "meta": meta}
     out = list(latest.values())
     return out, only
 
@@ -475,11 +485,12 @@ def _h2h_probs(rows, attr="p_market") -> dict | None:
     return probs if len(probs) == 3 else None
 
 
-def _picks(samples, policy, weight=0.0):
+def _picks(samples, policy):
     from bot import typesafe_decisions as td
     picks = []
     for s in samples:
-        res = td.classify_candidates(s["rows"], policy, weight_effective=weight)
+        res = td.classify_candidates(s["rows"], policy, weight_effective=s["meta"].get("weight_effective", 0),
+                                     verified=s.get("verified", ()))
         if not res.passed_ids:
             continue
         by_id = {f"C{i:02d}": r for i, r in enumerate(s["rows"], start=1)}
@@ -518,14 +529,17 @@ def _market_scores(samples):
             ranked = sorted(probs, key=lambda k: -probs[k])
             for rank, side in enumerate(ranked):
                 calib.append((probs[side], int(side == actual), ("最热", "次热", "最低")[rank]))
+        per_market = {}
         for r in s["rows"]:
             if r.market == "h2h" or r.side != _REF_SIDE.get(r.market) or r.s_base is None:
                 continue
             res = settle_key(r.key, s["score"])
             if res is None:
                 continue
-            b, ll = score_states(r.s_base, _STATE_OF[res])
-            out.setdefault(_GROUP_OF[r.market], {}).setdefault(seg, []).append((b, ll))
+            per_market.setdefault(_GROUP_OF[r.market], []).append(score_states(r.s_base, _STATE_OF[res]))
+        for group, values in per_market.items():
+            means = tuple(statistics.fmean(metric) for metric in zip(*values))
+            out.setdefault(group, {}).setdefault(seg, []).append(means)
     return out, calib
 
 
@@ -612,8 +626,11 @@ def evaluate(args) -> tuple[str, dict]:
     records = bt.load_score_records(Path(args.scores) if args.scores else None)
     sources = [(Path(p), args.table) for p in (args.db or [])]
     db_samples, gaps = _db_samples(sources, records, args.since, args.until, args.limit) if sources else ([], {})
-    rep_samples, report_only = _report_samples(Path(args.root) if args.root else None, records)
-    samples = db_samples + [s for s in rep_samples if s["score"]]
+    rep_samples, report_only = _report_samples(Path(args.root) if args.root else None, records,
+                                              args.since, args.until)
+    by_fixture = {s["fixture_id"]: s for s in db_samples}
+    by_fixture.update({s["fixture_id"]: s for s in rep_samples if s["score"]})
+    samples = sorted(by_fixture.values(), key=lambda s: (s["kickoff"], s["fixture_id"]))[:args.limit or None]
     segments = split_days([s["day"] for s in samples])
     for s in samples:
         s["segment"] = segments.get(s["day"], "all")
@@ -626,6 +643,7 @@ def evaluate(args) -> tuple[str, dict]:
           f"缺常规时间比分 {gaps.get('missing_score', 0)} 场，无法建表 {gaps.get('no_table', 0)} 场",
           f"- 含 pricing_v2 的赛前报告：{len(rep_samples)} 份（其中缺比分 {len(data['inputs']['report_v2_missing_score'])}）；"
           f"只有文本决定的旧报告 {len(report_only)} 份（report_only：只验文本决定与金额，见 baseline）",
+          f"- 同场优先保留赛前报告，去重并应用场数限制后实际评估 {len(samples)} 场。",
           "- 真实成交记录：未提供（真实成交 ROI 无样本，参考价收益不能代替）"]
     fund = [s for s in samples if any(getattr(r, "s_fund", None) for r in s["rows"])]
     md.append(f"- 完整赛前基本面快照样本：{len(fund)} 场"
@@ -681,7 +699,7 @@ def evaluate(args) -> tuple[str, dict]:
            "", "## 计算口径 R 组", ""] + _r_groups(samples, args.r2_limit)
     md += ["", "## 结论边界", "",
            "- 以上只覆盖本机只读缓存；参考价收益不是成交收益，未提供 --prices 时不输出可执行收益。",
-           "- 独立模型、融合权重与 C 规则的独立支持需要赛前基本面快照，当前样本无法检验，正式启用前不得自行挑权重。"]
+           "- 本次评估使用已归档的权重和方向证据，未做独立模型与融合权重的时间外择优检验。"]
     if args.prices:
         md += ["", "## 实价复核", ""] + _price_review(Path(args.prices), picks["B"], samples)
     return "\n".join(md) + "\n", data

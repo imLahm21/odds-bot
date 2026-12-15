@@ -123,6 +123,7 @@ class CandidateTable:
     meta: dict = field(default_factory=dict)       # 表级：λ、版本、时点等，只存一次
     quotes_used: list[dict] = field(default_factory=list)
     goals_state: dict | None = None                # 新口径：第 7 节「进球分布模型」直接用本表的 λ
+    prematch_quotes: list[Quote] = field(default_factory=list, repr=False)
 
 
 def _avg_devig(pairs: list[tuple[float, ...]]) -> list[float] | None:
@@ -408,13 +409,15 @@ def build_table_from_quotes(quotes: list[Quote], league: str = "", home: str = "
     """读 CSV / 历史库之后的共同计算段。历史库直接传 Quote，不造 Markdown 再解析。
     pricing_input=None 为旧口径（全场基准庄取价、无单队行、无敏感度），结果与旧版一致。"""
     v2 = pricing_input is not None
+    if v2 and (pricing_input.asof_utc or pricing_input.kickoff_utc):
+        asof = market_facts.to_utc(pricing_input.asof_utc)
+        kickoff = market_facts.to_utc(pricing_input.kickoff_utc)
+        quotes = [q for q in quotes if (t := market_facts.to_utc(q.snapshot)) is not None
+                  and (not asof or t <= asof) and (not kickoff or t < kickoff)]
     node = _pick_node([q for q in quotes if q.market in ("ah", "h2h", "ou")])
     if node is None:
         return None
     cur = [q for q in quotes if q.node == node]
-    if v2 and pricing_input.asof_utc:
-        asof = market_facts.utc_stamp(pricing_input.asof_utc)
-        cur = [q for q in cur if (market_facts.utc_stamp(q.snapshot) or "") <= asof]
     books = {q.bookmaker for q in cur}
     base = pick_bookmaker(league, books)
     if base is None:
@@ -512,6 +515,8 @@ def build_table_from_quotes(quotes: list[Quote], league: str = "", home: str = "
     goals_state = None
     priced = out.priced
     if v2:
+        for group in mk.ou_groups.values():
+            out.use(group)
         meta.update({"fixture_id": pricing_input.fixture_id, "kickoff_utc": pricing_input.kickoff_utc,
                      "asof_utc": pricing_input.asof_utc, "league_id": pricing_input.league_id,
                      "season": pricing_input.season, "run_kind": pricing_input.run_kind,
@@ -531,7 +536,7 @@ def build_table_from_quotes(quotes: list[Quote], league: str = "", home: str = "
     return CandidateTable(node=node, bookmaker=base, snapshot=snap,
                           rows=[_candidate(r) for r in priced], lam_total=lam,
                           priced=priced, meta=meta, quotes_used=list(out.used.values()),
-                          goals_state=goals_state)
+                          goals_state=goals_state, prematch_quotes=quotes if v2 else [])
 
 
 STRESS_FACTOR = 0.98        # 统一的价格下降 2% 试验（不是 BCG 实测折扣）

@@ -111,6 +111,34 @@ def _odds_db(path, fixtures, quotes):
 
 
 class AuditEvaluateTests(unittest.TestCase):
+    def test_mixed_sources_count_one_prematch_report_per_fixture(self):
+        import json
+        from bot import candidates
+        from test_typesafe_decisions import _v2_fixture
+        table, _ = _v2_fixture()
+        payload = candidates.pricing_payload(table)
+        kickoff = "2026-12-13T16:30:00Z"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / "sample.db"
+            _odds_db(db, [(5, kickoff)], [(5, "2026-12-13T15:00:00Z", "Pinnacle", 2, 3, 4)])
+            (root / "scores.json").write_text(json.dumps([dict(id=5, status="FT", home=1, away=1)]))
+            for name, time in (("before", "16:00"), ("after", "16:40")):
+                payload["input"].update(fixture_id=5, kickoff_utc=kickoff,
+                                        asof_utc=f"2026-12-13T{time}:00Z", run_kind="prematch")
+                data = json.dumps(dict(schema="decision_final/1", pricing_v2=payload))
+                (root / f"{name}_report.md").write_text(f"<!-- decision_final {data} -->")
+            args = SimpleNamespace(root=tmp, db=[db], table="odds_node_last", scores=tmp, prices=None,
+                                   since=None, until=None, limit=None, r2_limit=0)
+            md, data = audit.evaluate(args)
+            self.assertIn("| 胜平负 | late | 1 |", md)
+            self.assertIn("| 让球 | late | 1 |", md)
+            self.assertEqual(data["selection"]["A:all"]["n"], 1)
+            args.since = "2026-12-14"
+            self.assertEqual(audit.evaluate(args)[1]["selection"]["A:all"]["n"], 0)
+            (root / "before_report.md").unlink()
+            self.assertFalse(audit._report_samples(root, {})[0])
+
     def test_days_split_into_whole_day_segments(self):
         days = [f"2026-10-{d:02d}" for d in range(1, 11)] + ["2026-10-01", "2026-10-10"]
         seg = audit.split_days(days)
@@ -152,7 +180,8 @@ class AuditEvaluateTests(unittest.TestCase):
             _odds_db(a, [(1, kick), (2, kick)],
                      [(fid, "2026-10-05T10:00:00Z", bk, h, d, aw) for fid in (1, 2) for bk, h, d, aw in books])
             _odds_db(b, [(1, kick)], [(1, "2026-10-05T11:00:00Z", bk, h, d, aw) for bk, h, d, aw in books]
-                     + [(1, "2026-10-05T12:30:00Z", "Pinnacle", 9.0, 9.0, 9.0)])
+                     + [(1, "2026-10-05T12:30:00Z", "Pinnacle", 9.0, 9.0, 9.0),
+                        (1, "2026-10-05T12:00:00+00:00", "Pinnacle", 9.0, 9.0, 9.0)])
             records = {1: {"status": "FT", "home": 2, "away": 0}, 2: {"status": "PEN", "home": 1, "away": 1}}
             samples, gaps = audit._db_samples([(a, "odds_node_last"), (b, "odds_node_last")], records,
                                               None, None, None)

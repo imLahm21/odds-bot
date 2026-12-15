@@ -164,16 +164,16 @@ def rows_from_db(conn, fixture_id: int, table: str = "odds_history", *,
     upstream = "source_updated_utc" if "source_updated_utc" in columns else "NULL"
     where, params = "fixture_id=?", [fixture_id]
     if asof:
-        where += " AND snapshot_utc <= ?"
+        where += " AND julianday(snapshot_utc) <= julianday(?)"
         params.append(utc_stamp(asof))
     if before:
-        where += " AND snapshot_utc < ?"
+        where += " AND julianday(snapshot_utc) < julianday(?)"
         params.append(utc_stamp(before))
     cur = conn.execute(
         "SELECT node_label, bookmaker, market, home_odds, draw_odds, away_odds, "
         "kelly_home, kelly_draw, kelly_away, hc, home_water, away_water, snapshot_utc, up "
         f"FROM (SELECT *, {hc} AS hc, {upstream} AS up, ROW_NUMBER() OVER (PARTITION BY node_label, "
-        f"bookmaker_id, market, {hc} ORDER BY snapshot_utc DESC) AS rn FROM {table} WHERE {where}) "
+        f"bookmaker_id, market, {hc} ORDER BY julianday(snapshot_utc) DESC) AS rn FROM {table} WHERE {where}) "
         "WHERE rn=1", params)
     return [Quote(node=r[0] or "", bookmaker=r[1] or "", market=r[2], home_odds=r[3],
                   draw_odds=r[4], away_odds=r[5], kelly_home=r[6], kelly_draw=r[7],

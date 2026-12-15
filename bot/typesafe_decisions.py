@@ -1435,6 +1435,8 @@ def _selection_block(selection: DecisionSelection) -> list[str]:
                        f"不下注")
     elif selection.source == "table_mismatch":
         source_line = "代码判定：第 8 节候选表与程序表不一致，本场空仓（未调用 Jev，不沿用正文金额）"
+    elif selection.source == "pricing_failed":
+        source_line = "新版定价或定稿不可用，本场空仓，未采用模型初选金额"
     elif selection.source == "v2_blocked":
         source_line = (f"新版规则 {V2_POLICY}：正 edge 候选均未通过稳健性条件，本场空仓"
                        "（未调用 Jev，不转探索）")
@@ -2048,7 +2050,9 @@ def classify_candidates(rows, policy: str = "B", *, weight_effective: float = 0.
     note = ""
     if "ou" in modes:
         ou_ids = {f"C{i:02d}" for i, r in enumerate(rows, start=1) if r.market in _OU_MARKETS}
-        if any(cid in ou_ids for cid in positive):
+        if any(cid in ou_ids for cid in passed):
+            for cid in set(passed) - ou_ids:
+                reasons[cid] = ("focus_ou",)
             passed = [cid for cid in passed if cid in ou_ids]
             note = "大小球重点：仅在大小球候选中选定"
         else:
@@ -2131,8 +2135,8 @@ def _final_match(final: DecisionSelection | None, rows: list, top: dict | None) 
         return {"status": "no_final"}
     if final.candidate is None:
         return {"status": "final_pass", "same": top is None}
-    wanted = _normalized_play(final.candidate.play)
-    hits = [r for r in rows if _normalized_play(r.play) == wanted]
+    wanted = _header_key(final.candidate.play).replace("−", "-")
+    hits = [r for r in rows if _header_key(r.play).replace("−", "-") == wanted]
     if len(hits) != 1:
         return {"status": "old_only", "final_play": final.candidate.play, "same": False}
     key = _key_list(hits[0].key)
@@ -2160,8 +2164,9 @@ def full_kelly(states: Mapping[str, float], odds: float) -> float:
     if edge <= 0 or b <= 0:
         return 0.0
     if s["half_win"] == 0 and s["half_lose"] == 0:
-        decisive = s["win"] + s["lose"]
-        return min(edge / (b * decisive), _KELLY_HI) if decisive > 0 else 0.0
+        win, loss = Decimal(str(s["win"])), Decimal(str(s["lose"]))
+        profit = Decimal(str(odds)) - 1
+        return min(float((win * profit - loss) / (profit * (win + loss))), _KELLY_HI)
     returns = (b, b / 2, 0.0, -0.5, -1.0)
     probs = tuple(s[k] for k in goals_model.STATES)
 
@@ -2222,21 +2227,27 @@ def review_exec(row: Mapping[str, Any], quote: Mapping[str, Any], k: float, *,
         return {"status": "key_mismatch", "stake_exec": None}
     when = market_facts.utc_stamp(quote.get("quoted_at_utc"))
     lo, hi = market_facts.utc_stamp(predicted_utc), market_facts.utc_stamp(kickoff_utc)
-    if not when or (lo and when < lo) or (hi and when >= hi):
+    if not when or not lo or not hi or not lo < when < hi:
         return {"status": "quote_out_of_window", "stake_exec": None}
+    if any(quote.get(key) is None for key in ("odds_exec", "min_stake", "stake_step")):
+        return {"status": "missing_quote_terms", "stake_exec": None}
     odds = float(quote["odds_exec"])
+    step, minimum = Decimal(str(quote["stake_step"])), Decimal(str(quote["min_stake"]))
+    if not math.isfinite(odds) or odds <= 1 or not step.is_finite() or not minimum.is_finite() or step <= 0 or minimum < 0:
+        return {"status": "invalid_quote_terms", "stake_exec": None}
     from . import goals_model
     edge = goals_model.edge_from_states(row["s_final"], odds)
     out = {"status": "ok", "odds_exec": odds, "edge_exec": edge, "amount_basis": "verified_quote",
            "quoted_at_utc": when, "executed": None}
     if edge <= 0 or k <= 0:
         return {**out, "stake_exec": 0.0, "reason": "edge_exec_nonpositive" if edge <= 0 else "zero_kelly"}
-    capped = min(config.PARLAY_STAKE_BANKROLL * k * full_kelly(row["s_final"], odds), config.PARLAY_STAKE_CAP)
-    stepped = floor_to_step(capped, quote.get("stake_step") or "0.01")
-    minimum = Decimal(str(quote.get("min_stake") or "0"))
+    raw = config.PARLAY_STAKE_BANKROLL * k * full_kelly(row["s_final"], odds)
+    capped = min(raw, config.PARLAY_STAKE_CAP)
+    stepped = floor_to_step(capped, step)
+    out.update(stake_raw=raw, stake_capped=capped)
     if stepped < minimum or stepped <= 0:
-        return {**out, "stake_exec": 0.0, "stake_raw": capped, "reason": "below_minimum"}
-    return {**out, "stake_exec": float(stepped), "stake_raw": capped, "reason": ""}
+        return {**out, "stake_exec": 0.0, "reason": "below_minimum"}
+    return {**out, "stake_exec": float(stepped), "reason": ""}
 
 
 def candidate_k(signal: str | None, quality: int | None, modes: tuple[str, ...] = ()) -> float:
@@ -2311,19 +2322,22 @@ def v2_table_check(report: str, table: Any) -> dict[str, Any]:
     if len(layout.rows) != len(rows):
         issues.append(f"rows:{len(layout.rows)}≠{len(rows)}")
     cols = layout.columns
+    if len(layout.headers) != 8 or cols != {"id": 0, "play": 1, "odds": 2, "p_market": 4,
+                                            "p_final": 5, "edge": 6, "eligibility": 7}:
+        return {"status": "mismatch", "issues": ["table_columns"], "redraw": [], "writer_excluded": []}
     for index, ((_offset, cells), row) in enumerate(zip(layout.rows, rows), start=1):
         cid = f"C{index:02d}"
-        if "id" in cols and _plain(cells[cols["id"]]).upper() != cid:
+        if _plain(cells[cols["id"]]).upper() != cid:
             issues.append(f"id:{cid}")
-        if _normalized_play(cells[cols["play"]]) != _normalized_play(row.play):
+        if _header_key(cells[cols["play"]]).replace("−", "-") != _header_key(row.play).replace("−", "-"):
             issues.append(f"play:{cid}")
             continue
         code = _split_pipe_row(_candidates.format_row_v2(index, row)) or []
         code_ok = code[-1] == "eligible"
-        shown = _eligibility(cells[cols["eligibility"]] if "eligibility" in cols else None,
-                             cells[cols["odds"]], " | ".join(cells))
-        numbers = [(cols["odds"], 2), (cols["p_market"], 4), (cols["p_final"], 5), (cols["edge"], 6)]
-        if any(_plain(cells[c]).replace("-", "−") != code[k] for c, k in numbers):
+        shown = _eligibility(cells[7], cells[2], " | ".join(cells))
+        if not _plain(cells[7]) or shown == "invalid":
+            issues.append(f"eligibility:{cid}")
+        if any(_plain(cells[k]).replace("-", "−") != code[k] for k in range(2, 7)):
             redraw.append(cid)
         if shown == "excluded" and code_ok:
             writer_excluded.append(cid)
@@ -2334,7 +2348,7 @@ def v2_table_check(report: str, table: Any) -> dict[str, Any]:
             "writer_excluded": writer_excluded}
 
 
-def redraw_table_v2(report: str, table: Any, ids: list[str]) -> str:
+def redraw_table_v2(report: str, table: Any, ids: list[str], excluded=()) -> str:
     """把指定候选行换成代码格式化的行（保留正文对其他行的排除标记）。"""
     from . import candidates as _candidates
     span = _section_span(report or "")
@@ -2347,7 +2361,10 @@ def redraw_table_v2(report: str, table: Any, ids: list[str]) -> str:
         return report
     for index, (offset, _cells) in enumerate(layout.rows, start=1):
         if f"C{index:02d}" in ids and index <= len(table.priced):
-            lines[offset] = _candidates.format_row_v2(index, table.priced[index - 1])
+            row = table.priced[index - 1]
+            if f"C{index:02d}" in excluded:
+                row = replace(row, eligible=False)
+            lines[offset] = _candidates.format_row_v2(index, row)
     return report[:start] + "\n".join(lines) + report[end:]
 
 
@@ -2361,7 +2378,10 @@ def select_v2(report: str, table: Any, home: str = "", away: str = "", league: s
     from . import candidates as _candidates, hypotheses
     modes = tuple(modes or ())
     check = dict(check or v2_table_check(report, table))
-    rows = list(table.priced)
+    rows = [replace(r, eligible=False, reason="writer_excluded")
+            if f"C{i:02d}" in check["writer_excluded"] else r
+            for i, r in enumerate(table.priced, 1)]
+    table = replace(table, priced=rows)
     cands = tuple(_v2_candidate(i, r) for i, r in enumerate(rows, start=1))
     signal_formal = parse_signal_strength(report)
     quality = parse_data_quality(report)
@@ -2370,7 +2390,7 @@ def select_v2(report: str, table: Any, home: str = "", away: str = "", league: s
                           directions=directions, modes=modes)
     obs.update({"strategy": "v2_active", "table_check": check})
     by_id = {c.candidate_id: (c, r) for c, r in zip(cands, rows)}
-    passed = [cid for cid in obs["passed"] if cid not in check["writer_excluded"]]
+    passed = obs["passed"]
     notes = [obs["focus_note"]] if obs.get("focus_note") else []
 
     def make(selected_id: str, candidate: DecisionCandidate | None, source: str, *, k: float = 0.0,
@@ -2431,12 +2451,25 @@ def select_v2(report: str, table: Any, home: str = "", away: str = "", league: s
                 fallback=fallback, judgment=judgment, amount=_plan_dict(plan))
 
 
+def pricing_failed_pass(report: str, writer_model: str) -> str:
+    selection = DecisionSelection(
+        selected_id="PASS", candidate=None, source="pricing_failed", fallback_reason="",
+        evidence="none", confidence_score=None, k=0.0, stake=0.0, candidates=(),
+        positive_ids=(), writer_model=writer_model)
+    return apply_selection_v2(report, selection, None)
+
+
 def apply_selection_v2(report: str, selection: DecisionSelection, table: Any) -> str:
     """重绘不一致的代码行 → 写回定稿；候选表无法定位时把 PASS 定稿块插到第 8 节末尾（或报告末尾），
     保证 read_final_decision 总能读到结论。"""
     check = (selection.pricing_v2 or {}).get("observation", {}).get("table_check") or {}
+    if selection.source in ("pricing_failed", "table_mismatch"):
+        start, end = _section_span(report) or (len(report), len(report))
+        block = "\n".join(_selection_block(selection))
+        out = report[:start].rstrip() + "\n\n### 8. 投注决策\n\n" + block + "\n\n" + report[end:]
+        return sync_summary_v2(out, selection)
     if check.get("status") == "redrawn":
-        report = redraw_table_v2(report, table, list(check.get("redraw") or []))
+        report = redraw_table_v2(report, table, check["redraw"], check["writer_excluded"])
     out = sync_summary_v2(apply_selection(report, selection), selection)
     if _DECISION_FINAL_RE.search(out):
         return out

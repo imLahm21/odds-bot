@@ -1004,6 +1004,7 @@ class V2StakeTests(unittest.TestCase):
         self.assertGreaterEqual(growth(f), growth(f - 1e-4))
 
     def test_stake_fields_keep_full_precision_and_floor_to_cents(self):
+        self.assertEqual(decisions.stake_plan({"win": .6, "lose": .4}, 2, .125).stake_display, 2.50)
         plan = decisions.stake_plan({"win": .55, "lose": .45}, 2.0, 0.125)
         self.assertAlmostEqual(plan.stake_raw, 1.25, places=12)
         self.assertEqual((plan.stake_display, plan.stake_exec, plan.amount_basis), (1.25, None, "reference"))
@@ -1037,6 +1038,9 @@ class V2StakeTests(unittest.TestCase):
         self.assertEqual(wrong["status"], "key_mismatch")
         ok = decisions.review_exec(row, {**quote, "min_stake": 0.01, "stake_step": "0.01"}, 0.125, **window)
         self.assertEqual((ok["stake_exec"], ok["amount_basis"]), (0.06, "verified_quote"))
+        for missing in ("min_stake", "stake_step", "odds_exec"):
+            partial = {k: v for k, v in quote.items() if k != missing}
+            self.assertIsNone(decisions.review_exec(row, partial, 0.125, **window)["stake_exec"])
 
     def _table(self, edges):
         from test_goal_pricing import v2_table
@@ -1159,6 +1163,23 @@ class V2FinalizeTests(unittest.TestCase):
         self.assertEqual(again.count("<!-- decision_final"), 1)    # 幂等
         self.assertEqual(again.count("- **定价依据**"), 1)
 
+    def test_missing_pricing_or_failed_finalize_never_uses_unchecked_stake(self):
+        with patch.object(decisions, "select_v2", side_effect=ValueError("bad input")):
+            failed, calls = self._finalize("active")
+            self.assertTrue(decisions.read_final_decision(failed)["pass"])
+            self.assertEqual(calls, [])
+        self.pricing = None
+        missing, calls = self._finalize("active")
+        self.assertTrue(decisions.read_final_decision(missing)["pass"])
+        self.assertEqual(calls, [])
+
+    def test_active_rejects_wrong_sign_and_ambiguous_eligibility(self):
+        for report in (self.report.replace("H -0.25 |", "H +0.25 |"),
+                       self.report.replace("| eligible |", "| pending |")):
+            out, calls = self._finalize("active", report)
+            self.assertTrue(decisions.read_final_decision(out)["pass"])
+            self.assertEqual(calls, [])
+
     def test_active_respects_jev_pass_and_falls_back_on_low_confidence(self):
         judgment = decisions.ChoiceJudgment("PASS", 0.9, {"PASS": 0.9}, "m", "m", "r", 1)
         out, _ = self._finalize("active", jev=judgment)
@@ -1190,6 +1211,9 @@ class V2FinalizeTests(unittest.TestCase):
         out, _ = self._finalize("active", report=excluded)
         self.assertTrue(decisions.read_final_decision(out)["pass"])
         self.assertEqual(decisions.v2_table_check(excluded, self.table)["writer_excluded"], ["C06"])
+        fixed, _ = self._finalize("active", excluded.replace(row6.split("|")[7].strip(), "+9.9%"))
+        self.assertEqual(decisions.v2_table_check(fixed, self.table)["writer_excluded"], ["C06"])
+        self.assertEqual(decisions.read_pricing_v2(fixed)["observation"]["passed"], [])
 
     def test_active_never_places_an_explore_bet(self):
         from dataclasses import replace
