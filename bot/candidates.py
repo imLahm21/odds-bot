@@ -25,7 +25,7 @@ from dataclasses import dataclass, field, replace
 from statistics import median
 from typing import Any
 
-from . import config, form_model, goals_model
+from . import config, form_model, goals_model, market_facts
 from .market_facts import NODE_ORDER, Quote, consistent_lines, pick_bookmaker, rows_from_csv
 
 _SUSPECT_EDGE = -0.15
@@ -90,6 +90,13 @@ class PricedRow:
     price_room: float | None
     eligible: bool
     reason: str                           # "" / suspect_pair / unpriced …
+    book_role: str = ""                   # primary / league_backup / global_backup / other（新口径）
+    edge_at_median: float | None = None   # 固定 s_final，换成同侧完整庄家中位价
+    edge_stress: float | None = None      # 固定 s_final，参考价 ×0.98；≤1 不可执行为 None
+    edge_loo: float | None = None         # 移除参考庄全部输入后重建同 key 分布（仅正值行）
+    loo_status: str = ""                  # ok / unavailable / not_computed
+    spread_minutes: float | None = None   # 同线完整报价的抓取时间跨度
+    stale_minutes: float | None = None    # 参考报价抓取时距上游最后更新
 
     @property
     def key(self) -> tuple[str, str, float | None]:
@@ -220,7 +227,7 @@ def _make_row(spec: dict, edge: float | None, *, eligible: bool, reason: str) ->
         edge_base=edge, edge_fund=None, edge_final=edge, edge_exec=None,
         fair_odds=terms.fair_odds if terms else None,
         price_room=terms.price_room(odds) if terms else None,
-        eligible=eligible, reason=reason)
+        eligible=eligible, reason=reason, book_role=spec.get("role", ""))
 
 
 def _legacy_note(row: PricedRow) -> str:
@@ -240,156 +247,327 @@ def build_table(csv_text: str, league: str = "", home: str = "主", away: str = 
     return build_table_from_quotes(rows_from_csv(csv_text), league, home, away)
 
 
-def build_table_from_quotes(quotes: list[Quote], league: str = "", home: str = "主", away: str = "客",
-                            *, pricing_input: PricingInput | None = None) -> CandidateTable | None:
-    """读 CSV / 历史库之后的共同计算段。历史库直接传 Quote，不造 Markdown 再解析。"""
-    node = _pick_node([q for q in quotes if q.market in ("ah", "h2h", "ou")])
-    if node is None:
-        return None
-    cur = [q for q in quotes if q.node == node]
-    books = {q.bookmaker for q in cur}
-    base = pick_bookmaker(league, books)
-    if base is None:
-        return None
-    order = [base] + sorted(b for b in books if b != base)
-    out = _Rows()
-    fit = pricing_input.fit if pricing_input is not None else goals_model.LEGACY_FIT
-    model_notes: dict = {}
+@dataclass
+class _Market:
+    """一个节点（或去掉某家庄后）的市场输入：胜平负、各线完整报价组、λ 与比分矩阵。"""
+    p1x2: list[float] | None
+    h2h: list[Quote]
+    ah_groups: dict[float, list[Quote]]
+    ou_groups: dict[float, list[Quote]]
+    ou_rows: list[tuple]
+    lam: float | None
+    lam_split: tuple | None
+    matrix: dict | None
+    btts: list[Quote]
+    team: dict[str, dict[float, list[Quote]]]
+    notes: dict
 
-    # 胜平负（去抽水，供 ±0.5 内让球拆五态 + λ 拆分）
+
+def _two_sided(q: Quote, strict: bool) -> bool:
+    if strict:
+        return bool(q.home_water and q.away_water and q.home_water > 1.0 and q.away_water > 1.0)
+    return bool(q.home_water and q.away_water)
+
+
+def _dedupe(group: list[Quote]) -> list[Quote]:
+    """同庄同线只留抓取最晚的一条（新口径；旧口径照旧保留原行）。"""
+    best: dict[str, Quote] = {}
+    for q in group:
+        key = q.bookmaker.lower()
+        if key not in best or (market_facts.utc_stamp(q.snapshot) or "") > (
+                market_facts.utc_stamp(best[key].snapshot) or ""):
+            best[key] = q
+    return [q for q in group if best.get(q.bookmaker.lower()) is q]
+
+
+def _market(cur: list[Quote], fit: goals_model.FitOptions, strict: bool) -> _Market:
+    notes: dict = {}
     h2h = [q for q in cur if q.market == "h2h"]
+    if strict:
+        h2h = _dedupe([q for q in h2h if all(x and x > 1.0 for x in (q.home_odds, q.draw_odds, q.away_odds))])
     p1x2 = _avg_devig([(q.home_odds, q.draw_odds, q.away_odds) for q in h2h])
-    snap = ""
-    # 大小球 → λ 与比分矩阵
     ou_groups: dict[float, list[Quote]] = {}
+    team: dict[str, dict[float, list[Quote]]] = {"ou_home": {}, "ou_away": {}}
     for q in cur:
-        if q.market == "ou" and q.handicap is not None and q.home_water and q.away_water:
+        if q.market == "ou" and q.handicap is not None and _two_sided(q, strict):
             ou_groups.setdefault(q.handicap, []).append(q)
+        elif strict and q.market in team and q.handicap is not None and _two_sided(q, True):
+            team[q.market].setdefault(q.handicap, []).append(q)
+    if strict:
+        ou_groups = {ln: _dedupe(v) for ln, v in ou_groups.items()}
+        team = {m: {ln: _dedupe(v) for ln, v in g.items()} for m, g in team.items()}
     ou_rows = [(ln, median(q.home_water for q in v), median(q.away_water for q in v))
                for ln, v in sorted(ou_groups.items())]
     lam = (goals_model.implied_total_goals(ou_rows, effective=fit.effective_fit, tail=fit.tail)
            if ou_rows else None)
-    matrix = None
-    lam_split = None
+    matrix, lam_split = None, None
     if lam is not None and p1x2:
         lh, la, res = goals_model.split_lambdas_from_1x2(lam, *p1x2, tail=fit.tail)
         lam_split = (lh, la, res)
         try:
             matrix = goals_model.score_matrix(lh, la, tail=fit.tail)
         except ValueError as exc:                  # DC 修正因子非正：该输入模型不可用
-            model_notes["matrix"] = str(exc)
-
-    # 让球
+            notes["matrix"] = str(exc)
     ah_groups: dict[float, list[Quote]] = {}
     per_book: dict[str, list[Quote]] = {}
     for q in cur:
-        if q.market == "ah" and q.handicap is not None and q.home_water and q.away_water:
+        if q.market == "ah" and q.handicap is not None and _two_sided(q, strict):
             per_book.setdefault(q.bookmaker, []).append(q)
     for book_quotes in per_book.values():          # 剔除各庄自相矛盾（疑似配对错位）的线
         for q in consistent_lines(book_quotes):
             ah_groups.setdefault(q.handicap, []).append(q)
-    picked = _lines_by_depth(ah_groups, None)
+    if strict:
+        ah_groups = {ln: _dedupe(v) for ln, v in ah_groups.items()}
+    btts = [q for q in cur if q.market == "btts" and _two_sided(q, strict)]
+    if strict:
+        btts = _dedupe(btts)
+    return _Market(p1x2, h2h, ah_groups, ou_groups, ou_rows, lam, lam_split, matrix, btts, team, notes)
+
+
+def _states_for(mk: _Market, market: str, side: str, line: float | None,
+                fit: goals_model.FitOptions) -> tuple[dict | None, str, str]:
+    """某个候选 key 的市场基线五态 → (states, base_source, 结构说明)。"""
+    if market == "ah":
+        hl = line if side == "home" else -line + 0.0
+        if abs(hl) <= 0.5 + 1e-9 and mk.p1x2:
+            st, src = _ah_states_1x2(hl, *mk.p1x2), "h2h_split"
+        elif mk.matrix is not None:
+            st, src = goals_model.ah_states(mk.matrix, hl), "market_matrix"
+        else:
+            return None, "unpriced", ""
+        return (st if side == "home" else _mirror(st)), src, ""
+    if market == "h2h":
+        if not mk.p1x2:
+            return None, "unpriced", ""
+        return goals_model.binary_states(mk.p1x2[("home", "draw", "away").index(side)]), "h2h_devig", ""
+    if market == "ou":
+        why = "ok"
+        if fit.strict_ou:
+            st, why = goals_model.ou_market_states(mk.ou_rows, line)
+        else:
+            st = goals_model.ou_states_from_market(mk.ou_rows, line)
+        src = "ou_market"
+        if not st and mk.matrix is not None:
+            st, src = goals_model.ou_states(mk.matrix, line), "market_matrix"
+        if not st:
+            return None, "unpriced", why
+        return (st if side == "over" else _mirror(st)), src, why
+    if market == "btts":
+        pm = _avg_devig([(q.home_water, q.away_water) for q in mk.btts])
+        return ((goals_model.binary_states(pm[0 if side == "yes" else 1]), "btts_devig", "")
+                if pm else (None, "unpriced", ""))
+    if market in ("ou_home", "ou_away"):
+        pm = _avg_devig([(q.home_water, q.away_water) for q in mk.team[market].get(line, [])])
+        return ((goals_model.binary_states(pm[0 if side == "over" else 1]), "team_market", "")
+                if pm else (None, "unpriced", ""))
+    return None, "unpriced", ""
+
+
+def _group_for(mk: _Market, market: str, side: str, line: float | None) -> list[Quote]:
+    if market == "ah":
+        return mk.ah_groups.get(line if side == "home" else -line + 0.0, [])
+    if market == "h2h":
+        return mk.h2h
+    if market == "ou":
+        return mk.ou_groups.get(line, [])
+    if market == "btts":
+        return mk.btts
+    return mk.team.get(market, {}).get(line, [])
+
+
+def _side_price(q: Quote, market: str, side: str) -> float | None:
+    if market == "h2h":
+        return {"home": q.home_odds, "draw": q.draw_odds, "away": q.away_odds}[side]
+    return q.home_water if side in ("home", "over", "yes") else q.away_water
+
+
+def _pick_price(group: list[Quote], league: str) -> tuple[Quote, str]:
+    """新口径：在该组实际在场的公司里按联赛顺序 → 全局备选 → 名称稳定挑一家，记录角色。
+    不遍历所有报价挑最高价。"""
+    book = pick_bookmaker(league, {q.bookmaker for q in group})
+    quote = next(q for q in group if q.bookmaker == book)
+    return quote, market_facts.bookmaker_role(league, book)
+
+
+def _team_line(groups: dict[float, list[Quote]], lam_team: float | None) -> float | None:
+    """单队进球：非负半球线里庄家数最多，并列取与该队市场 λ 最近（无 λ 取 1.5 最近），再取小线。"""
+    halves = [ln for ln in groups if ln >= 0 and abs(ln * 2) % 2 == 1]
+    if not halves:
+        return None
+    center = 1.5 if lam_team is None else lam_team
+    return min(halves, key=lambda ln: (-len(groups[ln]), abs(ln - center), ln))
+
+
+def build_table_from_quotes(quotes: list[Quote], league: str = "", home: str = "主", away: str = "客",
+                            *, pricing_input: PricingInput | None = None) -> CandidateTable | None:
+    """读 CSV / 历史库之后的共同计算段。历史库直接传 Quote，不造 Markdown 再解析。
+    pricing_input=None 为旧口径（全场基准庄取价、无单队行、无敏感度），结果与旧版一致。"""
+    v2 = pricing_input is not None
+    node = _pick_node([q for q in quotes if q.market in ("ah", "h2h", "ou")])
+    if node is None:
+        return None
+    cur = [q for q in quotes if q.node == node]
+    if v2 and pricing_input.asof_utc:
+        asof = market_facts.utc_stamp(pricing_input.asof_utc)
+        cur = [q for q in cur if (market_facts.utc_stamp(q.snapshot) or "") <= asof]
+    books = {q.bookmaker for q in cur}
+    base = pick_bookmaker(league, books)
+    if base is None:
+        return None
+    order = [base] + sorted(b for b in books if b != base)
+    out = _Rows()
+    fit = pricing_input.fit if v2 else goals_model.LEGACY_FIT
+    mk = _market(cur, fit, strict=v2)
+    model_notes: dict = dict(mk.notes)
+    snap = ""
+
+    def price_of(group: list[Quote]) -> tuple[Quote, str]:
+        return _pick_price(group, league) if v2 else (_price(group, order), "")
+
+    def spec(market, side, line, play, price, role, group, pm_value):
+        st, src, why = _states_for(mk, market, side, line, fit)
+        if why not in ("", "ok"):
+            model_notes.setdefault("ou_fallback", {})[f"{line:g}"] = why
+        return {"market": market, "side": side, "line": line, "play": play, "price": price,
+                "role": role, "odds": _side_price(price, market, side), "p_market": pm_value,
+                "states": st, "base_source": src, "n_books": len(group)}
+
+    # 让球
+    picked = _lines_by_depth(mk.ah_groups, None)
     for ln in [x for x in (picked or ()) if x is not None]:
-        group = ah_groups[ln]
-        price = _price(group, order)
+        group = mk.ah_groups[ln]
+        price, role = price_of(group)
         snap = snap or price.snapshot
         out.use(group)
         pm = _avg_devig([(q.home_water, q.away_water) for q in group])
-        if abs(ln) <= 0.5 + 1e-9 and p1x2:
-            st_home, source = _ah_states_1x2(ln, *p1x2), "h2h_split"
-        elif matrix is not None:
-            st_home, source = goals_model.ah_states(matrix, ln), "market_matrix"
-        else:
-            st_home, source = None, "unpriced"
         out.add_group([
-            {"market": "ah", "side": "home", "line": ln, "play": f"让球 {home} {_fmt_line(ln)}",
-             "price": price, "odds": price.home_water, "p_market": pm[0] if pm else None,
-             "states": st_home, "base_source": source, "n_books": len(group)},
-            {"market": "ah", "side": "away", "line": -ln + 0.0, "play": f"让球 {away} {_fmt_line(-ln)}",
-             "price": price, "odds": price.away_water, "p_market": pm[1] if pm else None,
-             "states": _mirror(st_home) if st_home else None, "base_source": source,
-             "n_books": len(group)},
+            spec("ah", "home", ln, f"让球 {home} {_fmt_line(ln)}", price, role, group, pm[0] if pm else None),
+            spec("ah", "away", -ln + 0.0, f"让球 {away} {_fmt_line(-ln)}", price, role, group,
+                 pm[1] if pm else None),
         ], suspect_check=True)
 
     # 胜平负
-    if h2h and p1x2:
-        price = _price(h2h, order)
+    if mk.h2h and mk.p1x2:
+        price, role = price_of(mk.h2h)
         snap = snap or price.snapshot
-        out.use(h2h)
-        group = []
-        for side, label, odds, p in (("home", f"{home} 胜", price.home_odds, p1x2[0]),
-                                     ("draw", "平局", price.draw_odds, p1x2[1]),
-                                     ("away", f"{away} 胜", price.away_odds, p1x2[2])):
-            if odds:
-                group.append({"market": "h2h", "side": side, "line": None, "play": f"胜平负 {label}",
-                              "price": price, "odds": odds, "p_market": p,
-                              "states": goals_model.binary_states(p), "base_source": "h2h_devig",
-                              "n_books": len(h2h)})
-        out.add_group(group, suspect_check=False)
+        out.use(mk.h2h)
+        out.add_group([
+            spec("h2h", side, None, f"胜平负 {label}", price, role, mk.h2h, p)
+            for side, label, p in (("home", f"{home} 胜", mk.p1x2[0]), ("draw", "平局", mk.p1x2[1]),
+                                   ("away", f"{away} 胜", mk.p1x2[2]))
+            if _side_price(price, "h2h", side)
+        ], suspect_check=False)
 
     # 全场大小球
-    picked = _lines_by_depth(ou_groups, lam)
+    picked = _lines_by_depth(mk.ou_groups, mk.lam)
     for ln in [x for x in (picked or ()) if x is not None]:
-        group = ou_groups[ln]
-        price = _price(group, order)
+        group = mk.ou_groups[ln]
+        price, role = price_of(group)
         out.use(group)
         pm = _avg_devig([(q.home_water, q.away_water) for q in group])
-        if fit.strict_ou:
-            st_over, why = goals_model.ou_market_states(ou_rows, ln)
-            if why != "ok":
-                model_notes.setdefault("ou_fallback", {})[f"{ln:g}"] = why
-        else:
-            st_over = goals_model.ou_states_from_market(ou_rows, ln)
-        source = "ou_market"
-        if not st_over and matrix is not None:
-            st_over, source = goals_model.ou_states(matrix, ln), "market_matrix"
-        if not st_over:
-            source = "unpriced"
         out.add_group([
-            {"market": "ou", "side": "over", "line": ln, "play": f"大小球 大 {ln:g}", "price": price,
-             "odds": price.home_water, "p_market": pm[0] if pm else None, "states": st_over,
-             "base_source": source, "n_books": len(group)},
-            {"market": "ou", "side": "under", "line": ln, "play": f"大小球 小 {ln:g}", "price": price,
-             "odds": price.away_water, "p_market": pm[1] if pm else None,
-             "states": _mirror(st_over) if st_over else None, "base_source": source,
-             "n_books": len(group)},
+            spec("ou", "over", ln, f"大小球 大 {ln:g}", price, role, group, pm[0] if pm else None),
+            spec("ou", "under", ln, f"大小球 小 {ln:g}", price, role, group, pm[1] if pm else None),
         ], suspect_check=True)
 
     # 双进
-    btts = [q for q in cur if q.market == "btts" and q.home_water and q.away_water]
-    pm = _avg_devig([(q.home_water, q.away_water) for q in btts])
-    if btts and pm:
-        price = _price(btts, order)
-        out.use(btts)
-        out.add_group([
-            {"market": "btts", "side": side, "line": None, "play": f"双进 {label}", "price": price,
-             "odds": odds, "p_market": p, "states": goals_model.binary_states(p),
-             "base_source": "btts_devig", "n_books": len(btts)}
-            for side, label, odds, p in (("yes", "Yes", price.home_water, pm[0]),
-                                         ("no", "No", price.away_water, pm[1]))
-        ], suspect_check=False)
+    pm = _avg_devig([(q.home_water, q.away_water) for q in mk.btts])
+    if mk.btts and pm:
+        price, role = price_of(mk.btts)
+        out.use(mk.btts)
+        out.add_group([spec("btts", side, None, f"双进 {label}", price, role, mk.btts, p)
+                       for side, label, p in (("yes", "Yes", pm[0]), ("no", "No", pm[1]))],
+                      suspect_check=False)
 
+    # 主队 / 客队进球（新口径由代码生成：各一条完整报价的半球线，无完整价格则不生成）
+    if v2:
+        lam_team = {"ou_home": mk.lam_split[0] if mk.lam_split else None,
+                    "ou_away": mk.lam_split[1] if mk.lam_split else None}
+        for market, team in (("ou_home", home), ("ou_away", away)):
+            ln = _team_line(mk.team[market], lam_team[market])
+            if ln is None:
+                continue
+            group = mk.team[market][ln]
+            price, role = price_of(group)
+            out.use(group)
+            pm = _avg_devig([(q.home_water, q.away_water) for q in group])
+            out.add_group([
+                spec(market, "over", ln, f"{team} 队进球 大 {ln:g}", price, role, group, pm[0] if pm else None),
+                spec(market, "under", ln, f"{team} 队进球 小 {ln:g}", price, role, group, pm[1] if pm else None),
+            ], suspect_check=True)
+
+    lam, lam_split = mk.lam, mk.lam_split
     meta = {"version": PRICING_VERSION, "node": node, "base_book": base,
             "lam_total": lam, "lam_home": lam_split[0] if lam_split else None,
             "lam_away": lam_split[1] if lam_split else None,
             "lam_residual": lam_split[2] if lam_split else None,
-            "ou_fit_lines": [list(r) for r in ou_rows], "weight": 0.0, "model_status": "market_only",
+            "ou_fit_lines": [list(r) for r in mk.ou_rows], "weight": 0.0, "model_status": "market_only",
             "fit": {"strict_ou": fit.strict_ou, "effective_fit": fit.effective_fit, "tail": fit.tail},
             **model_notes}
     goals_state = None
     priced = out.priced
-    if pricing_input is not None:
+    if v2:
         meta.update({"fixture_id": pricing_input.fixture_id, "kickoff_utc": pricing_input.kickoff_utc,
                      "asof_utc": pricing_input.asof_utc, "league_id": pricing_input.league_id,
                      "season": pricing_input.season, "run_kind": pricing_input.run_kind,
                      "form_status": pricing_input.form_status, "version": pricing_input.version})
-        if matrix is not None:
-            goals_state = _goals_state(lam_split, lam, p1x2, matrix, sorted(ah_groups), ou_rows, fit)
+        if mk.matrix is not None:
+            goals_state = _goals_state(lam_split, lam, mk.p1x2, mk.matrix, sorted(mk.ah_groups),
+                                       mk.ou_rows, fit)
         priced = _attach_fund(priced, pricing_input, meta)
+        priced = _sensitivity(priced, mk, cur, fit, league)
     return CandidateTable(node=node, bookmaker=base, snapshot=snap,
                           rows=[_candidate(r) for r in priced], lam_total=lam,
                           priced=priced, meta=meta, quotes_used=list(out.used.values()),
                           goals_state=goals_state)
+
+
+STRESS_FACTOR = 0.98        # 统一的价格下降 2% 试验（不是 BCG 实测折扣）
+
+
+def _minutes(a, b) -> float | None:
+    return None if a is None or b is None else (a - b).total_seconds() / 60
+
+
+def _sensitivity(rows: list[PricedRow], mk: _Market, cur: list[Quote], fit: goals_model.FitOptions,
+                 league: str) -> list[PricedRow]:
+    """计划 7.3：中位价、−2% 压力、留一法（仅正值行）、同线抓取跨度与上游停更时长。
+    只在同一节点、相同盘口和同一结算范围内比较；留一法固定节点/盘口/主客/价格，不重挑线、不递归。"""
+    without: dict[str, _Market] = {}
+    out = []
+    for row in rows:
+        group = _group_for(mk, row.market, row.side, row.line)
+        prices = [p for p in (_side_price(q, row.market, row.side) for q in group) if p and p > 1.0]
+        times = [t for t in (market_facts.to_utc(q.snapshot) for q in group) if t is not None]
+        st = row.s_final
+        med = median(prices) if prices else None
+        stress = row.odds_ref * STRESS_FACTOR
+        changes = {
+            "edge_at_median": goals_model.edge_from_states(st, med) if st and med else None,
+            "edge_stress": goals_model.edge_from_states(st, stress) if st and stress > 1.0 else None,
+            "spread_minutes": _minutes(max(times), min(times)) if times else None,
+            "stale_minutes": _minutes(market_facts.to_utc(row.snapshot),
+                                      market_facts.to_utc(row.source_updated)),
+            "loo_status": "not_computed", "edge_loo": None,
+        }
+        if row.edge_final is not None and row.edge_final > 0:
+            if row.book not in without:
+                without[row.book] = _market([q for q in cur if q.bookmaker != row.book], fit, strict=True)
+            rest = without[row.book]
+            base, _src, _why = _states_for(rest, row.market, row.side, row.line, fit)
+            if base is None or len(_group_for(rest, row.market, row.side, row.line)) < 2:
+                changes["loo_status"] = "unavailable"
+            else:
+                final = _final_states(base, row.s_fund, row)
+                changes["edge_loo"] = goals_model.edge_from_states(final, row.odds_ref)
+                changes["loo_status"] = "ok"
+        out.append(replace(row, **changes))
+    return out
+
+
+def _final_states(base: dict, fund: dict | None, row: PricedRow) -> dict:
+    """留一法重建后的实际计算分布（与正常行同一规则）。"""
+    return goals_model.complete_states(base)
 
 
 def _attach_fund(rows: list[PricedRow], pricing_input: PricingInput, meta: dict) -> list[PricedRow]:
@@ -451,7 +629,10 @@ def _row_payload(index: int, row: PricedRow) -> dict:
             "edge_base": row.edge_base, "edge_fund": row.edge_fund, "edge_final": row.edge_final,
             "edge_exec": row.edge_exec,
             "fair_odds": row.fair_odds, "price_room": row.price_room,
-            "eligible": row.eligible, "reason": row.reason}
+            "eligible": row.eligible, "reason": row.reason, "book_role": row.book_role,
+            "edge_at_median": row.edge_at_median, "edge_stress": row.edge_stress,
+            "edge_loo": row.edge_loo, "loo_status": row.loo_status,
+            "spread_minutes": row.spread_minutes, "stale_minutes": row.stale_minutes}
 
 
 def pricing_payload(table: CandidateTable, observation: dict | None = None) -> dict:

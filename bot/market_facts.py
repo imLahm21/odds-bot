@@ -264,13 +264,32 @@ def water_band(net: float | None) -> str | None:
     return "超高"
 
 
-def pick_bookmaker(league_name: str, available: set[str]) -> str | None:
+def bookmaker_order(league_name: str) -> tuple[list[str], list[str]]:
+    """(本联赛首要 + 备选庄, 全局备选庄)；联赛不在表内时前者为空。"""
     lg = (league_name or "").lower()
-    order = FALLBACK_BOOKMAKERS
     for keys, books in PRIMARY_BOOKMAKERS:
         if any(k in lg for k in keys):
-            order = books + [b for b in FALLBACK_BOOKMAKERS if b not in books]
-            break
+            return list(books), [b for b in FALLBACK_BOOKMAKERS if b not in books]
+    return [], list(FALLBACK_BOOKMAKERS)
+
+
+def bookmaker_role(league_name: str, book: str) -> str:
+    """取价公司在本联赛顺序里的位置：primary / league_backup / global_backup / other。"""
+    league_books, global_books = bookmaker_order(league_name)
+    first = (league_books or global_books)[0].lower()
+    low = (book or "").lower()
+    if low == first:
+        return "primary"
+    if low in {b.lower() for b in league_books}:
+        return "league_backup"
+    if low in {b.lower() for b in global_books}:
+        return "global_backup"
+    return "other"
+
+
+def pick_bookmaker(league_name: str, available: set[str]) -> str | None:
+    league_books, global_books = bookmaker_order(league_name)
+    order = league_books + global_books
     lowered = {b.lower(): b for b in available}
     for book in order:
         if book.lower() in lowered:
