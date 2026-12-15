@@ -21,11 +21,11 @@ pricing_input=None 时行为与旧版完全一致。
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from statistics import median
 from typing import Any
 
-from . import config, goals_model
+from . import config, form_model, goals_model
 from .market_facts import NODE_ORDER, Quote, consistent_lines, pick_bookmaker, rows_from_csv
 
 _SUSPECT_EDGE = -0.15
@@ -83,6 +83,7 @@ class PricedRow:
     p_fund: float | None
     p_final: float | None                 # s_final 的有效定价概率 W/D
     edge_base: float | None
+    edge_fund: float | None               # 独立模型分布按参考价的单位收益（缺独立模型为 None）
     edge_final: float | None
     edge_exec: float | None
     fair_odds: float | None
@@ -216,7 +217,7 @@ def _make_row(spec: dict, edge: float | None, *, eligible: bool, reason: str) ->
         odds_ref=odds, odds_exec=None, p_market=spec["p_market"],
         s_base=states, s_fund=None, s_final=states, base_source=spec["base_source"],
         p_fund=None, p_final=terms.p_eff if terms else None,
-        edge_base=edge, edge_final=edge, edge_exec=None,
+        edge_base=edge, edge_fund=None, edge_final=edge, edge_exec=None,
         fair_odds=terms.fair_odds if terms else None,
         price_room=terms.price_room(odds) if terms else None,
         eligible=eligible, reason=reason)
@@ -376,6 +377,7 @@ def build_table_from_quotes(quotes: list[Quote], league: str = "", home: str = "
             "fit": {"strict_ou": fit.strict_ou, "effective_fit": fit.effective_fit, "tail": fit.tail},
             **model_notes}
     goals_state = None
+    priced = out.priced
     if pricing_input is not None:
         meta.update({"fixture_id": pricing_input.fixture_id, "kickoff_utc": pricing_input.kickoff_utc,
                      "asof_utc": pricing_input.asof_utc, "league_id": pricing_input.league_id,
@@ -383,10 +385,35 @@ def build_table_from_quotes(quotes: list[Quote], league: str = "", home: str = "
                      "form_status": pricing_input.form_status, "version": pricing_input.version})
         if matrix is not None:
             goals_state = _goals_state(lam_split, lam, p1x2, matrix, sorted(ah_groups), ou_rows, fit)
+        priced = _attach_fund(priced, pricing_input, meta)
     return CandidateTable(node=node, bookmaker=base, snapshot=snap,
-                          rows=[_candidate(r) for r in out.priced], lam_total=lam,
-                          priced=out.priced, meta=meta, quotes_used=list(out.used.values()),
+                          rows=[_candidate(r) for r in priced], lam_total=lam,
+                          priced=priced, meta=meta, quotes_used=list(out.used.values()),
                           goals_state=goals_state)
+
+
+def _attach_fund(rows: list[PricedRow], pricing_input: PricingInput, meta: dict) -> list[PricedRow]:
+    """独立基本面分布（计划 6.2）：只读赛前快照，不读本场任何赔率；缺输入时写明原因，
+    不填默认 λ，也不拿盘口 λ 冒充独立预测。"""
+    snap = pricing_input.form_snapshot
+    if snap is None or pricing_input.form_status != "ok":
+        meta["fund_status"] = pricing_input.form_status
+        return rows
+    lam_h, lam_a = form_model.fundamental_lambdas(snap)
+    matrix = form_model.fund_matrix(lam_h, lam_a)
+    meta.update({"fund_status": "ok", "lam_home_fund": lam_h, "lam_away_fund": lam_a,
+                 "lam_home_gap": None if meta.get("lam_home") is None else lam_h - meta["lam_home"],
+                 "lam_away_gap": None if meta.get("lam_away") is None else lam_a - meta["lam_away"],
+                 "fund_outcome": goals_model.outcome_probs(matrix)})
+    out = []
+    for row in rows:
+        st = form_model.fund_states(matrix, row.market, row.side, row.line)
+        if st is None:
+            out.append(row)
+            continue
+        out.append(replace(row, s_fund=st, p_fund=goals_model.pricing_terms(st).p_eff,
+                           edge_fund=goals_model.edge_from_states(st, row.odds_ref)))
+    return out
 
 
 def _goals_state(lam_split, lam, p1x2, matrix, ah_lines, ou_rows, fit) -> dict:
@@ -421,7 +448,8 @@ def _row_payload(index: int, row: PricedRow) -> dict:
             "odds_ref": row.odds_ref, "odds_exec": row.odds_exec, "p_market": row.p_market,
             "s_base": row.s_base, "s_fund": row.s_fund, "s_final": row.s_final,
             "base_source": row.base_source, "p_fund": row.p_fund, "p_final": row.p_final,
-            "edge_base": row.edge_base, "edge_final": row.edge_final, "edge_exec": row.edge_exec,
+            "edge_base": row.edge_base, "edge_fund": row.edge_fund, "edge_final": row.edge_final,
+            "edge_exec": row.edge_exec,
             "fair_odds": row.fair_odds, "price_room": row.price_room,
             "eligible": row.eligible, "reason": row.reason}
 

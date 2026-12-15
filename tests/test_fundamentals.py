@@ -608,6 +608,112 @@ class TestFormSnapshot(_Case):
         self.assertIn("距安全线（第8 T105）+6 分，已赛差 +0", away_line)
 
 
+def _recent(team_id, venue, games, start=1):
+    """API 形状的近况：team 在 venue 主/客场对 opponent 的已完场比赛（同联赛同赛季）。"""
+    out = []
+    for i, (opponent, gf, ga) in enumerate(games, start=start):
+        home, away = (team_id, opponent) if venue == "home" else (opponent, team_id)
+        goals = {"home": gf, "away": ga} if venue == "home" else {"home": ga, "away": gf}
+        out.append({"fixture": {"id": 9000 + i, "date": f"2026-10-{i:02d}T14:00:00+00:00",
+                                "status": {"short": "FT"}},
+                    "league": {"id": 39, "season": 2026},
+                    "teams": {"home": {"id": home}, "away": {"id": away}}, "goals": goals})
+    return out
+
+
+class TestFormModel(_Case):
+    def setUp(self):
+        from bot import form_model
+        self.fm = form_model
+        data, status = fundamentals.make_form_snapshot(_league_table(), expected_team_ids=ALL_TEAMS,
+                                                       **FORM_KW)
+        self.snap, why = form_model.usable_snapshot(data, status, KICKOFF)
+        self.assertEqual(why, "ok")
+
+    def test_plan_numeric_example(self):
+        lam_h, lam_a = self.fm.fundamental_lambdas(self.snap)
+        self.assertAlmostEqual(lam_h, 1.62444444, places=8)
+        self.assertAlmostEqual(lam_a, 0.88888889, places=8)
+
+    def test_average_teams_restore_league_means(self):
+        from dataclasses import replace
+        avg = replace(self.snap, home_gf=15, home_ga=12, away_gf=12, away_ga=15)
+        lam_h, lam_a = self.fm.fundamental_lambdas(avg)
+        self.assertAlmostEqual(lam_h, 1.5, places=12)
+        self.assertAlmostEqual(lam_a, 1.2, places=12)
+
+    def test_snapshot_must_be_pre_kickoff_and_complete(self):
+        data = {k: getattr(self.snap, k) for k in self.snap.__dataclass_fields__}
+        self.assertEqual(self.fm.usable_snapshot(None, "missing_table", KICKOFF), (None, "missing_table"))
+        self.assertEqual(self.fm.usable_snapshot(None, None, KICKOFF), (None, "missing_snapshot"))
+        late = {**data, "captured_utc": "2026-10-17T14:00:00Z"}
+        self.assertEqual(self.fm.usable_snapshot(late, "ok", KICKOFF), (None, "post_kickoff"))
+        partial = {k: v for k, v in data.items() if k != "away_ga"}
+        self.assertEqual(self.fm.usable_snapshot(partial, "ok", KICKOFF), (None, "missing_snapshot"))
+
+    def test_changing_every_price_leaves_the_independent_model_unchanged(self):
+        from bot import candidates, market_facts
+        from test_goal_pricing import market_csv
+        pin = candidates.PricingInput(form_snapshot=self.snap, form_status="ok")
+        tables = []
+        for books in ({"Bet365": 0.0, "Pinnacle": 0.02}, {"Bet365": 0.15, "Pinnacle": -0.1}):
+            quotes = market_facts.rows_from_csv(market_csv(books=books))
+            tables.append(candidates.build_table_from_quotes(quotes, "Premier League", "H", "A",
+                                                             pricing_input=pin))
+        a, b = tables
+        self.assertEqual((a.meta["lam_home_fund"], a.meta["lam_away_fund"]),
+                         (b.meta["lam_home_fund"], b.meta["lam_away_fund"]))
+        self.assertNotEqual(a.meta["lam_home"], b.meta["lam_home"])
+        fund_a = {r.key: r.s_fund for r in a.priced}
+        for row in b.priced:
+            if row.key in fund_a:
+                self.assertEqual(row.s_fund, fund_a[row.key])
+        draw = next(r for r in a.priced if r.key == ("h2h", "draw", None))
+        self.assertAlmostEqual(draw.edge_fund, draw.p_fund * draw.odds_ref - 1, places=12)
+
+    def test_team_totals_and_mirrors_use_marginals(self):
+        lam_h, lam_a = self.fm.fundamental_lambdas(self.snap)
+        m = self.fm.fund_matrix(lam_h, lam_a)
+        over = self.fm.fund_states(m, "ou_home", "over", 1.5)
+        import math
+        p_le1 = math.exp(-lam_h) * (1 + lam_h)                 # rho=0：主队进球就是泊松边际
+        self.assertAlmostEqual(over["win"], 1 - p_le1, places=7)
+        under = self.fm.fund_states(m, "ou_home", "under", 1.5)
+        self.assertAlmostEqual(under["win"], p_le1, places=7)
+        home = self.fm.fund_states(m, "ah", "home", -0.75)
+        away = self.fm.fund_states(m, "ah", "away", 0.75)
+        self.assertEqual(away["half_lose"], home["half_win"])
+
+    def test_missing_snapshot_reason_is_kept_without_default_lambdas(self):
+        from bot import candidates, market_facts
+        from test_goal_pricing import market_csv
+        pin = candidates.PricingInput(form_snapshot=None, form_status="insufficient_history")
+        t = candidates.build_table_from_quotes(market_facts.rows_from_csv(market_csv()), "Premier League",
+                                               "H", "A", pricing_input=pin)
+        self.assertEqual(t.meta["fund_status"], "insufficient_history")
+        self.assertNotIn("lam_home_fund", t.meta)
+        self.assertTrue(all(r.s_fund is None and r.edge_fund is None for r in t.priced))
+
+    def test_f1_average_opponents_keep_actual_goals(self):
+        table = _league_table()[0]
+        home = _recent(HOME_ID, "home", [(100, 2, 0), (101, 1, 1), (102, 3, 1)])
+        away = _recent(AWAY_ID, "away", [(103, 0, 2), (104, 1, 1), (105, 1, 0)], start=4)
+        lams, detail = self.fm.recent_adjusted_lambdas(self.snap, table, home, away, KICKOFF)
+        self.assertEqual(detail["status"], "ok")
+        for g in detail["games"]["home"] + detail["games"]["away"]:
+            self.assertAlmostEqual(g["adj_for"], g["score"][0], places=12)
+            self.assertAlmostEqual(g["adj_against"], g["score"][1], places=12)
+        hgf = 0.8 * 1.7 + 0.2 * 2.0
+        hga = 0.8 * (16 / 15) + 0.2 * (2 / 3)
+        agf = 0.8 * 1.0 + 0.2 * (2 / 3)
+        aga = 0.8 * (21.5 / 15) + 0.2 * 1.0
+        self.assertAlmostEqual(lams[0], hgf * aga / 1.5, places=12)
+        self.assertAlmostEqual(lams[1], agf * hga / 1.2, places=12)
+        short, detail = self.fm.recent_adjusted_lambdas(self.snap, table, home[:2], away, KICKOFF)
+        self.assertIsNone(short)
+        self.assertEqual(detail["status"], "insufficient_recent")
+
+
 class TestHistoryPrices(_Case):
     """F05：近况/交锋里的历史比赛关联本库赛前末次 1X2，不新增请求。"""
 
