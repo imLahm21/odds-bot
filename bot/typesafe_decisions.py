@@ -2010,15 +2010,17 @@ def _key_list(key: tuple) -> list:
 
 
 def observe_pricing(table: Any, policy: str = "B", *, final: DecisionSelection | None = None,
-                    quality: int | None = None, authority: Mapping | None = None,
+                    quality: int | None = None, signal: str | None = None, directions: tuple = (),
                     modes: tuple[str, ...] = ()) -> dict[str, Any]:
     """观察期第一名：按 edge_final 降序、同值按 ID 数值升序，不调用 Jev。
-    与旧定稿按 key 对齐（不把 C 编号当跨策略主键）。只记录，不改变旧顶层结论。"""
-    from . import candidates as _candidates
+    与旧定稿按 key 对齐（不把 C 编号当跨策略主键）。只记录，不改变旧顶层结论。
+    signal 为第 7 节正式信号强度；directions 为本场已验证且可定向的触发（hypotheses.verified_directions），
+    每个候选的生效强度与 k 按 hypotheses.candidate_authority 逐项判定。"""
+    from . import candidates as _candidates, hypotheses
     rows = list(table.priced)
     weight = float(table.meta.get("weight_effective") or 0.0)
-    authority = dict(authority or {})
-    verified = frozenset(k for k, a in authority.items() if getattr(a, "matched", ()))
+    authority = {r.key: hypotheses.candidate_authority(r.key, list(directions), signal) for r in rows}
+    verified = frozenset(k for k, a in authority.items() if a.matched)
     result = classify_candidates(rows, policy, weight_effective=weight, verified=verified, modes=modes)
     by_id = {f"C{i:02d}": r for i, r in enumerate(rows, start=1)}
     obs: dict[str, Any] = {
@@ -2032,19 +2034,29 @@ def observe_pricing(table: Any, policy: str = "B", *, final: DecisionSelection |
         "focus_note": result.focus_note,
         "market_view": _candidates.market_view(table),
     }
-    if authority:
-        obs["authority"] = {cid: {"signal": a.signal, "matched": list(a.matched),
-                                  "conflicts": list(a.conflicts), "notes": list(a.notes)}
-                            for cid, r in by_id.items() if (a := authority.get(r.key)) is not None}
+    obs["signal_formal"] = signal
+    obs["authority"] = {cid: {"signal": a.signal, "matched": list(a.matched),
+                              "conflicts": list(a.conflicts), "notes": list(a.notes)}
+                        for cid, r in by_id.items()
+                        if (a := authority[r.key]).matched or a.conflicts or a.notes}
     if quality is not None and quality < config.QUALITY_MIN_TO_BET:
         obs.update({"kind": "pass", "reason": "low_quality", "top": None})
     elif result.passed_ids:
         top_id = sorted(result.passed_ids, key=lambda c: (-by_id[c].edge_final, int(c[1:])))[0]
-        obs.update({"kind": "positive", "reason": "passed", "top": _obs_row(top_id, by_id[top_id])})
+        row = by_id[top_id]
+        eff = authority[row.key].signal
+        plan = stake_plan(row.s_final, row.odds_ref, candidate_k(eff, quality, modes))
+        obs.update({"kind": "positive", "reason": "passed",
+                    "top": {**_obs_row(top_id, row), "signal": eff}, "amount": _plan_dict(plan)})
+        if plan.stake_display <= 0:
+            # 金额不可执行：保留观察并结束本场，不递补第二名，也不转探索
+            obs["reason"] = plan.reason if plan.reason != "reference_only" else "zero_stake"
     elif result.positive_ids:
         obs.update({"kind": "positive", "reason": "all_positive_blocked", "top": None})
     else:
-        obs.update({"kind": "none", "reason": "no_positive_edge", "top": None})
+        explore = explore_record(table, quality=quality, modes=modes)
+        obs.update({"kind": "explore" if explore else "none", "reason": "no_positive_edge",
+                    "top": None, "explore": explore})
     if obs["top"] is None:
         near = [(cid, r) for cid, r in by_id.items() if r.edge_final is not None and r.eligible]
         if near:
@@ -2075,3 +2087,141 @@ def _final_match(final: DecisionSelection | None, rows: list, top: dict | None) 
     key = _key_list(hits[0].key)
     return {"status": "matched", "final_key": key, "final_tier": final.tier,
             "same": bool(top and top["key"] == key)}
+
+
+# ─── 新版注额（docs/投注决策分层改造计划.md 9.1~9.3）──────────────────────────────
+# 理论额（未截）→ 截单注上限 → 按分向下取的参考展示额 → 有真实报价、起投额和步长时才有可执行额。
+# 展示精度不参与决定；不把小额向上补齐；探索只记录样本，不占资金、不计当日额度、不可串关。
+from decimal import ROUND_FLOOR, Decimal  # noqa: E402
+
+_KELLY_HI = 1.0 - 1e-12
+_CENT = Decimal("0.01")
+
+
+def full_kelly(states: Mapping[str, float], odds: float) -> float:
+    """五态全凯利比例。单位收益 r = [O−1, (O−1)/2, 0, −0.5, −1]，最大化 Σ p_i·log(1 + f·r_i)。
+    纯二元取 edge/(O−1)；只有赢/走/输取 edge/((O−1)(win+lose))；含半赢/半输时在 [0, hi] 二分 60 次。
+    edge ≤ 0 返回 0。返回值未乘 k，也未截上限。"""
+    from . import goals_model
+    s = goals_model.complete_states(dict(states))
+    b = odds - 1.0
+    edge = goals_model.edge_from_states(s, odds)
+    if edge <= 0 or b <= 0:
+        return 0.0
+    if s["half_win"] == 0 and s["half_lose"] == 0:
+        decisive = s["win"] + s["lose"]
+        return min(edge / (b * decisive), _KELLY_HI) if decisive > 0 else 0.0
+    returns = (b, b / 2, 0.0, -0.5, -1.0)
+    probs = tuple(s[k] for k in goals_model.STATES)
+
+    def slope(f: float) -> float:
+        return sum(p * r / (1.0 + f * r) for p, r in zip(probs, returns) if p)
+
+    if slope(_KELLY_HI) >= 0:
+        return _KELLY_HI
+    lo, hi = 0.0, _KELLY_HI
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        if slope(mid) > 0:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+def floor_to_step(amount: float, step: str | float | Decimal) -> Decimal:
+    """按任意步长向下取整：floor(amount / step) × step（Decimal 从字符串构造，0.05 这类步长也对）。"""
+    step_d = Decimal(str(step))
+    value = Decimal(str(amount))
+    return (value / step_d).to_integral_value(rounding=ROUND_FLOOR) * step_d
+
+
+@dataclass(frozen=True, slots=True)
+class StakePlan:
+    k: float
+    fraction: float                # 全凯利比例（未乘 k）
+    stake_raw: float               # 本金 × k × f，未截
+    stake_capped: float            # 截单注上限
+    stake_display: float           # 按分向下取的参考额
+    stake_exec: float | None       # 有真实报价、起投额与步长才有值
+    amount_basis: str              # reference / verified_quote
+    reason: str                    # "" / below_display_unit / below_minimum / edge_exec_nonpositive / reference_only
+
+
+def stake_plan(states: Mapping[str, float], odds_ref: float, k: float) -> StakePlan:
+    """参考价下的理论金额。k ≤ 0 直接空仓。"""
+    if k <= 0:
+        return StakePlan(k, 0.0, 0.0, 0.0, 0.0, None, "reference", "zero_kelly")
+    f = full_kelly(states, odds_ref)
+    raw = config.PARLAY_STAKE_BANKROLL * k * f
+    capped = min(raw, config.PARLAY_STAKE_CAP)
+    display = float(floor_to_step(capped, _CENT))
+    reason = "below_display_unit" if 0 < capped < 0.01 else ("" if capped > 0 else "non_positive")
+    return StakePlan(k, f, raw, capped, display, None, "reference", reason or "reference_only")
+
+
+def review_exec(row: Mapping[str, Any], quote: Mapping[str, Any], k: float, *,
+                predicted_utc: str | None, kickoff_utc: str | None) -> dict[str, Any]:
+    """离线实价复核：固定预测分布 s_final，只替换赔率重算 edge_exec 与凯利。报价须同场同玩法同盘口、
+    晚于预测时点且早于开球；edge_exec ≤ 0 不执行，低于起投额不向上凑。不重选、不追改历史决定，
+    复核金额也不是已成交金额。"""
+    from . import market_facts
+    key = [row.get("market"), row.get("side"), row.get("line")]
+    if [quote.get("market"), quote.get("side"), quote.get("line")] != key:
+        return {"status": "key_mismatch", "stake_exec": None}
+    when = market_facts.utc_stamp(quote.get("quoted_at_utc"))
+    lo, hi = market_facts.utc_stamp(predicted_utc), market_facts.utc_stamp(kickoff_utc)
+    if not when or (lo and when < lo) or (hi and when >= hi):
+        return {"status": "quote_out_of_window", "stake_exec": None}
+    odds = float(quote["odds_exec"])
+    from . import goals_model
+    edge = goals_model.edge_from_states(row["s_final"], odds)
+    out = {"status": "ok", "odds_exec": odds, "edge_exec": edge, "amount_basis": "verified_quote",
+           "quoted_at_utc": when, "executed": None}
+    if edge <= 0 or k <= 0:
+        return {**out, "stake_exec": 0.0, "reason": "edge_exec_nonpositive" if edge <= 0 else "zero_kelly"}
+    capped = min(config.PARLAY_STAKE_BANKROLL * k * full_kelly(row["s_final"], odds), config.PARLAY_STAKE_CAP)
+    stepped = floor_to_step(capped, quote.get("stake_step") or "0.01")
+    minimum = Decimal(str(quote.get("min_stake") or "0"))
+    if stepped < minimum or stepped <= 0:
+        return {**out, "stake_exec": 0.0, "stake_raw": capped, "reason": "below_minimum"}
+    return {**out, "stake_exec": float(stepped), "stake_raw": capped, "reason": ""}
+
+
+def candidate_k(signal: str | None, quality: int | None, modes: tuple[str, ...] = ()) -> float:
+    """新版 k：选中候选的生效信号 × 数据质量系数，侧重口径只调 k（不越过报价或质量限制）。"""
+    base = config.SIGNAL_BASE_K.get(signal or "none", config.SIGNAL_BASE_K["none"])
+    k = base * quality_factor(quality)
+    if "aggressive" in modes:
+        k = min(k * config.FOCUS_AGGRESSIVE_K_MULT, max(config.FOCUS_K_MAX, k))
+    if "conservative" in modes:
+        k = k * config.FOCUS_CONSERVATIVE_K_MULT
+    return k
+
+
+def _plan_dict(plan: StakePlan) -> dict[str, Any]:
+    return {"k": plan.k, "fraction": plan.fraction, "stake_raw": plan.stake_raw,
+            "stake_capped": plan.stake_capped, "stake_display": plan.stake_display,
+            "stake_exec": plan.stake_exec, "amount_basis": plan.amount_basis, "reason": plan.reason}
+
+
+def explore_record(table: Any, *, quality: int | None, modes: tuple[str, ...] = ()) -> dict[str, Any] | None:
+    """新版探索：只在没有原始正值时记录 EXPLORE_MIN_EDGE ≤ edge_final ≤ 0 的最高项（并列取靠前），
+    写单位模拟额。不调 _explore_budget_left / _count_explore，不占真实额度，不传给串关。"""
+    if (config.EXPLORE_MODE != "on" or "conservative" in modes
+            or (quality is not None and quality < config.QUALITY_MIN_TO_BET)):
+        return None
+    rows = [(f"C{i:02d}", r) for i, r in enumerate(table.priced, start=1)]
+    if any(r.eligible and r.edge_final is not None and r.edge_final > 0 for _cid, r in rows):
+        return None
+    pool = [(cid, r) for cid, r in rows if r.eligible and r.pool_status != "conflict"
+            and r.edge_final is not None and config.EXPLORE_MIN_EDGE <= r.edge_final <= 0]
+    if "ou" in modes and any(r.market in _OU_MARKETS for _c, r in pool):
+        pool = [(cid, r) for cid, r in pool if r.market in _OU_MARKETS]
+    if not pool:
+        return None
+    cid, row = max(pool, key=lambda x: (x[1].edge_final, -int(x[0][1:])))
+    return {"kind": "explore", "id": cid, "key": _key_list(row.key), "play": row.play,
+            "odds_ref": row.odds_ref, "edge_final": row.edge_final,
+            "unit_stake": config.EXPLORE_STAKE, "reason": "no_positive_edge_sample",
+            "counts_toward_daily": False, "parlay": False}

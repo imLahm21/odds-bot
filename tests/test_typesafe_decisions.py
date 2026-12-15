@@ -977,6 +977,103 @@ class TestFinalizeDecision(unittest.TestCase):
         self.assertEqual(record["positive_ids"], ["C01", "C02"])
 
 
+class V2StakeTests(unittest.TestCase):
+    """docs/投注决策分层改造计划.md 9.1~9.3：五态凯利、金额精度、实价复核与探索记录。"""
+
+    def setUp(self):
+        for name, value in {"PARLAY_STAKE_BANKROLL": 100.0, "PARLAY_STAKE_CAP": 12.0, "EXPLORE_MODE": "on",
+                            "EXPLORE_MIN_EDGE": -0.03, "EXPLORE_STAKE": 1.0, "QUALITY_MIN_TO_BET": 40}.items():
+            patcher = patch.object(config, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_full_kelly_cases_from_plan(self):
+        self.assertAlmostEqual(decisions.full_kelly({"win": .55, "lose": .45}, 2.0), 0.10, places=12)
+        self.assertAlmostEqual(decisions.full_kelly({"win": .40, "push": .25, "lose": .35}, 1.95),
+                               0.04210526, places=8)
+        self.assertEqual(decisions.full_kelly({"win": .40, "half_lose": .20, "lose": .40}, 2.25), 0.0)
+        self.assertEqual(decisions.full_kelly({"win": .30, "lose": .70}, 2.0), 0.0)
+        mixed = {"win": .35, "half_win": .15, "push": .05, "half_lose": .10, "lose": .35}
+        f = decisions.full_kelly(mixed, 2.1)
+        r = (1.1, .55, 0.0, -.5, -1.0)
+        p = [mixed[k] for k in ("win", "half_win", "push", "half_lose", "lose")]
+        import math
+        growth = lambda x: sum(pi * math.log(1 + x * ri) for pi, ri in zip(p, r))  # noqa: E731
+        self.assertGreater(f, 0)
+        self.assertGreaterEqual(growth(f), growth(f + 1e-4))
+        self.assertGreaterEqual(growth(f), growth(f - 1e-4))
+
+    def test_stake_fields_keep_full_precision_and_floor_to_cents(self):
+        plan = decisions.stake_plan({"win": .55, "lose": .45}, 2.0, 0.125)
+        self.assertAlmostEqual(plan.stake_raw, 1.25, places=12)
+        self.assertEqual((plan.stake_display, plan.stake_exec, plan.amount_basis), (1.25, None, "reference"))
+        p = 0.15903553                                     # Ajax 平局九家去水
+        ajax = decisions.stake_plan({"win": p, "lose": 1 - p}, 6.46, 0.125)
+        self.assertAlmostEqual(ajax.stake_raw, 0.062659, places=6)
+        self.assertEqual(ajax.stake_display, 0.06)
+        self.assertAlmostEqual(100 * 0.125 * 0.027 / 5.46, 0.061813, places=6)     # 旧二位 edge 近似
+        tiny = decisions.stake_plan({"win": 0.2001, "lose": 0.7999}, 5.0, 0.125)
+        self.assertEqual((tiny.stake_display, tiny.reason), (0.0, "below_display_unit"))
+        self.assertGreater(tiny.stake_raw, 0)
+        big = decisions.stake_plan({"win": .9, "lose": .1}, 3.0, 0.5)
+        self.assertEqual((big.stake_capped, big.stake_display), (12.0, 12.0))
+        self.assertEqual(str(decisions.floor_to_step(0.17, "0.05")), "0.15")
+        self.assertEqual(decisions.stake_plan({"win": .55, "lose": .45}, 2.0, 0.0).reason, "zero_kelly")
+
+    def test_review_exec_window_minimum_and_no_rounding_up(self):
+        p = 0.15903553
+        row = {"market": "h2h", "side": "draw", "line": None, "s_final": {"win": p, "lose": 1 - p}}
+        quote = {"market": "h2h", "side": "draw", "line": None, "quoted_at_utc": "2026-12-06T13:00:00Z",
+                 "odds_exec": 6.46, "min_stake": 1, "stake_step": "0.5"}
+        window = {"predicted_utc": "2026-12-06T12:00:00Z", "kickoff_utc": "2026-12-06T13:30:00Z"}
+        res = decisions.review_exec(row, quote, 0.125, **window)
+        self.assertEqual((res["stake_exec"], res["reason"]), (0.0, "below_minimum"))
+        self.assertIsNone(res["executed"])                  # 复核额不是成交额
+        cheap = decisions.review_exec(row, {**quote, "odds_exec": 5.75}, 0.125, **window)
+        self.assertEqual(cheap["reason"], "edge_exec_nonpositive")
+        early = decisions.review_exec(row, {**quote, "quoted_at_utc": "2026-12-06T11:00:00Z"}, 0.125, **window)
+        self.assertEqual(early["status"], "quote_out_of_window")
+        wrong = decisions.review_exec(row, {**quote, "side": "home"}, 0.125, **window)
+        self.assertEqual(wrong["status"], "key_mismatch")
+        ok = decisions.review_exec(row, {**quote, "min_stake": 0.01, "stake_step": "0.01"}, 0.125, **window)
+        self.assertEqual((ok["stake_exec"], ok["amount_basis"]), (0.06, "verified_quote"))
+
+    def _table(self, edges):
+        from test_goal_pricing import v2_table
+        from dataclasses import replace
+        table = v2_table(0.0)
+        rows = [replace(r, edge_final=edges.get(i, -0.10), eligible=True, pool_status="market_only")
+                for i, r in enumerate(table.priced)]
+        return replace(table, priced=rows)
+
+    def test_explore_is_a_record_without_budget(self):
+        table = self._table({3: -0.02, 5: -0.01})
+        with patch.object(analyzer, "_count_explore") as counted, \
+                patch.object(analyzer, "_explore_budget_left") as budget:
+            obs = decisions.observe_pricing(table, "B", quality=100, signal="none")
+        counted.assert_not_called()
+        budget.assert_not_called()
+        self.assertEqual((obs["kind"], obs["explore"]["id"]), ("explore", "C06"))
+        self.assertEqual((obs["explore"]["counts_toward_daily"], obs["explore"]["parlay"]), (False, False))
+        self.assertIsNone(decisions.explore_record(table, quality=100, modes=("conservative",)))
+        self.assertIsNone(decisions.explore_record(table, quality=30))
+
+    def test_blocked_or_unexecutable_positive_never_explores_or_falls_back(self):
+        from dataclasses import replace
+        table = self._table({4: 0.0005, 6: 0.0004})
+        rows = list(table.priced)
+        for i in (4, 6):
+            rows[i] = replace(rows[i], n_books=5, book_role="primary", spread_minutes=5.0, loo_status="ok",
+                              edge_loo=0.0003, edge_stress=0.0001, s_final={"win": 0.2001, "half_win": 0.0,
+                              "push": 0.0, "half_lose": 0.0, "lose": 0.7999}, odds_ref=5.0)
+        obs = decisions.observe_pricing(replace(table, priced=rows), "B", quality=100, signal="none")
+        self.assertEqual((obs["kind"], obs["top"]["id"], obs["reason"]), ("positive", "C05", "below_display_unit"))
+        self.assertNotIn("explore", obs)
+        blocked = decisions.observe_pricing(self._table({4: 0.03}), "B", quality=100, signal="none")
+        self.assertEqual((blocked["kind"], blocked["reason"]), ("positive", "all_positive_blocked"))
+        self.assertNotIn("explore", blocked)
+
+
 if __name__ == "__main__":
     unittest.main()
 
