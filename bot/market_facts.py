@@ -145,20 +145,36 @@ def _upstream(value: str | None) -> str | None:
     return None if not text or "未提供" in text else text
 
 
-def rows_from_db(conn, fixture_id: int, table: str = "odds_history") -> list[Quote]:
-    """线上库 / 导出精简库 → Quote 列表（每节点 × 庄 × 市场 × 线取最后一行）。"""
+def utc_stamp(value: str | datetime | None) -> str | None:
+    """任意时间 → 库内快照同口径的 `YYYY-MM-DDTHH:MM:SSZ`（字符串可直接比较）。"""
+    dt = value if isinstance(value, datetime) else to_utc(value)
+    return None if dt is None else dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def rows_from_db(conn, fixture_id: int, table: str = "odds_history", *,
+                 asof: str | None = None, before: str | None = None) -> list[Quote]:
+    """线上库 / 导出精简库 → Quote 列表（每节点 × 庄 × 市场 × 线取最后一行）。
+    asof：只用抓取时间 ≤ asof 的行；before：只用严格早于该时刻（开球）的行。
+    截止条件放在 ROW_NUMBER 之前，不能先选全时段最后一条再过滤。"""
     if not re.fullmatch(r"[A-Za-z_]+", table):
         raise ValueError("非法表名")
     from .db import ah_handicap_sql           # 修复前的亚盘行让球符号相反，读时翻回
     hc = ah_handicap_sql()
     columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
     upstream = "source_updated_utc" if "source_updated_utc" in columns else "NULL"
+    where, params = "fixture_id=?", [fixture_id]
+    if asof:
+        where += " AND snapshot_utc <= ?"
+        params.append(utc_stamp(asof))
+    if before:
+        where += " AND snapshot_utc < ?"
+        params.append(utc_stamp(before))
     cur = conn.execute(
         "SELECT node_label, bookmaker, market, home_odds, draw_odds, away_odds, "
         "kelly_home, kelly_draw, kelly_away, hc, home_water, away_water, snapshot_utc, up "
         f"FROM (SELECT *, {hc} AS hc, {upstream} AS up, ROW_NUMBER() OVER (PARTITION BY node_label, "
-        f"bookmaker_id, market, {hc} ORDER BY snapshot_utc DESC) AS rn FROM {table} WHERE fixture_id=?) "
-        "WHERE rn=1", (fixture_id,))
+        f"bookmaker_id, market, {hc} ORDER BY snapshot_utc DESC) AS rn FROM {table} WHERE {where}) "
+        "WHERE rn=1", params)
     return [Quote(node=r[0] or "", bookmaker=r[1] or "", market=r[2], home_odds=r[3],
                   draw_odds=r[4], away_odds=r[5], kelly_home=r[6], kelly_draw=r[7],
                   kelly_away=r[8], handicap=r[9], home_water=r[10], away_water=r[11],

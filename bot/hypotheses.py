@@ -355,6 +355,95 @@ def _expand_codes(cell: str) -> list[str]:
     return codes
 
 
+# ─── 本场授权（docs/投注决策分层改造计划.md 4.2）────────────────────────────────
+# 登记表里有「已验证」不等于本场可用：只有本场触发、方向可机判、且与候选同市场同侧同盘口时，
+# 该假设才给这一个候选加信号。其他比赛、其他玩法、其他盘口一律不借用。
+
+@dataclass(frozen=True, slots=True)
+class VerifiedDirection:
+    code: str
+    market: str                 # 与候选 key 同口径：h2h / ah
+    side: str                   # h2h：home/draw/away/not_*；ah：home/away
+    line: float | None          # ah：选中方视角盘口（基准庄终盘主线）；h2h：None
+
+
+@dataclass(frozen=True, slots=True)
+class Authority:
+    signal: str                 # 本候选的生效信号强度（不高于第 7 节正式强度）
+    matched: tuple[str, ...]    # 同向匹配的已验证编号
+    conflicts: tuple[str, ...]  # 同盘口相反方向、被相互取消的编号
+    notes: tuple[str, ...]
+
+
+_SIGNAL_RANK = {"none": 0, "weak": 1, "medium": 2, "strong": 3}
+_H2H_SIDES = ("home", "draw", "away", "not_home", "not_draw", "not_away")
+
+
+def verified_directions(facts: MarketFacts, triggers: list[Trigger],
+                        registry: dict[str, tuple[str, str]]) -> list[VerifiedDirection]:
+    """本场 build_facts → evaluate 的触发里，状态以「已验证」开头且可定向的部分。
+    过滤场景转换、无方向、未验证和已否决；不从报告自然语言反推编号。"""
+    out = []
+    for t in triggers:
+        if not registry.get(t.code, ("",))[0].startswith("已验证"):
+            continue
+        if t.market == "1x2" and t.side in _H2H_SIDES:
+            out.append(VerifiedDirection(t.code, "h2h", t.side, None))
+        elif t.market == "ah" and t.side in ("upper", "lower") and facts.lines and facts.upper:
+            upper = facts.upper
+            side = upper if t.side == "upper" else ("away" if upper == "home" else "home")
+            hc = facts.lines[-1].handicap
+            out.append(VerifiedDirection(t.code, "ah", side, hc if side == "home" else -hc + 0.0))
+    return out
+
+
+def _home_line(d: VerifiedDirection) -> float | None:
+    if d.line is None:
+        return None
+    return d.line if d.side == "home" else -d.line + 0.0
+
+
+def _opposed(a: VerifiedDirection, b: VerifiedDirection) -> bool:
+    if a.market != b.market or a.code == b.code:
+        return False
+    if a.market == "ah":
+        return _home_line(a) == _home_line(b) and a.side != b.side
+    neg_a, neg_b = a.side.startswith("not_"), b.side.startswith("not_")
+    if neg_a and neg_b:
+        return False
+    if neg_a or neg_b:
+        return (a.side[4:] == b.side) if neg_a else (b.side[4:] == a.side)
+    return a.side != b.side
+
+
+def _same_line(x: float | None, y: float | None) -> bool:
+    return (x is None and y is None) or (x is not None and y is not None and abs(x - y) < 1e-9)
+
+
+def candidate_authority(key: tuple[str, str, float | None], directions: list[VerifiedDirection],
+                        formal_signal: str | None) -> Authority:
+    """候选 (market, side, line) 的生效信号：无匹配上限弱，1 条同向为中，≥2 个不同编号同向为强，
+    再取与第 7 节正式强度的较低者（正式为无时不升档）。同盘口相反方向的编号互相取消。
+    not_home 只排除主胜，不给平局或客胜加信号；大小球、单队与双进目前没有方向机判，不升档。"""
+    market, side, line = key
+    conflicts = {x.code for x in directions for y in directions if _opposed(x, y)}
+    home_line = None if line is None else (line if side == "home" else -line + 0.0)
+    local = sorted({d.code for d in directions if d.code in conflicts and d.market == market
+                    and (market != "ah" or _same_line(_home_line(d), home_line))})
+    matched = sorted({d.code for d in directions
+                      if d.code not in conflicts and d.market == market and d.side == side
+                      and _same_line(d.line, line)})
+    computed = "strong" if len(matched) >= 2 else ("medium" if matched else "weak")
+    formal = formal_signal if formal_signal in _SIGNAL_RANK else "none"
+    signal = min(formal, computed, key=_SIGNAL_RANK.__getitem__)
+    notes = []
+    if local:
+        notes.append("signal_conflict")
+    if formal == "strong" and len(matched) == 1:
+        notes.append("基本面同向未机判")
+    return Authority(signal, tuple(matched), tuple(local), tuple(notes))
+
+
 _PRED_ZH = {("ah", "upper"): "上盘", ("ah", "lower"): "下盘", ("1x2", "home"): "主胜",
             ("1x2", "draw"): "平局", ("1x2", "away"): "客胜", ("1x2", "not_home"): "主胜不出",
             ("1x2", "not_draw"): "平局不出", ("1x2", "not_away"): "客胜不出",

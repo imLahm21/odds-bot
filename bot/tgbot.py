@@ -1944,7 +1944,8 @@ def _run_hypstats(chat_id: int) -> None:
         send(chat_id, f"❌ 取比分失败：{exc}", plain=True)
         return
     try:
-        md, _ = stats.build_report([db_path])
+        from pathlib import Path
+        md, _ = stats.build_report([(Path(db_path), "odds_history")])
     except ValueError as exc:
         send(chat_id, str(exc), plain=True)
         return

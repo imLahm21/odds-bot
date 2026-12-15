@@ -31,11 +31,11 @@ def pnl(result: float, odds: float) -> float:
 
 
 class Tally:
-    __slots__ = ("n", "hits", "misses", "push", "stake", "ret", "pnls", "dated")
+    __slots__ = ("n", "hits", "misses", "push", "stake", "ret", "pnls", "dated", "odds_sum")
 
     def __init__(self):
         self.n = self.hits = self.misses = self.push = 0
-        self.stake = self.ret = 0.0
+        self.stake = self.ret = self.odds_sum = 0.0
         self.pnls: list[float] = []
         self.dated: list[tuple[str, float]] = []
 
@@ -50,6 +50,7 @@ class Tally:
         if odds:
             p = pnl(result, odds)
             self.stake += 1
+            self.odds_sum += odds
             self.ret += p
             self.pnls.append(p)
             self.dated.append((when, p))
@@ -58,6 +59,10 @@ class Tally:
     def hit_rate(self) -> float | None:
         d = self.hits + self.misses
         return self.hits / d if d else None
+
+    @property
+    def avg_odds(self) -> float | None:
+        return self.odds_sum / self.stake if self.stake else None
 
     @property
     def roi(self) -> float | None:
