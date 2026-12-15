@@ -1216,6 +1216,33 @@ class V2FinalizeTests(unittest.TestCase):
         self.assertIn("> - 资金决策：胜平负 平局 @", head)
         self.assertIn("（程序定稿，未核实成交条件）", head)
 
+    def test_rollback_drill_off_matches_no_pricing(self):
+        """13.4：DECISION_V2_MODE=off 时，热门、冷门、走盘线与空仓四种情形的输出和探索计数都与不传定价一致。"""
+        lines = self.report.splitlines()
+        rows = [i for i, l in enumerate(lines) if l.startswith("| C")]
+
+        def variant(positive_id):
+            out = list(lines)
+            for i in rows:
+                cells = out[i].split("|")
+                cid = cells[1].strip()
+                cells[7] = " +3.0% " if cid == positive_id else " −4.0% "
+                out[i] = "|".join(cells)
+            return "\n".join(out) + "\n"
+        cases = {"热门": variant("C05"), "冷门": variant("C07"), "走盘线": variant("C03"), "空仓": variant("")}
+        for name, report in cases.items():
+            with self.subTest(name), patch.object(config, "DECISION_V2_MODE", "off"), \
+                    patch.object(decisions, "_request_choice_result", return_value=(None, "jev_disabled")), \
+                    patch.object(analyzer, "_explore_budget_left", return_value=True), \
+                    patch.object(analyzer, "_count_explore") as counted:
+                plain = analyzer.finalize_decision(report, "H", "A", "Premier League")
+                plain_count = counted.call_count
+                with_pricing = analyzer.finalize_decision(report, "H", "A", "Premier League",
+                                                          pricing=self.pricing)
+                self.assertEqual(plain, with_pricing)
+                self.assertEqual(counted.call_count, 2 * plain_count)
+                self.assertIsNone(decisions.read_pricing_v2(with_pricing))
+
     def test_typesafe_not_active_disables_v2(self):
         with patch.object(config, "TYPESAFE_DECISION_MODE", "shadow"), \
                 patch.object(config, "DECISION_V2_MODE", "active"):

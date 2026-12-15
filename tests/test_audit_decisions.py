@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -90,6 +91,89 @@ class AuditBaselineTests(unittest.TestCase):
             md = audit.render_baseline(root, [(p, audit.sha256(p)) for p in paths], rows)
             self.assertIn("锁定基线 1 份；新增样本 1 份；锁定样本缺文件 9 份", md)
             self.assertIn("## 新增样本（不进基线）", md)
+
+
+
+def _odds_db(path, fixtures, quotes):
+    import sqlite3
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE fixtures (fixture_id INT, league_name TEXT, home_team TEXT, "
+                 "away_team TEXT, commence_utc TEXT)")
+    conn.execute("CREATE TABLE odds_node_last (fixture_id INT, snapshot_utc TEXT, node_label TEXT, "
+                 "bookmaker_id INT, bookmaker TEXT, market TEXT, home_odds REAL, draw_odds REAL, "
+                 "away_odds REAL, kelly_home REAL, kelly_draw REAL, kelly_away REAL, handicap REAL, "
+                 "home_water REAL, away_water REAL)")
+    conn.executemany("INSERT INTO fixtures VALUES (?, 'Serie A', 'H', 'A', ?)", fixtures)
+    conn.executemany("INSERT INTO odds_node_last VALUES (?, ?, '即时', 1, ?, 'h2h', ?, ?, ?, NULL, NULL, "
+                     "NULL, NULL, NULL, NULL)", quotes)
+    conn.commit()
+    conn.close()
+
+
+class AuditEvaluateTests(unittest.TestCase):
+    def test_days_split_into_whole_day_segments(self):
+        days = [f"2026-10-{d:02d}" for d in range(1, 11)] + ["2026-10-01", "2026-10-10"]
+        seg = audit.split_days(days)
+        self.assertEqual([sum(v == s for v in seg.values()) for s in ("early", "middle", "late")], [6, 2, 2])
+        self.assertEqual((seg["2026-10-01"], seg["2026-10-10"]), ("early", "late"))
+
+    def test_partial_settlements_use_the_selected_side_line(self):
+        self.assertEqual(audit.settle_key(("ah", "away", 0.25), (1, 1)), 0.5)      # 平局：受让 +0.25 半赢
+        self.assertEqual(audit.settle_key(("ah", "home", -0.25), (1, 1)), -0.5)
+        self.assertEqual(audit.settle_key(("ou", "over", 3.0), (2, 1)), 0.0)        # 恰 3 球走盘
+        self.assertEqual(audit.settle_key(("ou_home", "over", 1.5), (2, 0)), 1.0)
+        self.assertEqual(audit.settle_key(("h2h", "draw", None), (0, 0)), 1.0)
+        self.assertEqual(audit.settle_key(("btts", "no", None), (2, 0)), 1.0)
+        brier, ll = audit.score_states({"win": 0.4, "half_win": 0.2, "lose": 0.4}, "half_win")
+        self.assertAlmostEqual(brier, 0.16 + 0.64 + 0.16, places=12)
+        self.assertAlmostEqual(ll, -__import__("math").log(0.2), places=12)
+        b, l = audit.score_1x2({"home": 0.5, "draw": 0.3, "away": 0.2}, (0, 2))
+        self.assertAlmostEqual(b, 0.25 + 0.09 + 0.64, places=12)
+
+    def test_roi_summary_and_bootstrap(self):
+        picks = [{"fixture_id": i, "kickoff": f"2026-10-0{i}T12:00:00Z", "pnl": x, "stake": 1.0}
+                 for i, x in enumerate([1.0, -1.0, -1.0, 2.0], start=1)]
+        r = audit.roi_summary(picks)
+        self.assertEqual((r["n"], r["units"], r["max_drawdown"]), (4, 1.0, 2.0))
+        self.assertAlmostEqual(r["roi_drop_best"], -1 / 3, places=12)
+        self.assertEqual((r["roi_first_half"], r["roi_second_half"]), (0.0, 0.5))
+        self.assertEqual(audit.roi_summary([]), {"n": 0})
+        by_day = {"d1": [1.0], "d2": [-1.0]}
+        self.assertEqual(audit.bootstrap(by_day, reps=50), audit.bootstrap(by_day, reps=50))  # 固定种子
+        self.assertEqual(audit.bootstrap({}, reps=10), {"valid": 0})
+        sparse = audit.bootstrap({"d1": [1.0]}, reps=200, paired={"d2": [0.5]})
+        self.assertLess(sparse["valid"], 200)                    # 空组不记 0，只计有效重复
+
+    def test_db_samples_dedupe_and_count_missing_scores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp, "a.db"), Path(tmp, "b.db")
+            kick = "2026-10-05T12:00:00Z"
+            books = [("Pinnacle", 2.0, 3.4, 3.9), ("Bet365", 2.05, 3.3, 3.8)]
+            _odds_db(a, [(1, kick), (2, kick)],
+                     [(fid, "2026-10-05T10:00:00Z", bk, h, d, aw) for fid in (1, 2) for bk, h, d, aw in books])
+            _odds_db(b, [(1, kick)], [(1, "2026-10-05T11:00:00Z", bk, h, d, aw) for bk, h, d, aw in books]
+                     + [(1, "2026-10-05T12:30:00Z", "Pinnacle", 9.0, 9.0, 9.0)])
+            records = {1: {"status": "FT", "home": 2, "away": 0}, 2: {"status": "PEN", "home": 1, "away": 1}}
+            samples, gaps = audit._db_samples([(a, "odds_node_last"), (b, "odds_node_last")], records,
+                                              None, None, None)
+            self.assertEqual([s["fixture_id"] for s in samples], [1])
+            self.assertEqual(samples[0]["source"], "b.db:odds_node_last")      # 开球前更晚的快照
+            self.assertNotIn(9.0, [r.odds_ref for r in samples[0]["rows"]])   # 开球后报价不用
+            self.assertEqual(gaps["missing_score"], 1)                         # AET/PEN 缺常规时间比分
+
+    def test_evaluate_keeps_evidence_classes_apart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "report")
+            path = root / "2026-12-20" / "Home_FC_vs_Away_FC_report.md"
+            path.parent.mkdir(parents=True)
+            path.write_text(_archived(REPORT), encoding="utf-8")
+            args = SimpleNamespace(root=str(root), db=None, table="odds_node_last", scores=tmp, prices=None,
+                                   since=None, until=None, limit=None, r2_limit=0, out=None)
+            md, data = audit.evaluate(args)
+        self.assertEqual(data["inputs"]["report_only"], ["2026-12-20/Home_FC_vs_Away_FC_report.md"])
+        self.assertIn("真实成交记录：未提供", md)
+        self.assertIn("| A | all | 0 | 无样本", md)                     # 旧报告不产生虚构 ROI
+        self.assertIn("完整赛前基本面快照样本：0 场", md)
 
 
 if __name__ == "__main__":
