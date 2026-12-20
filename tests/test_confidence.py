@@ -157,6 +157,22 @@ class TestDescribeSelection(unittest.TestCase):
         self.assertIn("独立基本面按参考价 edge +9.0%", confidence.describe_selection(payload(rows=fund))["text"])
 
 
+
+    def test_missing_or_null_tier_is_not_rated(self):
+        legacy = payload()
+        del legacy["tier"]
+        b = confidence.describe_selection(legacy)
+        self.assertEqual((b["status"], b["reasons"]), ("not_rated", ["tier_not_recorded"]))
+        explicit = dict(payload(), tier=None)
+        self.assertEqual(confidence.describe_selection(explicit)["reasons"], ["tier_not_recorded"])
+        old_pass = payload(pass_=True)
+        del old_pass["tier"]
+        self.assertEqual(confidence.describe_selection(old_pass)["status"], "pass")      # PASS 仍优先
+        self.assertEqual(confidence.describe_selection(dict(payload(), tier="bogus"))["status"], "no_final")
+        self.assertEqual(confidence.describe_selection(dict(payload(), tier=None, stake=5.0))["status"],
+                         "not_rated")                                                  # 不按金额推断为 value
+
+
 class TestAlignmentAndRelation(unittest.TestCase):
     def _a(self, lean, status="verified"):
         from scripts import backtest_reports as bt
@@ -409,6 +425,56 @@ class TestConfigAndReaders(unittest.TestCase):
         self.assertIsNone(td.read_final_payload(broken))                                  # 末条损坏不回退
         self.assertEqual(td.play_match_key("让球 Arsenal −0.25"), td.play_match_key("让球 Arsenal -0.25"))
         self.assertNotEqual(td.play_match_key("让球 Arsenal -0.25"), td.play_match_key("让球 Arsenal +0.25"))
+
+
+
+    def test_last_marker_matrix_offline_and_online(self):
+        from scripts import backtest_reports as bt
+
+        def line(selected, **extra):
+            data = {"schema": "decision_final/1", "selected_id": selected, "tier": "value", "pass": False,
+                    "play": "胜平负 Arsenal 胜", "odds": 2.1, "edge": 0.05, "p_final": 0.5, "evidence": "none",
+                    "stake": 0.6, "pricing_v2": {"version": "pricing/2"}, **extra}
+            return "<!-- decision_final " + json.dumps(data, ensure_ascii=False) + " -->"
+
+        head = "## 比赛：Arsenal vs Chelsea\n### 8. 投注决策\n"
+        cases = {
+            "no_marker": (head + "正文\n", "missing", None),
+            "single": (head + line("C04") + "\n", "ok", "C04"),
+            "earlier_corrupt_later_ok": (head + "<!-- decision_final {broken -->\n" + line("C05") + "\n", "ok", "C05"),
+            "earlier_ok_later_bad_json": (head + line("C04") + "\n<!-- decision_final {\"schema\": x} -->\n",
+                                          "corrupt", None),
+            "later_header_only": (head + line("C04") + "\n<!-- decision_final\n", "corrupt", None),
+            "later_truncated": (head + line("C04") + '\n<!-- decision_final {"schema":"decision_final/1"', "corrupt",
+                                None),
+            "two_complete": (head + line("C04") + "\n" + line("C06") + "\n", "ok", "C06"),
+            "bom_crlf": ("\ufeff" + line("C07") + "\r\n" + head.replace("\n", "\r\n"), "ok", "C07"),
+            "indented_tab": (head + "\t " + line("C08") + "\n", "ok", "C08"),
+            "body_mention": (head + line("C04") + "\n正文提到 decision_final 和 <!-- decision_final 的写法\n", "ok",
+                             "C04"),
+            "similar_prefix": (head + line("C04") + "\n<!-- decision_final_extra {\"schema\":\"x\"} -->\n", "ok",
+                               "C04"),
+            "wrong_schema_last": (head + line("C04") + "\n" + line("C09", schema="decision_final/2") + "\n",
+                                  "corrupt", None),
+        }
+        for name, (text, status, selected) in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(bt.decision_final_status(text)[0], status)
+                self.assertEqual(ca.final_status(text)[0], status)
+                offline = bt.decision_final(text)
+                online = td.read_final_payload(text)
+                self.assertEqual(None if offline is None else offline["selected_id"], selected)
+                self.assertEqual(None if online is None else online["selected_id"], selected)
+                if selected is None:
+                    self.assertIsNone(td.read_final_decision(text))
+                    self.assertIsNone(td.read_pricing_v2(text))
+                else:
+                    self.assertEqual(td.read_pricing_v2(text), {"version": "pricing/2"})
+        self.assertEqual(confidence.describe_selection(td.read_final_payload(cases["later_truncated"][0]))["status"],
+                         "no_final")                                                   # 不恢复旧选项
+        legacy = report()                                                              # 合法旧格式一条定稿
+        self.assertEqual(bt.extract_one("report/2026-12-01/Arsenal_vs_Chelsea_report.md", legacy)["lean"]["id"], "C01")
+        self.assertNotIn("decision_final", analyzer.prepare_report_for_publish(legacy))  # 发布剥离不变
 
 
 if __name__ == "__main__":

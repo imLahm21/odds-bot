@@ -939,6 +939,9 @@ _SECTION_7_RE = r"^###\s*7(?:[.．、]|\s)\s*最终精算结论[^\r\n]*"
 _SECTION_7_MAX_CHARS = 6000
 _DECISION_FINAL_RE = re.compile(
     r"(?m)^[ \t]*<!--[ \t]*decision_final[ \t]+(\{.*\})[ \t]*-->[ \t]*(?:\r?\n)?")
+# 只供读取：最后一个定稿标记所在的物理行（与 scripts/backtest_reports.py 同口径；写稿仍用上面的正则）
+_FINAL_MARKER_RE = re.compile(r"(?m)^[ \t]*<!--[ \t]*decision_final(?=[ \t{]|-->|$|\r)[^\r\n]*")
+_FINAL_LINE_RE = re.compile(r"[ \t]*<!--[ \t]*decision_final[ \t]+(\{.*\})[ \t]*-->[ \t]*")
 _EVIDENCE_LABELS = {
     "strong": "强", "medium": "中", "weak": "弱", "none": "无", "unknown": "未写明",
 }
@@ -1698,12 +1701,16 @@ def apply_selection(report: str, selection: DecisionSelection) -> str:
 
 def read_final_payload(report: str) -> dict[str, Any] | None:
     """最后一条 decision_final/1 的完整字典（末条损坏不回退到更早的定稿）；没有或不合法返回 None。
-    研究功能必须读完整 payload，不用会精简字段的 read_final_decision，也不调 extract_decision。"""
-    matches = list(_DECISION_FINAL_RE.finditer(report or ""))
-    if not matches:
+    研究功能必须读完整 payload，不用会精简字段的 read_final_decision，也不调 extract_decision。
+    先定位最后一个定稿标记所在的物理行，再只解析这一行；末条被截断时返回 None，不恢复更早的选项。"""
+    markers = list(_FINAL_MARKER_RE.finditer((report or "").lstrip("\ufeff")))
+    if not markers:
+        return None
+    line = _FINAL_LINE_RE.fullmatch(markers[-1].group(0))
+    if line is None:
         return None
     try:
-        data = json.loads(matches[-1].group(1))
+        data = json.loads(line.group(1))
     except json.JSONDecodeError:
         return None
     if not isinstance(data, dict) or data.get("schema") != "decision_final/1":

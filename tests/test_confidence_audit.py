@@ -126,6 +126,58 @@ def make_db(path: Path, fixtures: list[tuple]) -> Path:
     return path
 
 
+# ─── PR #10 七项复现问题（docs/置信度PR10七项复现问题修复计划.md）共用的构造工具 ───────
+KICK = "2026-02-10T12:00:00Z"
+EARLY = "2026-02-10T09:00:00Z"
+PRED = "2026-02-10T10:00:00Z"
+
+
+def put_live(store: Path, fid: int, when: str, payload: dict, *, rules=NEW_RULES, tbl=None, **ctx) -> str:
+    """把一份 decision_final 载荷包装成在线原稿存档，返回 record_id。"""
+    body = "<!-- decision_final " + json.dumps(payload, ensure_ascii=False) + " -->"
+    context = {"origin": "live", "kind": "analyze", "audience": "admin", "fixture_id": fid,
+               "kickoff_utc": KICK, "predicted_utc": when, "decision_mode": "observe", "is_custom": False,
+               "lean_version": "lean/1", "input_version": "fund/2", "b_version": "robustness/1", **ctx}
+    rid, _ = confidence.save_record(store, report=report(final=body, rules=rules, kick="2026-02-10 20:00",
+                                                         tbl=tbl), context=context)
+    return rid
+
+
+def priced_payload(fid: int, conf: int = 55, *, weak: bool = False, asof: str = PRED) -> dict:
+    """带 V2 定价的定稿：A 为 C01 让球主线，B 为可评级的胜平负（weak=True 时对中位价敏感）。"""
+    payload = ca.final_status(live_report(fid, KICK, asof, conf))[1]
+    pricing = payload["pricing_v2"]
+    pricing["rows"].append({"id": "C03", "market": "h2h", "side": "home", "line": None, "play": payload["play"],
+                            "book": "Pinnacle", "book_role": "primary", "odds_ref": payload["odds"],
+                            "eligible": True, "pool_status": "market_only", "n_books": 5, "spread_minutes": 5.0,
+                            "s_final": {"win": 0.49, "lose": 0.51}, "edge_final": 0.029,
+                            "edge_at_median": -0.01 if weak else 0.01, "edge_stress": 0.00842,
+                            "edge_loo": 0.02, "loo_status": "ok"})
+    pricing["observation"].update(passed=["C03"],
+                                  final_match={"status": "matched", "final_key": ["h2h", "home", None]})
+    return payload
+
+
+def api_response(fid: int, status: str, score: tuple[int, int] | None = None) -> dict:
+    """fetch_fixture_result 的测试替身返回值（response[0] 结构）。"""
+    data = {"fixture": {"id": fid, "status": {"short": status}}}
+    if score is not None:
+        data["goals"] = {"home": score[0], "away": score[1]}
+        data["score"] = {"fulltime": dict(data["goals"])}
+    return data
+
+
+def guard_api(case: unittest.TestCase) -> mock.MagicMock:
+    """替换比分接口并阻断底层网络连接；返回接口替身。"""
+    api = mock.patch("bot.api_client.fetch_fixture_result")
+    net = mock.patch("socket.socket.connect", side_effect=AssertionError("network forbidden"))
+    started = api.start()
+    net.start()
+    case.addCleanup(api.stop)
+    case.addCleanup(net.stop)
+    return started
+
+
 class TempCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -218,6 +270,21 @@ class TestFreeze(TempCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["writer_model"], "unknown")                     # 不用当前默认模型填补
         self.assertEqual(rows[0]["a"]["conf"], 55)                               # 分数只来自 decision_final
+
+
+
+    def test_truncated_last_marker_is_corrupt(self):
+        text = report() + '\n<!-- decision_final {"schema":"decision_final/1","selected_id":"PASS"\n'
+        write(self.root, "2026-12-01/Arsenal_vs_Chelsea_report.md", text)
+        write(self.root, "2026-12-02/Arsenal_vs_Chelsea_report.md", report())
+        code, out, _ = run("freeze", "--root", self.root, "--store", self.store)
+        self.assertEqual(code, 0)
+        self.assertIn("末条定稿损坏 1", out)
+        self.assertIn("新增 1", out)                                             # 只封存末条完整的那份
+        row = bt.extract_one("report/2026-12-01/Arsenal_vs_Chelsea_report.md", text)
+        self.assertEqual((row["has_final"], row["lean"], row["writer_model"]), (False, None, ""))
+        good = bt.extract_one("report/2026-12-02/Arsenal_vs_Chelsea_report.md", report())
+        self.assertEqual(good["lean"]["conf"], 55)                               # 合法旧格式照常抽取
 
 
 class TestInventory(TempCase):
@@ -313,6 +380,39 @@ class TestInventory(TempCase):
         self.assertIsNone(rows["2026-12-16"]["fixture_id"])
         self.assertEqual(rows["2026-12-17"]["snapshot_status"], "ref_conflict")
         self.assertEqual(hashlib.sha256(db.read_bytes()).hexdigest(), db_hash)            # 不改数据库
+
+
+
+    def test_missing_tier_keeps_batch(self):
+        legacy = ca.final_status(final_line())[1]
+        del legacy["tier"]
+        write(self.root, "2026-12-01/Arsenal_vs_Chelsea_report.md",
+              report(final="<!-- decision_final " + json.dumps(legacy, ensure_ascii=False) + " -->"))
+        explicit = dict(ca.final_status(final_line())[1], tier=None)
+        write(self.root, "2026-12-02/Arsenal_vs_Chelsea_report.md",
+              report(kick="2026-12-02 20:00",
+                     final="<!-- decision_final " + json.dumps(explicit, ensure_ascii=False) + " -->"))
+        old_pass = ca.final_status(final_line(pass_=True))[1]
+        del old_pass["tier"]
+        write(self.root, "2026-12-03/Arsenal_vs_Chelsea_report.md",
+              report(kick="2026-12-03 20:00",
+                     final="<!-- decision_final " + json.dumps(old_pass, ensure_ascii=False) + " -->"))
+        self._freeze()
+        put_live(self.store, 9, PRED, priced_payload(9))                         # 新稿混在后面
+        code, _out, err = run("inventory", "--store", self.store, "--run", "r1")
+        self.assertEqual(code, 0, err)
+        rows = samples(self.store, "r1")
+        self.assertEqual(len(rows), 4)
+        by_day = {r["kickoff_date_cst"]: r for r in rows if r["origin"] == "legacy_import"}
+        for day in ("2026-12-01", "2026-12-02"):
+            self.assertEqual(by_day[day]["b"]["status"], "not_rated")
+            self.assertIn("tier_not_recorded", by_day[day]["b"]["reasons"])
+            self.assertEqual(by_day[day]["a"]["conf"], 55)                     # A 字段照存
+        self.assertEqual(by_day["2026-12-03"]["b"]["status"], "pass")
+        live = next(r for r in rows if r["origin"] == "live")
+        self.assertEqual(live["b"]["status"], "robust")
+        self.assertIs(live["a"]["table_excluded"], False)                      # 原表与 V2 资格都记下
+        self.assertIs(live["a"]["v2"]["eligible"], True)
 
 
 class TestScores(TempCase):
@@ -420,6 +520,144 @@ class TestScores(TempCase):
             self.assertNotIn(word, text)
         row = next(r for r in samples(self.store, "r2") if r["fixture_id"] == 11)
         self.assertEqual(row["result_status"], "ok")                                     # 只有可用性
+
+
+
+    def test_cancelled_result_survives_inventory(self):
+        for fid in (1, 2, 3, 4):
+            put_live(self.store, fid, PRED, priced_payload(fid))
+        run("inventory", "--store", self.store, "--run", "r")
+        replies = {1: {"fixture": {"id": 1, "status": {"short": "CANC"}}},
+                   2: {"fixture": {"id": 2, "status": {"short": "PST"}}},           # 延期不能固化
+                   3: None,                                                       # 空响应
+                   4: {"fixture": {"id": 99, "status": {"short": "CANC"}}}}       # ID 不符
+        with mock.patch("bot.api_client.fetch_fixture_result", side_effect=lambda f: replies[f]) as api:
+            code, out, _ = run("scores", "--store", self.store, "--run", "r", "--fetch", "--limit", "10")
+            self.assertEqual(code, 0)
+            self.assertEqual(sorted(c.args[0] for c in api.call_args_list), [1, 2, 3, 4])
+            self.assertIn("已确认取消 1 场", out)
+            saved = json.loads((self.store / "results" / "1.json").read_text(encoding="utf-8"))
+            self.assertEqual((saved["status"], saved["home"], saved["away"], saved["ft_home"], saved["ft_away"]),
+                             ("CANC", None, None, None, None))
+            for fid in (2, 3, 4):
+                self.assertFalse((self.store / "results" / f"{fid}.json").exists())
+            before = tree_hash(self.store / "results")
+            rows = {r["fixture_id"]: r for r in samples(self.store, "r") or []}
+            self.assertEqual(len(rows), 4)
+            run("inventory", "--store", self.store, "--run", "r2")
+            again = {r["fixture_id"]: r["result_status"] for r in samples(self.store, "r2")}
+            self.assertEqual(again[1], "void")                                      # 重新盘点仍是取消
+            self.assertEqual(again[2], "no_source")
+            api.reset_mock()
+            run("scores", "--store", self.store, "--run", "r2", "--fetch", "--limit", "10")
+            self.assertNotIn(1, [c.args[0] for c in api.call_args_list])           # 取消场不再请求
+        self.assertEqual(tree_hash(self.store / "results"), before)
+        cancel = {"id": 1, "status": "CANC", "source": "api"}
+        played = {"id": 1, "status": "FT", "home": 0, "away": 0, "ft_home": 0, "ft_away": 0}
+        self.assertEqual(ca.settle_status([cancel, played])[1], "score_conflict")   # 取消与有效比分并存
+        self.assertEqual(ca.settle_status([played])[:2], ((0, 0), "ok"))
+        self.assertEqual(ca.settle_status([{"id": 1, "status": "PST"}]), (None, "void", None))
+
+    def test_existing_result_rechecked_across_sources(self):
+        _fixtures_cache, scores_cache = self._setup()
+        run("scores", "--store", self.store, "--run", "r1")
+        stored = (self.store / "results" / "11.json").read_bytes()
+        (scores_cache / "2026-12-01.json").write_text(json.dumps([
+            {"id": 11, "status": "FT", "home": 3, "away": 1, "ft_home": 3, "ft_away": 1}]), encoding="utf-8")
+        code, out, _ = run("scores", "--store", self.store, "--run", "r1")
+        self.assertEqual(code, 0)
+        self.assertIn("score_conflict 1", out)
+        self.assertIn("已有结果 0", out)                                          # 不因本地已有就跳过核对
+        self.assertNotIn("3:1", out)
+        self.assertEqual((self.store / "results" / "11.json").read_bytes(), stored)  # 不覆盖
+        (scores_cache / "2026-12-01.json").write_text(json.dumps([
+            {"id": 11, "status": "FT", "home": 2, "away": 1, "ft_home": 2, "ft_away": 1}]), encoding="utf-8")
+        code, out, _ = run("scores", "--store", self.store, "--run", "r1")
+        self.assertIn("已有结果 1", out)                                          # 来源一致照常
+        import shutil
+        shutil.rmtree(scores_cache)
+        code, _out, err = run("scores", "--store", self.store, "--run", "r1")
+        self.assertNotEqual(code, 0)
+        self.assertIn("重做 inventory", err)
+
+
+
+    # ─── Q11 · 显式补分时复查延期场（docs/置信度PR10延期补分与取消状态修复计划.md）──────
+    def _seed_scores(self, *entries: dict) -> Path:
+        for fid in sorted({x["id"] for x in entries}):
+            save_live(self.store, fid, KICK, PRED, 55)
+        cache = self.tmp / "q11_scores_cache"
+        cache.mkdir(exist_ok=True)
+        (cache / "2026-02-10.json").write_text(json.dumps(list(entries)), encoding="utf-8")
+        code, _out, err = run("inventory", "--store", self.store, "--run", "r0", "--scores-cache", cache)
+        self.assertEqual(code, 0, err)
+        return cache
+
+    def _scores(self, limit: int | None = None) -> str:
+        extra = [] if limit is None else ["--fetch", "--limit", str(limit)]
+        code, out, err = run("scores", "--store", self.store, "--run", "r0", *extra)
+        self.assertEqual(code, 0, err or out)
+        return out
+
+    def test_postponed_fetch_only_when_explicit_and_saves_nil_nil(self):
+        api = guard_api(self)
+        cache = self._seed_scores({"id": 10, "status": "PST"})
+        before = tree_hash(cache)
+        self.assertIn("本次接口请求 0 次（离线模式，未联网）", self._scores())
+        api.assert_not_called()
+        self.assertIsNone(confidence.load_result(self.store, 10))                      # 离线不写空结果
+        api.return_value = api_response(10, "FT", (0, 0))
+        self.assertIn("接口 1", self._scores(1))
+        api.assert_called_once_with(10)
+        saved = confidence.load_result(self.store, 10)
+        self.assertEqual((saved["status"], saved["ft_home"], saved["ft_away"]), ("FT", 0, 0))   # 0∶0 是有效比分
+        self._scores(1)
+        api.assert_called_once_with(10)                                                 # 已有结果零新增请求
+        self.assertEqual(tree_hash(cache), before)                                      # 旧缓存原样
+
+    def test_postponed_again_then_cancelled(self):
+        api = guard_api(self)
+        self._seed_scores({"id": 10, "status": "PST"})
+        api.return_value = api_response(10, "PST")
+        self._scores(1)
+        api.assert_called_once_with(10)
+        self.assertIsNone(confidence.load_result(self.store, 10))                      # 再次延期不写空结果
+        api.return_value = api_response(10, "CANC")
+        self.assertIn("已确认取消 1 场", self._scores(1))                                # 下次显式执行仍可复查
+        self._scores(1)
+        self.assertEqual(api.call_count, 2)                                             # 取消后不再请求
+        saved = confidence.load_result(self.store, 10)
+        self.assertEqual(saved["status"], "CANC")
+        self.assertTrue(all(saved[k] is None for k in ("home", "away", "ft_home", "ft_away")))
+
+    def test_postponed_bad_responses_are_not_saved(self):
+        api = guard_api(self)
+        self._seed_scores({"id": 10, "status": "PST"})
+        api.side_effect = [api_response(99, "FT", (1, 0)), None, RuntimeError("offline")]
+        outs = []
+        for n in range(1, 4):
+            outs.append(self._scores(1))
+            self.assertEqual(api.call_count, n)
+            self.assertIsNone(confidence.load_result(self.store, 10))
+        for out, reason in zip(outs, ("id_mismatch 1", "no_response 1", "request_failed:RuntimeError 1")):
+            self.assertIn(reason, out)                                                  # 不冒充成功
+            self.assertIn("本次新增 0", out)
+
+    def test_postponed_queue_skips_hard_void_conflict_and_respects_limit(self):
+        api = guard_api(self)
+        entries = [{"id": fid, "status": "PST"} for fid in range(1, 8)]
+        entries += [{"id": i, "status": st} for i, st in enumerate(("CANC", "ABD", "AWD", "WO"), 1)]
+        entries += [{"id": 5, "status": "FT", "home": 1, "away": 0}, {"id": 5, "status": "FT", "home": 0, "away": 1},
+                    {"id": 6, "status": "NS"}]
+        self._seed_scores(*entries)
+        api.side_effect = lambda fid: api_response(fid, "FT", (1, 0))
+        self._scores(1)
+        self.assertEqual([c.args[0] for c in api.call_args_list], [6])
+        self._scores(1)
+        self.assertEqual([c.args[0] for c in api.call_args_list], [6, 7])
+        self.assertEqual(confidence.load_result(self.store, 1)["status"], "CANC")       # 延期与取消并存仍是取消
+        for fid in (2, 3, 4, 5):                                                       # 其他无效不伪造 CANC，冲突不覆盖
+            self.assertIsNone(confidence.load_result(self.store, fid))
 
 
 def _lean_row(day: str, model="m1", input_version="fund/1", conf=55, i=0) -> dict:
@@ -709,6 +947,524 @@ class TestRegisterAndEvaluate(TempCase):
         self.assertEqual(code, 0)
         self.assertIn("存在未判定的早期缺口", out)
         self.assertFalse((self.store / "evaluations").exists())
+
+    def _window(self, rows: list[dict], track: str, run_name: str = "r", **kw) -> dict:
+        groups = json.loads((self.store / "runs" / run_name / "groups.json").read_text(encoding="utf-8"))
+        group = next(g for g in groups if g["track"] == track and g["fields"]["pricing_version"] == "pricing/2")
+        lock = {"group": group, "track": track, "created_utc": self.LOCK_TIME, "target_n": 2, "min_days": 1,
+                "min_per_group": 1, **kw}
+        return ca.study_window(rows, lock)
+
+    def _cache(self, name: str, entries: list[dict]) -> Path:
+        folder = self.tmp / name
+        folder.mkdir(exist_ok=True)
+        (folder / "2026-02-10.json").write_text(json.dumps(entries), encoding="utf-8")
+        return folder
+
+    def test_score_conflict_blocks_reveal(self):
+        self._seed()
+        cache = self._cache("scores_cache", [{"id": 1, "status": "FT", "home": 0, "away": 3,
+                                              "ft_home": 0, "ft_away": 3}])
+        code, _out, err = run("inventory", "--store", self.store, "--run", "r0", "--scores-cache", cache)
+        self.assertEqual(code, 0, err)
+        rows = samples(self.store, "r0")
+        self.assertEqual(next(r["result_status"] for r in rows if r["fixture_id"] == 1), "score_conflict")
+        groups = json.loads((self.store / "runs" / "r0" / "groups.json").read_text(encoding="utf-8"))
+        lock = self._lock(self._main_group(groups))
+        self.assertEqual([r["fixture_id"] for r in ca.study_window(rows, lock)["window"]], [1, 2, 3])  # 不补下一场
+        code, out, err = run("evaluate", "--store", self.store, "--run", "r0", "--study", "direction01", "--reveal")
+        self.assertEqual(code, 0, err)
+        self.assertIn("score_conflict", out)
+        self.assertNotIn("0∶3", out)
+        self.assertNotIn("0:3", out)
+        self.assertFalse((self.store / "evaluations").exists())                   # 不建目录、不写任何揭晓文件
+
+    def test_conflict_after_inventory_or_outside_window(self):
+        self._seed()
+        cache = self._cache("scores_cache", [])
+        groups = self._inventory_with(cache)
+        self._lock(self._main_group(groups))
+        args = ("evaluate", "--store", self.store, "--run", "r0", "--study", "direction01", "--reveal")
+        self._cache("scores_cache", [{"id": 2, "status": "FT", "home": 3, "away": 3, "ft_home": 3, "ft_away": 3}])
+        code, out, _ = run(*args)                                                  # 盘点之后才出现的冲突
+        self.assertIn("score_conflict", out)
+        self.assertFalse((self.store / "evaluations").exists())
+        self._cache("scores_cache", [{"id": 1, "status": "FT", "home": 1, "away": 0, "ft_home": 1, "ft_away": 0},
+                                     {"id": 4, "status": "FT", "home": 0, "away": 3, "ft_home": 0, "ft_away": 3}])
+        code, out, err = run(*args)                                                # 一致来源 + 窗口外冲突
+        self.assertEqual(code, 0, err)
+        folder = self.store / "evaluations" / "direction01"
+        md = (folder / "evaluation.md").read_text(encoding="utf-8")
+        self._cache("scores_cache", [{"id": 3, "status": "FT", "home": 5, "away": 0, "ft_home": 5, "ft_away": 0}])
+        code, out, _ = run(*args)                                                  # 已揭晓后再出现冲突
+        self.assertIn("score_conflict", out)
+        self.assertEqual((folder / "evaluation.md").read_text(encoding="utf-8"), md)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["cohort.json", "evaluation.json", "evaluation.md"])
+
+    def _inventory_with(self, cache: Path) -> list[dict]:
+        code, _out, err = run("inventory", "--store", self.store, "--run", "r0", "--scores-cache", cache)
+        self.assertEqual(code, 0, err)
+        return json.loads((self.store / "runs" / "r0" / "groups.json").read_text(encoding="utf-8"))
+
+    def test_a_excluded_rows_coverage_only(self):
+        changes = {1: ({"eligible": False, "reason": "suspect_pair"}, None),
+                   2: ({"pool_status": "conflict"}, None),
+                   3: ({}, None), 4: ({}, None),
+                   5: ({}, "excluded"),                                            # 原表排除、V2 合格
+                   6: ({"s_base": None}, None),
+                   7: ({"s_base": {"win": 0.5, "lose": 0.5}}, None)}               # 方向期望恰为 0
+        for fid, (change, table_flag) in changes.items():
+            payload = priced_payload(fid, 50 if fid in (3, 7) else 55)
+            payload["pricing_v2"]["rows"][0].update(change)
+            tbl = table().replace("| 1.93 | 50.0% | 50.0% | 50.0% | +0.1% | eligible |",
+                                  "| 1.93 | 50.0% | 50.0% | 50.0% | +0.1% | excluded |") if table_flag else None
+            put_live(self.store, fid, PRED, payload, tbl=tbl)
+        code, _out, err = run("inventory", "--store", self.store, "--run", "r")
+        self.assertEqual(code, 0, err)
+        rows = samples(self.store, "r")
+        self.assertEqual(len(rows), 7)                                             # 原稿照存
+        study = self._window(rows, "A", target_n=3)
+        self.assertEqual([r["fixture_id"] for r in study["window"]], [3, 4, 7])
+        excluded = study["progress"]["excluded"]
+        self.assertEqual({k: excluded.get(k) for k in ("a_v2_excluded", "a_pricing_conflict", "a_table_excluded",
+                                                       "no_s_base")},
+                         {"a_v2_excluded": 1, "a_pricing_conflict": 1, "a_table_excluded": 1, "no_s_base": 1})
+        stale = [dict(r, a={k: v for k, v in r["a"].items() if k != "table_excluded"}) if r["fixture_id"] == 3
+                 else r for r in rows]                                             # 旧派生清单缺资格字段
+        study = self._window(stale, "A", target_n=3)
+        self.assertNotIn(3, [r["fixture_id"] for r in study["window"]])
+        self.assertEqual(study["progress"]["excluded"]["a_eligibility_unknown"], 1)
+
+    def test_first_unpriced_pass_blocks_rerun(self):
+        put_live(self.store, 1, EARLY, ca.final_status(final_line(lean=None, pass_=True))[1])
+        put_live(self.store, 1, PRED, priced_payload(1))
+        put_live(self.store, 2, PRED, priced_payload(2, 50, weak=True))
+        code, _out, err = run("inventory", "--store", self.store, "--run", "r")
+        self.assertEqual(code, 0, err)
+        rows = samples(self.store, "r")
+        for track in ("A", "B"):
+            with self.subTest(track=track):
+                study = self._window(rows, track)
+                self.assertEqual(study["progress"]["entrants"], 1)
+                self.assertFalse(study["complete"])
+                self.assertEqual(study["progress"]["excluded"]["pricing_not_recorded"], 1)
+
+    def test_other_first_drafts_do_not_displace_the_real_first(self):
+        other_version = priced_payload(1, 70, asof="2026-02-10T08:30:00Z")
+        other_version["pricing_v2"]["version"] = "pricing/3"
+        put_live(self.store, 1, "2026-02-10T08:00:00Z",
+                 ca.final_status(live_report(1, KICK, "2026-02-10T08:00:00Z", 70, writer="other-model"))[1])
+        put_live(self.store, 1, "2026-02-10T08:30:00Z", other_version)              # 明确的其他定价版本
+        put_live(self.store, 1, "2026-02-10T08:45:00Z", priced_payload(1, 70, asof="2026-02-10T08:45:00Z"),
+                 audience="visitor")                                                 # 访客
+        put_live(self.store, 1, "2026-01-31T08:00:00Z", priced_payload(1, 70, asof="2026-01-31T08:00:00Z"))
+        put_live(self.store, 1, PRED, priced_payload(1, 50))                         # 真正的首稿
+        put_live(self.store, 1, "2026-02-10T11:00:00Z", priced_payload(1, 70, asof="2026-02-10T11:00:00Z"))
+        put_live(self.store, 1, "2026-02-10T13:00:00Z", priced_payload(1, 70, asof="2026-02-10T13:00:00Z"))
+        put_live(self.store, 2, PRED, priced_payload(2, 55))
+        code, _out, err = run("inventory", "--store", self.store, "--run", "r")
+        self.assertEqual(code, 0, err)
+        study = self._window(samples(self.store, "r"), "A")
+        first = next(r for r in study["window"] if r["fixture_id"] == 1)
+        self.assertEqual(first["a"]["conf"], 50)
+        self.assertEqual(first["predicted_utc"], "2026-02-10T10:00:00Z")
+        self.assertEqual(study["progress"]["excluded"]["before_lock_or_legacy"], 1)
+        self.assertEqual(study["progress"]["excluded"]["time_late"], 1)
+
+    def test_whole_second_sorts_before_microsecond(self):
+        save_live(self.store, 1, KICK, PRED, 50)
+        save_live(self.store, 1, KICK, "2026-02-10T10:00:00.000001Z", 65)
+        save_live(self.store, 2, KICK, PRED, 55)
+        code, _out, err = run("inventory", "--store", self.store, "--run", "r")
+        self.assertEqual(code, 0, err)
+        rows = samples(self.store, "r")
+        for ordered in (rows, list(reversed(rows))):
+            window = self._window(ordered, "A")["window"]
+            self.assertEqual(next(r for r in window if r["fixture_id"] == 1)["a"]["conf"], 50)
+        self.assertEqual(next(r for r in rows if r["fixture_id"] == 1 and r["primary"])["a"]["conf"], 50)
+
+    def test_same_instant_in_two_formats_uses_record_id(self):
+        save_live(self.store, 1, KICK, "2026-02-10T10:00:00.000000Z", 50)
+        save_live(self.store, 1, KICK, "2026-02-10T18:00:00+08:00", 65)
+        save_live(self.store, 2, KICK, PRED, 55)
+        code, _out, err = run("inventory", "--store", self.store, "--run", "r")
+        self.assertEqual(code, 0, err)
+        rows = samples(self.store, "r")
+        expected = min(r["record_id"] for r in rows if r["fixture_id"] == 1)
+        for ordered in (rows, list(reversed(rows))):
+            window = self._window(ordered, "A")["window"]
+            self.assertEqual(next(r for r in window if r["fixture_id"] == 1)["record_id"], expected)
+        self.assertEqual(next(r for r in rows if r["fixture_id"] == 1 and r["primary"])["record_id"], expected)
+
+    # ─── 二次复审 Q08 / Q09（docs/置信度PR10二次复审修复计划.md）──────────────────────
+    def _seed_cancelled(self, kickoff: str = "2026-02-09T11:00:00Z") -> tuple[Path, dict]:
+        """在 _seed 之外加一场盘点时已确认取消的比赛 10；空缓存做 r0 并锁定主组。"""
+        self._seed()
+        save_live(self.store, 10, kickoff, "2026-02-09T09:30:00Z", 65)
+        confidence.save_result(self.store, {"id": 10, "status": "CANC", "source": "api"})
+        cache = self._cache("scores_cache", [])
+        lock = self._lock(self._main_group(self._inventory_with(cache)))
+        self.assertEqual(self._status("r0", 10), "void")
+        return cache, lock
+
+    def _later_ft(self) -> None:
+        self._cache("scores_cache", [{"id": 10, "status": "FT", "home": 1, "away": 0, "ft_home": 1, "ft_away": 0}])
+
+    def _status(self, run_name: str, fid: int) -> str:
+        return next(r["result_status"] for r in samples(self.store, run_name) if r["fixture_id"] == fid)
+
+    def _reveal(self, run_name: str = "r0") -> str:
+        code, out, err = run("evaluate", "--store", self.store, "--run", run_name, "--study", "direction01",
+                             "--reveal")
+        self.assertEqual(code, 0, out + err)
+        return out + err
+
+    def test_cancel_then_conflict_blocks_old_and_new_inventory(self):
+        cache, lock = self._seed_cancelled()
+        self._later_ft()
+        before = tree_hash(self.store)
+        code, out, _ = run("scores", "--store", self.store, "--run", "r0")
+        self.assertIn("score_conflict", out)
+        code, _out, err = run("inventory", "--store", self.store, "--run", "r1", "--scores-cache", cache)
+        self.assertEqual(code, 0, err)
+        self.assertEqual((self._status("r0", 10), self._status("r1", 10)), ("void", "score_conflict"))
+        study = ca.study_window(samples(self.store, "r1"), lock)
+        self.assertEqual([r["fixture_id"] for r in study["window"]], [10, 1, 2])
+        self.assertEqual(study["progress"]["cutoff_day"], "2026-02-10")
+        for name in ("r1", "r0"):                                                  # 新旧盘点结论一致
+            out = self._reveal(name)
+            self.assertIn("score_conflict", out)
+            self.assertIn("截断日 2026-02-10", out)
+            self.assertNotIn("已揭晓", out)
+        self.assertFalse((self.store / "evaluations").exists())
+        after = tree_hash(self.store)
+        self.assertTrue(all(after.get(k) == v for k, v in before.items()))      # CANC 与旧清单不改写
+        self.assertEqual(json.loads((self.store / "results" / "10.json").read_text(encoding="utf-8"))["status"],
+                         "CANC")
+
+    def test_unchanged_cancel_reveals_and_late_conflict_keeps_files(self):
+        self._seed_cancelled()
+        self.assertIn("已揭晓", self._reveal())
+        folder = self.store / "evaluations" / "direction01"
+        self.assertEqual(json.loads((folder / "cohort.json").read_text(encoding="utf-8"))["fixture_ids"], [1, 2, 3])
+        before = tree_hash(folder)
+        self._later_ft()
+        out = self._reveal()
+        self.assertIn("score_conflict", out)
+        self.assertNotIn("比分未变", out)
+        self.assertEqual(tree_hash(folder), before)                                 # 原文件逐字不变，无 .r2
+
+    def test_cancel_conflict_after_cutoff_does_not_block(self):
+        self._seed_cancelled(kickoff="2026-02-15T11:00:00Z")
+        self._later_ft()
+        self.assertIn("已揭晓", self._reveal())
+        cohort = json.loads((self.store / "evaluations" / "direction01" / "cohort.json").read_text(encoding="utf-8"))
+        self.assertEqual((cohort["fixture_ids"], cohort["date_range"][1]), ([1, 2, 3], "2026-02-11"))
+
+    def _seed_b(self) -> dict:
+        for fid in (1, 2):
+            put_live(self.store, fid, PRED, priced_payload(fid, 55, weak=(fid == 2)))
+            confidence.save_result(self.store, {"id": fid, "status": "FT", "home": 1, "away": 0, "ft_home": 1,
+                                                "ft_away": 0, "source": "test"})
+        return ca.final_status(final_line(lean=None, pass_=True))[1]
+
+    def _reveal_b(self) -> tuple[dict, str, dict]:
+        groups = self._inventory("r0")
+        group = next(g for g in groups if g["track"] == "B" and g["fields"]["market"] == "h2h")
+        self._lock(group, track="B", primary_metric=ca.METRIC["B"], target_n=2, min_days=1, min_per_group=1)
+        self.assertIn("已揭晓", self._reveal())
+        folder = self.store / "evaluations" / "direction01"
+        cohort = json.loads((folder / "cohort.json").read_text(encoding="utf-8"))
+        self.assertEqual((cohort["fixture_ids"], cohort["date_range"]), ([1, 2], ["2026-02-10", "2026-02-10"]))
+        result = json.loads((folder / "evaluation.json").read_text(encoding="utf-8"))["result"]
+        return cohort, (folder / "evaluation.md").read_text(encoding="utf-8"), result
+
+    def test_b_flow_covers_rest_of_cutoff_day(self):
+        self._seed_b()
+        baseline_cohort, _md, baseline = self._reveal_b()                          # 不加 PASS 的对照
+        self.assertEqual(baseline_cohort["flow"], {"robust": 1, "sensitive": 1})
+        self.store = self.tmp / "store_with_pass"
+        passed = self._seed_b()
+        put_live(self.store, 3, EARLY, passed, kickoff_utc="2026-02-10T18:00:00Z")
+        put_live(self.store, 4, EARLY, passed, kickoff_utc="2026-02-11T18:00:00Z")
+        cohort, md, result = self._reveal_b()
+        self.assertEqual(cohort["flow"], {"robust": 1, "sensitive": 1, "pass": 1})
+        self.assertIn("分母流向：pass 1；robust 1；sensitive 1", md)
+        self.assertEqual(result, baseline)                                         # 主检验样本与统计量不变
+
+    def test_b_flow_utc_midnight_is_exclusive_and_first_report_wins(self):
+        passed = self._seed_b()
+        put_live(self.store, 3, EARLY, passed, kickoff_utc="2026-02-10T23:59:59.999999Z")
+        put_live(self.store, 4, EARLY, passed, kickoff_utc="2026-02-11T00:00:00Z")
+        put_live(self.store, 5, EARLY, passed, kickoff_utc="2026-02-11T07:59:59+08:00")
+        put_live(self.store, 6, EARLY, passed, kickoff_utc="2026-02-11T08:00:00+08:00")
+        put_live(self.store, 7, EARLY, passed, kickoff_utc="2026-02-10T22:00:00Z", audience="visitor")
+        put_live(self.store, 3, PRED, passed, kickoff_utc="2026-02-10T23:59:59.999999Z")   # 同场重跑
+        cohort, md, _result = self._reveal_b()
+        self.assertEqual(cohort["flow"], {"robust": 1, "sensitive": 1, "pass": 2})
+        self.assertEqual(sum(cohort["flow"].values()), 4)
+        self.assertIn("分母流向：pass 2；robust 1；sensitive 1", md)
+
+    # ─── 第三次复审 Q10 · 延期赛果状态复核（docs/置信度PR10延期赛果状态复核修复计划.md）─────
+    def _seed_postponed(self, old: str = "PST", kickoff: str = "2026-02-09T11:00:00Z") -> tuple[Path, dict]:
+        """在 _seed 之外加比赛 10；临时缓存把它标为 old（默认延期），空本地结果做 r0 并锁定主组。"""
+        self._seed()
+        save_live(self.store, 10, kickoff, "2026-02-09T09:30:00Z", 65)
+        cache = self._cache("scores_cache", [{"id": 10, "status": old}])
+        lock = self._lock(self._main_group(self._inventory_with(cache)))
+        self.assertEqual(self._status("r0", 10), "void")
+        return cache, lock
+
+    def _update_sources(self, cache: Path, entries: list[dict], save: bool = False) -> None:
+        """更新同一份临时缓存；save=True 时先离线 scores 补入已核实结果，再做新盘点 r1。"""
+        self._cache("scores_cache", entries)
+        if save:
+            self.assertEqual(run("scores", "--store", self.store, "--run", "r0")[0], 0)
+        code, _out, err = run("inventory", "--store", self.store, "--run", "r1", "--scores-cache", cache)
+        self.assertEqual(code, 0, err)
+
+    def _fresh_window(self, run_name: str, lock: dict) -> list[dict]:
+        """按 evaluate 的同一路径复核旧 void 再选窗，并确认传入的清单行没有被改写。"""
+        rows, inputs = ca._load_run(self.store, run_name)
+        original = json.loads(json.dumps(rows))
+        sources, err = ca._sources_from_inputs(self.store, inputs)
+        self.assertFalse(err)
+        adjusted = ca.recheck_void(rows, sources)
+        self.assertEqual(rows, original)
+        for old, new in zip(original, adjusted, strict=True):
+            self.assertEqual(dict(new, result_status=old["result_status"]), old)   # 只动本次的状态
+        return ca.study_window(adjusted, lock)["window"]
+
+    def _isolated_reveal(self, run_name: str) -> tuple[str, Path]:
+        """把研究目录复制成独立副本后首次揭晓，避免已揭晓的首版保护掩盖两次是否选同一批样本。"""
+        dest = self.tmp / f"copy_{run_name}_{len(list(self.tmp.glob(f'copy_{run_name}_*')))}"
+        import shutil
+        shutil.copytree(self.store, dest)
+        before = tree_hash(dest)
+        code, out, err = run("evaluate", "--store", dest, "--run", run_name, "--study", "direction01", "--reveal")
+        self.assertEqual(code, 0, out + err)
+        after = tree_hash(dest)
+        self.assertTrue(all(after.get(k) == v for k, v in before.items()))           # 旧清单、锁与结果不变
+        return out + err, dest / "evaluations" / "direction01"
+
+    def test_postponed_then_ft_same_cohort_in_both_inventories(self):
+        cache, _lock = self._seed_postponed()
+        self.assertEqual(run("scores", "--store", self.store, "--run", "r0")[0], 0)
+        self.assertIsNone(confidence.load_result(self.store, 10))                  # PST 不写成永久取消
+        self._update_sources(cache, [{"id": 10, "status": "FT", "home": 1, "away": 0, "ft_home": 1, "ft_away": 0}],
+                             save=True)
+        self.assertEqual(self._status("r1", 10), "ok")
+        self.assertEqual(confidence.load_result(self.store, 10)["status"], "FT")
+        pairs = []
+        for name in ("r0", "r1"):
+            out, folder = self._isolated_reveal(name)
+            self.assertIn("已揭晓", out)
+            cohort = json.loads((folder / "cohort.json").read_text(encoding="utf-8"))
+            result = json.loads((folder / "evaluation.json").read_text(encoding="utf-8"))
+            pairs.append(({k: v for k, v in cohort.items() if k != "run"}, result))
+        self.assertEqual([p[0]["fixture_ids"] for p in pairs], [[10, 1, 2], [10, 1, 2]])
+        self.assertEqual(pairs[0][0]["date_range"], ["2026-02-09", "2026-02-10"])
+        self.assertEqual(pairs[0][0]["record_ids"], pairs[1][0]["record_ids"])
+        self.assertEqual(pairs[0][0]["results_sha256"], pairs[1][0]["results_sha256"])
+        self.assertEqual(pairs[0], pairs[1])                                         # 统计结果也一致
+        self.assertEqual(self._status("r0", 10), "void")                            # 旧盘点原样保留
+
+    def test_postponed_then_not_started_holds_position(self):
+        cache, _lock = self._seed_postponed()
+        self._update_sources(cache, [{"id": 10, "status": "NS"}])
+        for name in ("r0", "r1"):
+            out, folder = self._isolated_reveal(name)
+            self.assertFalse(folder.exists(), out)
+            self.assertIn("截断日 2026-02-10", out)
+            self.assertIn("缺核对", out)
+
+    def test_cached_ft_needs_verified_result(self):
+        cache, lock = self._seed_postponed()
+        self._update_sources(cache, [{"id": 10, "status": "FT", "home": 0, "away": 0, "ft_home": 0, "ft_away": 0}])
+        self.assertIsNone(confidence.load_result(self.store, 10))
+        out, folder = self._isolated_reveal("r0")
+        self.assertFalse(folder.exists(), out)                                       # 只有缓存不能揭晓
+        self.assertIn("缺核对", out)
+        self.assertEqual(run("scores", "--store", self.store, "--run", "r0")[0], 0)
+        self.assertEqual(confidence.load_result(self.store, 10)["ft_home"], 0)        # 0∶0 能被识别
+        self.assertEqual([r["fixture_id"] for r in self._fresh_window("r0", lock)], [10, 1, 2])
+        out, folder = self._isolated_reveal("r0")
+        self.assertIn("已揭晓", out)
+
+    def test_pending_states_hold_position(self):
+        _cache, lock = self._seed_postponed()
+        for entries, reason in (([{"id": 10, "status": "PST"}], "not_final"),
+                                ([], "no_source"),
+                                ([{"id": 10, "status": "FT"}], "no_score"),
+                                ([{"id": 10, "status": "PEN", "home": 5, "away": 4}], "extra_time_without_fulltime")):
+            with self.subTest(reason=reason):
+                self._cache("scores_cache", entries)
+                window = self._fresh_window("r0", lock)
+                self.assertEqual([r["fixture_id"] for r in window], [10, 1, 2])
+                self.assertEqual(window[0]["result_status"], reason)
+                self.assertIn("缺核对", self._reveal("r0"))
+                self.assertFalse((self.store / "evaluations").exists())
+                self.assertFalse((self.store / "results" / "10.json").exists())      # 不写 CANC 或空文件
+
+    def test_confirmed_cancel_still_excluded_and_conflict_blocks(self):
+        _cache, lock = self._seed_cancelled()
+        self.assertEqual([r["fixture_id"] for r in self._fresh_window("r0", lock)], [1, 2, 3])
+        for status in ("ABD", "AWD", "WO"):                                         # 其他已确认无效也仍单列
+            with self.subTest(status=status):
+                rows, inputs = ca._load_run(self.store, "r0")
+                sources, _err = ca._sources_from_inputs(self.store, inputs)
+                with mock.patch.object(sources, "result_records",
+                                       side_effect=lambda fid, s=status: [{"id": fid, "status": s},
+                                                                          {"id": fid, "status": "PST"}]):
+                    adjusted = ca.recheck_void(rows, sources)
+                self.assertEqual(next(r for r in adjusted if r["fixture_id"] == 10)["result_status"], "void")
+        stored = (self.store / "results" / "10.json").read_bytes()
+        self._later_ft()
+        self.assertIn("score_conflict", self._reveal("r0"))
+        self.assertFalse((self.store / "evaluations").exists())
+        self.assertEqual((self.store / "results" / "10.json").read_bytes(), stored)  # CANC 记录不变
+
+    def test_revealed_cohort_kept_when_cancel_turns_ft(self):
+        cache, _lock = self._seed_postponed(old="CANC")
+        self.assertIn("已揭晓", self._reveal("r0"))
+        folder = self.store / "evaluations" / "direction01"
+        before = tree_hash(folder)
+        self.assertIsNone(confidence.load_result(self.store, 10))
+        self._update_sources(cache, [{"id": 10, "status": "FT", "home": 1, "away": 0}], save=True)
+        out = self._reveal("r0")
+        self.assertIn("保留原结论", out)
+        self.assertEqual(tree_hash(folder), before)                                   # 不生成错误修订
+
+    def test_b_postponed_fixture_recovers_same_day(self):
+        self._seed_b()
+        put_live(self.store, 10, PRED, priced_payload(10))
+        cache = self._cache("scores_cache", [{"id": 10, "status": "PST"}])
+        groups = self._inventory_with(cache)
+        group = next(g for g in groups if g["track"] == "B" and g["fields"]["market"] == "h2h")
+        self._lock(group, track="B", primary_metric=ca.METRIC["B"], target_n=2, min_days=1, min_per_group=1)
+        self._update_sources(cache, [{"id": 10, "status": "FT", "home": 0, "away": 0}], save=True)
+        cohorts = []
+        for name in ("r0", "r1"):
+            out, folder = self._isolated_reveal(name)
+            self.assertIn("已揭晓", out)
+            cohorts.append(json.loads((folder / "cohort.json").read_text(encoding="utf-8")))
+        self.assertEqual([c["fixture_ids"] for c in cohorts], [[1, 2, 10], [1, 2, 10]])
+        self.assertEqual([c["date_range"] for c in cohorts], [["2026-02-10", "2026-02-10"]] * 2)
+
+    def test_postponed_after_cutoff_does_not_block(self):
+        cache, _lock = self._seed_postponed(kickoff="2026-02-15T11:00:00Z")
+        self._update_sources(cache, [{"id": 10, "status": "NS"}])
+        for name in ("r0", "r1"):
+            out, folder = self._isolated_reveal(name)
+            self.assertIn("已揭晓", out)
+            cohort = json.loads((folder / "cohort.json").read_text(encoding="utf-8"))
+            self.assertEqual((cohort["fixture_ids"], cohort["date_range"][1]), ([1, 2, 3], "2026-02-11"))
+
+    # ─── Q12 · 选窗前复核两个方向的状态变化 ─────────────────────────────────────────────
+    def _seed_ns(self) -> tuple[Path, dict]:
+        """在 _seed 之外加比赛 10，初始缓存为未开赛 NS；做 r0 并锁定主组。"""
+        self._seed()
+        save_live(self.store, 10, "2026-02-09T11:00:00Z", "2026-02-09T09:30:00Z", 65)
+        cache = self._cache("scores_cache", [{"id": 10, "status": "NS"}])
+        lock = self._lock(self._main_group(self._inventory_with(cache)))
+        self.assertEqual(self._status("r0", 10), "not_final")
+        return cache, lock
+
+    def test_not_started_then_cancelled_old_and_new_a_match(self):
+        api = guard_api(self)
+        cache, _lock = self._seed_ns()
+        self._update_sources(cache, [{"id": 10, "status": "CANC"}], save=True)
+        self.assertEqual(self._status("r1", 10), "void")
+        before = tree_hash(self.store)
+        pairs = []
+        for name in ("r0", "r1"):
+            out, folder = self._isolated_reveal(name)
+            self.assertIn("已揭晓", out)
+            cohort = json.loads((folder / "cohort.json").read_text(encoding="utf-8"))
+            self.assertEqual((cohort["fixture_ids"], cohort["date_range"], cohort["void"]),
+                             ([1, 2, 3], ["2026-02-10", "2026-02-11"], 1))
+            pairs.append(({k: v for k, v in cohort.items() if k != "run"},
+                          json.loads((folder / "evaluation.json").read_text(encoding="utf-8"))))
+        self.assertEqual(pairs[0], pairs[1])
+        self.assertEqual(tree_hash(self.store), before)
+        self.assertEqual(self._status("r0", 10), "not_final")                          # 旧盘点原样保留
+        api.assert_not_called()
+
+    def test_missing_then_cancelled_b_old_and_new_match(self):
+        api = guard_api(self)
+        self._seed_b()
+        put_live(self.store, 10, PRED, priced_payload(10))
+        cache = self._cache("scores_cache", [])
+        groups = self._inventory_with(cache)
+        group = next(g for g in groups if g["track"] == "B" and g["fields"]["market"] == "h2h")
+        self._lock(group, track="B", primary_metric=ca.METRIC["B"], target_n=2, min_days=1, min_per_group=1)
+        self.assertEqual(self._status("r0", 10), "no_source")
+        api.return_value = api_response(10, "CANC")
+        self.assertEqual(run("scores", "--store", self.store, "--run", "r0", "--fetch", "--limit", "1")[0], 0)
+        api.assert_called_once_with(10)
+        self._update_sources(cache, [])
+        for name in ("r0", "r1"):
+            out, folder = self._isolated_reveal(name)
+            self.assertIn("已揭晓", out)
+            cohort = json.loads((folder / "cohort.json").read_text(encoding="utf-8"))
+            self.assertEqual((cohort["fixture_ids"], cohort["void"]), ([1, 2], 1))
+        api.assert_called_once_with(10)                                                # 评估期间没有额外请求
+
+    def test_recheck_queries_once_keeps_conflict_and_does_not_mutate(self):
+        cache, _lock = self._seed_ns()
+        self._update_sources(cache, [{"id": 10, "status": "CANC"}], save=True)
+        rows, inputs = ca._load_run(self.store, "r0")
+        base = next(r for r in rows if r["fixture_id"] == 10)
+        cases = [dict(base, result_status=st) for st in
+                 ("not_final", "no_score", "extra_time_without_fulltime", "no_source", "score_conflict")]
+        cases.append(dict(base, fixture_id=None, result_status="no_fixture_id"))
+        original = json.loads(json.dumps(cases))
+        sources, err = ca._sources_from_inputs(self.store, inputs)
+        self.assertFalse(err)
+        with mock.patch.object(sources, "result_records", wraps=sources.result_records) as observed:
+            result = ca.recheck_void(cases, sources)
+        observed.assert_called_once_with(10)                                           # 同场只复核一次
+        self.assertEqual(cases, original)
+        self.assertEqual([r["result_status"] for r in result], ["void"] * 4 + ["score_conflict", "no_fixture_id"])
+        self.assertIs(result[4], cases[4])                                             # 旧冲突与无 ID 行原样
+        self.assertIs(result[5], cases[5])
+        for old, new in zip(original, result, strict=True):
+            self.assertEqual(old, dict(new, result_status=old["result_status"]))
+
+    def test_saved_cancel_and_final_conflict_blocks_both_inventories(self):
+        api = guard_api(self)
+        cache, _lock = self._seed_ns()
+        confidence.save_result(self.store, {"id": 10, "status": "CANC", "source": "api"})
+        self._update_sources(cache, [{"id": 10, "status": "FT", "home": 1, "away": 0}])
+        for name in ("r0", "r1"):
+            out, folder = self._isolated_reveal(name)
+            self.assertIn("score_conflict", out)
+            self.assertFalse(folder.exists())
+        self.assertEqual(confidence.load_result(self.store, 10)["status"], "CANC")
+        api.assert_not_called()
+
+    def test_not_started_then_postponed_still_waits(self):
+        api = guard_api(self)
+        cache, lock = self._seed_ns()
+        self._update_sources(cache, [{"id": 10, "status": "PST"}])
+        for name in ("r0", "r1"):
+            out, folder = self._isolated_reveal(name)
+            self.assertIn("缺核对", out)
+            self.assertFalse(folder.exists())
+            self.assertEqual([r["fixture_id"] for r in self._fresh_window(name, lock)], [10, 1, 2])  # 不取后续场次凑数
+        api.assert_not_called()
+
+    def test_revealed_cohort_kept_when_cancel_conflict_appears(self):
+        api = guard_api(self)
+        cache, _lock = self._seed_ns()
+        self._update_sources(cache, [{"id": 10, "status": "FT", "home": 1, "away": 0}], save=True)
+        self.assertIn("已揭晓", self._reveal("r0"))
+        folder = self.store / "evaluations" / "direction01"
+        before = tree_hash(folder)
+        self._cache("scores_cache", [{"id": 10, "status": "CANC"}])
+        self.assertIn("score_conflict", self._reveal("r0"))
+        self.assertEqual(tree_hash(folder), before)                                    # 无错误修订
+        api.assert_not_called()
 
 
 if __name__ == "__main__":

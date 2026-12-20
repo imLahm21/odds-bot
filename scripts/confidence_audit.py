@@ -37,7 +37,6 @@ _RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _SNAPSHOT_REF_RE = re.compile(
     r"(?m)^[ \t]*<!--[ \t]*fundamental_snapshot[ \t]+(\{.*?\})[ \t]*-->[ \t]*$")
-_FINAL_LINE_RE = re.compile(r"(?m)^[ \t]*<!--[ \t]*decision_final[ \t]+(\{.*\})[ \t]*-->")
 _LEGACY_CONF_RE = re.compile(r"(?m)^\s*[-*]?\s*置信度\s*[：:]\s*\d{1,3}")
 FINAL_FIELDS = ("selected_id", "tier", "pass", "play", "odds", "stake", "source", "signal",
                 "quality", "edge")
@@ -92,16 +91,7 @@ def classify_path(parts: tuple[str, ...]) -> tuple[str | None, str]:
 
 def final_status(text: str) -> tuple[str, dict | None]:
     """只看最后一条 decision_final：ok / missing / corrupt。末条损坏不回退到更早的定稿。"""
-    matches = list(_FINAL_LINE_RE.finditer(text or ""))
-    if not matches:
-        return "missing", None
-    try:
-        data = json.loads(matches[-1].group(1))
-    except json.JSONDecodeError:
-        return "corrupt", None
-    if not isinstance(data, dict) or data.get("schema") != "decision_final/1":
-        return "corrupt", None
-    return "ok", data
+    return bt.decision_final_status(text)
 
 
 def legacy_context(parts: tuple[str, ...], kind: str) -> dict:
@@ -287,27 +277,46 @@ def norm_api(entry: dict | None, fid: int) -> dict | None:
 
 
 def settle_status(recs: list[dict]) -> tuple[tuple[int, int] | None, str, dict | None]:
-    """多来源 → (常规时间比分, 原因, 采用的记录)。多个已结算来源不一致为 score_conflict，不按优先级覆盖。"""
+    """多来源 → (常规时间比分, 原因, 采用的记录)，所有比分都经这里统一裁决。
+    多个已结算来源不一致为 score_conflict，不按优先级覆盖，也不再请求第三个来源投票。
+    已确认取消（CANC）返回 (None, "void", 取消记录) 供一次性固化；取消与有效比分同时出现也记冲突。
+    延期（PST）等其他无效状态仍是 void，但不返回记录，不会被固化成取消。"""
     from scripts.backtest_hypotheses import regular_score
     if not recs:
         return None, "no_source", None
     settled: dict[tuple[int, int], dict] = {}
     reasons = []
+    cancelled = None
     for rec in recs:
         score, reason = regular_score(rec)
         if score is None:
             reasons.append(reason)
+            if reason == "void" and rec.get("status") == "CANC" and cancelled is None:
+                cancelled = rec
         else:
             settled.setdefault(score, rec)
-    if len(settled) > 1:
+    if len(settled) > 1 or (settled and cancelled is not None):
         return None, "score_conflict", None
     if settled:
         score, rec = next(iter(settled.items()))
         return score, "ok", rec
+    if cancelled is not None:
+        return None, "void", cancelled
     for reason in ("void", "extra_time_without_fulltime", "not_final", "no_score"):
         if reason in reasons:
             return None, reason, None
     return None, reasons[0], None
+
+
+def _research_result(recs: list[dict]):
+    """补分和选窗共用。只有延期依据时继续等待，确认无效仍单列。"""
+    from scripts.backtest_hypotheses import VOID_STATUSES
+
+    result = settle_status(recs)
+    if result[1] != "void":
+        return result
+    codes = {r.get("status") for r in recs if r.get("status") in VOID_STATUSES}
+    return (None, "not_final", None) if codes == {"PST"} else result
 
 
 class Sources:
@@ -478,6 +487,7 @@ def align_a(a: dict, pricing: dict | None) -> dict:
         "v2_main_changed": not any(r is row for r in rows[:2]),
         "odds_ref": row.get("odds_ref"), "book": row.get("book"), "p_market": row.get("p_market"),
         "s_base": s_base, "s_fund": s_fund, "s_final": s_final, "base_source": row.get("base_source"),
+        "eligible": row.get("eligible"),
         "pool_status": row.get("pool_status"), "weight_effective": pinput.get("weight_effective"),
         "m": m, "support": support})
     if row.get("s_base") is not None and s_base is None:
@@ -668,6 +678,7 @@ def derive(record_id: str, env: dict, sources: Sources, db: Path | None) -> tupl
         a = {"id": lean["id"], "play": lean["play"], "odds_a": lean["odds"],
              "odds_table": (table_row or {}).get("odds"),
              "p_market_display": (table_row or {}).get("p_market"),
+             "table_excluded": (table_row or {}).get("excluded"),     # 身份核对与能否入主检验分开记
              "conf": lean["conf"], "cls": bt.classify_play(lean["play"], home, away),
              "status": a_status, "reasons": reasons}
         for reason in reasons:
@@ -715,10 +726,20 @@ def derive(record_id: str, env: dict, sources: Sources, db: Path | None) -> tupl
     return row, gaps
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _instant(stamp) -> datetime:
+    """排序用的实际 UTC 时刻；无法解析的排在最前（调用处另用 is None 标记把未知排到最后）。
+    不按字符串比较：10:00:00Z 与 10:00:00.000001Z 的字典序和实际先后相反。"""
+    return _utc(stamp) or _EPOCH
+
+
 def _rank(row: dict) -> tuple:
-    """同组择一：在线优先、管理员优先、赛前完成时间升序（未知排最后）、record_id 升序。"""
+    """同组择一：在线优先、管理员优先、赛前完成时刻升序（未知排最后）、record_id 升序。"""
+    predicted = _utc(row.get("predicted_utc"))
     return (row["origin"] != "live", row["audience"] != "admin",
-            row["predicted_utc"] is None, row["predicted_utc"] or "", row["record_id"])
+            predicted is None, predicted or _EPOCH, row["record_id"])
 
 
 def select_primary(rows: list[dict]) -> None:
@@ -888,7 +909,8 @@ def cmd_inventory(args) -> int:
             continue
         _score, reason, _rec = settle_status(sources.result_records(row["fixture_id"]))
         row["result_status"] = reason
-    rows.sort(key=lambda r: (r["kickoff_utc"] or "~", r["fixture_id"] or 0, r["record_id"]))
+    rows.sort(key=lambda r: (_utc(r["kickoff_utc"]) is None, _instant(r["kickoff_utc"]),
+                             r["fixture_id"] or 0, r["record_id"]))
     inputs = {"db": str(db.resolve()) if db else None,
               "fixtures_cache": str(fixtures_cache.resolve()) if fixtures_cache else None,
               "scores_cache": str(scores_cache.resolve()) if scores_cache else None,
@@ -916,6 +938,23 @@ def cmd_inventory(args) -> int:
 
 
 # ─── scores ──────────────────────────────────────────────────────────────────
+def _cancelled(rec: dict) -> dict:
+    """已确认取消：沿用 confidence_result/1，四个比分字段一律为 null，保留 id、status、source。"""
+    return {"id": rec["id"], "status": "CANC", "home": None, "away": None, "ft_home": None,
+            "ft_away": None, "source": rec.get("source")}
+
+
+def _sources_from_inputs(store: Path, inputs: dict) -> tuple["Sources | None", str]:
+    """按某次盘点记下的只读缓存构造来源；缓存后来不可读时提示重做盘点，不当作已核实。"""
+    paths = []
+    for key in ("fixtures_cache", "scores_cache"):
+        value = inputs.get(key)
+        if value and not Path(value).is_dir():
+            return None, f"盘点时指定的 {key} 已不可读：{value}；请用新的 --run 重做 inventory"
+        paths.append(Path(value) if value else None)
+    return Sources(store, None, *paths), ""
+
+
 def _load_run(store: Path, run: str) -> tuple[list[dict], dict] | None:
     run_dir = store / "runs" / run
     if not _check_run_name(run) or not (run_dir / "samples.jsonl").is_file() \
@@ -936,9 +975,9 @@ def cmd_scores(args) -> int:
     if loaded is None:
         return _fail(f"找不到盘点 runs/{args.run}（先运行 inventory）")
     rows, inputs = loaded
-    sources = Sources(store, None,
-                      Path(inputs["fixtures_cache"]) if inputs.get("fixtures_cache") else None,
-                      Path(inputs["scores_cache"]) if inputs.get("scores_cache") else None)
+    sources, err = _sources_from_inputs(store, inputs)
+    if sources is None:
+        return _fail(err)
     now = datetime.now(timezone.utc)
     skipped: Counter = Counter()
     targets: dict[int, datetime] = {}
@@ -958,13 +997,21 @@ def cmd_scores(args) -> int:
     c: Counter = Counter()
     missing: dict[int, str] = {}
     for fid in order:
-        if confidence.load_result(store, fid):
-            c["already"] += 1
-            continue
-        _score, reason, rec = settle_status(sources.result_records(fid))
+        # 先多来源统一裁决，再决定已有 / 复制 / 待核对 / 待请求；已有本地结果也要与旧缓存核对
+        stored = confidence.load_result(store, fid)
+        _score, reason, rec = _research_result(sources.result_records(fid))
         if reason == "ok":
-            confidence.save_result(store, rec)
-            c["copied"] += 1
+            if stored:
+                c["already"] += 1
+            else:
+                confidence.save_result(store, rec)
+                c["copied"] += 1
+        elif reason == "void" and rec is not None:
+            if stored:
+                c["cancelled_known"] += 1
+            else:
+                confidence.save_result(store, _cancelled(rec))
+                c["cancelled"] += 1
         else:
             missing[fid] = reason
     requests = 0
@@ -984,22 +1031,29 @@ def cmd_scores(args) -> int:
             if rec is None:
                 missing[fid] = "id_mismatch"
                 continue
-            _score, reason, used = settle_status(sources.result_records(fid) + [rec])
+            _score, reason, used = _research_result(sources.result_records(fid) + [rec])
             if reason == "ok":
                 confidence.save_result(store, used)
                 c["fetched"] += 1
+                del missing[fid]
+            elif reason == "void" and used is not None:
+                confidence.save_result(store, _cancelled(used))
+                c["cancelled"] += 1
                 del missing[fid]
             else:
                 missing[fid] = reason
     reasons = Counter(missing.values())
     print(f"已开球待核对 {len(order)} 场：已有结果 {c['already']}，本次新增 {c['copied'] + c['fetched']}"
           f"（旧缓存 {c['copied']}，接口 {c['fetched']}），仍缺 {len(missing)}")
+    if c["cancelled"] + c["cancelled_known"]:
+        print(f"已确认取消 {c['cancelled'] + c['cancelled_known']} 场（已存 {c['cancelled_known']}，"
+              f"本次新增 {c['cancelled']}），单列，不计有效比分")
     if reasons:
         print("仍缺原因：" + "；".join(f"{k} {v}" for k, v in sorted(reasons.items())))
     if skipped:
         print("未纳入：" + "；".join(f"{k} {v}" for k, v in sorted(skipped.items())))
     print(f"本次接口请求 {requests} 次" + ("" if args.fetch else "（离线模式，未联网）"))
-    if c["copied"] + c["fetched"]:
+    if c["copied"] + c["fetched"] + c["cancelled"]:
         print("补完后请用新的 --run 名称重新运行 inventory")
     return 0
 
@@ -1046,11 +1100,11 @@ def build_groups(rows: list[dict], gaps: list[dict]) -> list[dict]:
             fields = {k: first[k] for k in (A_GROUP_FIELDS if track == "A" else B_SCOPE_FIELDS)}
             if track == "B":
                 fields["market"] = first["b_market"]
-            kicks = [r["kickoff_utc"] for r in items if r["kickoff_utc"]]
+            kicks = [r["kickoff_utc"] for r in items if _utc(r["kickoff_utc"])]
             entry = {"group_id": gid, "track": track, "fields": fields, "records": len(items),
                      "unique_fixtures": len({r["fixture_id"] for r in items if r["fixture_id"] is not None}),
                      "gaps": sum(gap_by_record[r["record_id"]] for r in items),
-                     "latest_kickoff_utc": max(kicks) if kicks else None,
+                     "latest_kickoff_utc": max(kicks, key=_instant) if kicks else None,
                      "weight_effective": dict(Counter(str(r["weight_effective"]) for r in items))}
             if track == "A":
                 entry["with_a"] = sum(bool(r["a"]) for r in items)
@@ -1129,35 +1183,72 @@ def _day(stamp: str | None) -> str | None:
 
 
 def _scope(row: dict, lock: dict) -> bool:
+    """首稿能否进入已锁组：全部组字段精确匹配（含定价版本、筛选政策、权重）。"""
     fields = lock["group"]["fields"]
     keys = A_GROUP_FIELDS if lock["track"] == "A" else B_SCOPE_FIELDS
     return all(row.get(k) == fields.get(k) for k in keys)
 
 
+_STUDY_FIELDS = tuple(k for k in COMMON_GROUP_FIELDS if k != "pricing_version")
+_PRICING_FIELDS = {"A": ("pricing_version",), "B": ("pricing_version", "policy", "weight")}
+_UNRECORDED = (None, "not_recorded")
+
+
+def _contends(row: dict, lock: dict) -> bool:
+    """哪些报告可以竞争同场首稿：场景、模型、输入与规则指纹、决策模式一致，A 另要评分版本、B 另要分级版本一致。
+    定价字段已知且属于别的版本 / 政策 / 权重的不混入；定价缺失（not_recorded 或 null）可以占首稿位置，
+    但之后过不了 _scope，不能借用下一份报告的定价。权重 0 是已知值。"""
+    fields = lock["group"]["fields"]
+    keys = _STUDY_FIELDS + (("lean_version",) if lock["track"] == "A" else ("b_version",))
+    if any(row.get(k) != fields.get(k) for k in keys):
+        return False
+    return all(row.get(k) in _UNRECORDED or row.get(k) == fields.get(k)
+               for k in _PRICING_FIELDS[lock["track"]])
+
+
+def _scope_reason(row: dict, lock: dict) -> str:
+    if any(row.get(k) in _UNRECORDED for k in _PRICING_FIELDS[lock["track"]]):
+        return "pricing_not_recorded"
+    return "group_mismatch"
+
+
 def _eligible(row: dict, lock: dict) -> str:
-    """赛前就能确定的入组条件；返回空串为入组，否则为原因。不看赛果。"""
+    """赛前就能确定的入组条件；返回空串为入组，否则为原因。不看赛果。
+    A 只要求身份核对、同盘口对齐、原表与 V2 都未排除且定价不冲突、有市场基线；不看 edge、PASS 或分数。"""
     if lock["track"] == "A":
         a = row.get("a")
         if not a:
             return "no_a"
         if a["status"] != "verified":
             return "main_line_unverified"
-        if a["v2"]["status"] != "matched":
-            return f"a_{a['v2']['status']}"
-        return "" if a["v2"].get("m") is not None else "no_s_base"
+        v2 = a["v2"]
+        if v2["status"] != "matched":
+            return f"a_{v2['status']}"
+        if "table_excluded" not in a or "eligible" not in v2:
+            return "a_eligibility_unknown"            # 旧派生清单缺资格字段：从原稿重跑 inventory
+        if a["table_excluded"]:
+            return "a_table_excluded"
+        if v2["eligible"] is False:
+            return "a_v2_excluded"
+        if v2.get("pool_status") == "conflict":
+            return "a_pricing_conflict"
+        if v2["eligible"] is not True:
+            return "a_eligibility_unknown"
+        return "" if v2.get("m") is not None else "no_s_base"
     b = row["b"]
     if b["status"] not in ("robust", "sensitive"):
         return f"b_{b['status']}"
     return "" if row.get("b_market") == lock["group"]["fields"].get("market") else "other_market"
 
 
-def _first_per_fixture(rows: list[dict], lock: dict, excluded: Counter, until: str | None = None) -> dict:
-    """锁定之后完成、开球更晚、已确认赛前的在线报告，每场取首次完成的一份（同秒按微秒与 record_id）。
-    先选记录，再看 A、PASS、定价与比分；不因首份不合格改用第二次。"""
+def _first_per_fixture(rows: list[dict], lock: dict, excluded: Counter,
+                       before: datetime | None = None) -> dict:
+    """锁定之后完成、开球更晚、已确认赛前的在线报告，每场取实际时刻最早完成的一份（同刻按 record_id）。
+    先选记录，再看组资格、A、PASS、定价与比分；不因首份不合格改用第二次。"""
     created = _utc(lock["created_utc"])
-    first: dict[int, dict] = {}
+    first: dict[int, tuple] = {}
     for row in rows:
-        if not _scope(row, lock):
+        if not _contends(row, lock):
             continue
         predicted, kickoff = _utc(row.get("predicted_utc")), _utc(row.get("kickoff_utc"))
         if row.get("origin") != "live" or predicted is None or predicted <= created:
@@ -1166,7 +1257,7 @@ def _first_per_fixture(rows: list[dict], lock: dict, excluded: Counter, until: s
         if kickoff is None or kickoff <= created:
             excluded["kickoff_before_lock"] += 1
             continue
-        if until and row["kickoff_utc"] > until:
+        if before is not None and kickoff >= before:              # 排除式上界
             continue
         if row.get("time_status") != "verified_prematch":
             excluded[f"time_{row.get('time_status')}"] += 1
@@ -1174,21 +1265,25 @@ def _first_per_fixture(rows: list[dict], lock: dict, excluded: Counter, until: s
         if row.get("fixture_id") is None:
             excluded["no_fixture_id"] += 1
             continue
+        key = (predicted, row["record_id"])
         prev = first.get(row["fixture_id"])
         if prev is not None:
             excluded["later_rerun"] += 1
-        if prev is None or (row["predicted_utc"], row["record_id"]) < (prev["predicted_utc"], prev["record_id"]):
-            first[row["fixture_id"]] = row
-    return first
+        if prev is None or key < prev[0]:
+            first[row["fixture_id"]] = (key, row)
+    return {fid: row for fid, (_key, row) in first.items()}
 
 
 def study_window(rows: list[dict], lock: dict, now: datetime | None = None) -> dict:
-    """入组后按开球时间、fixture_id 排序，截在首次同时满足场数、比赛日数与分组门槛的那个完整 UTC 日末。
-    门槛只用赛前信息与赛程状态（已证实无效单列，不计入）。"""
+    """入组后按开球时刻、fixture_id 排序，截在首次同时满足场数、比赛日数与分组门槛的那个完整 UTC 日末。
+    门槛只用赛前信息与赛程状态：已证实取消单列不计入；比分冲突照样占住原窗口位置，由揭晓前的核对阻断。"""
     now = now or datetime.now(timezone.utc)
     excluded: Counter = Counter()
     entrants, void = [], []
     for row in _first_per_fixture(rows, lock, excluded).values():
+        if not _scope(row, lock):
+            excluded[_scope_reason(row, lock)] += 1
+            continue
         reason = _eligible(row, lock)
         if reason:
             excluded[reason] += 1
@@ -1196,7 +1291,7 @@ def study_window(rows: list[dict], lock: dict, now: datetime | None = None) -> d
             void.append(row)
         else:
             entrants.append(row)
-    entrants.sort(key=lambda r: (r["kickoff_utc"], r["fixture_id"]))
+    entrants.sort(key=lambda r: (_utc(r["kickoff_utc"]), r["fixture_id"]))
     track, need = lock["track"], lock["min_per_group"]
     cutoff_day = None
     for i, row in enumerate(entrants):
@@ -1222,17 +1317,41 @@ def study_window(rows: list[dict], lock: dict, now: datetime | None = None) -> d
     return {"window": window, "progress": progress, "complete": complete}
 
 
-def _scores_for(store: Path, window: list[dict]) -> tuple[dict[int, tuple[int, int]], list[int]]:
-    """只读 results/ 里核对过的常规时间比分；缺任何一场都算未判定。"""
+def recheck_void(rows: list[dict], sources: "Sources") -> list[dict]:
+    """选窗前复核两方向的状态变化，仅替换本次内存中的行。"""
+    current = {}
+    adjusted = []
+    for row in rows:
+        fid = row.get("fixture_id")
+        old = row.get("result_status")
+        if fid is None or old == "score_conflict":
+            adjusted.append(row)
+            continue
+        if fid not in current:
+            current[fid] = _research_result(sources.result_records(fid))[1]
+        reason = current[fid]
+        adjusted.append(row if old == reason else dict(row, result_status=reason))
+    return adjusted
+
+
+def _scores_for(store: Path, window: list[dict], sources: "Sources") -> tuple[dict[int, tuple[int, int]],
+                                                                             list[int], list[int]]:
+    """窗口内每场：盘点已标 score_conflict 或当前多来源复核仍冲突 → 冲突；
+    否则必须有 results/ 里核对过的常规时间比分，缓存本身不能直接用于揭晓。"""
     from scripts.backtest_hypotheses import regular_score
-    scores, pending = {}, []
+    scores, pending, conflicts = {}, [], []
     for row in window:
-        score, _reason = regular_score(confidence.load_result(store, row["fixture_id"]))
+        fid = row["fixture_id"]
+        if row.get("result_status") == "score_conflict" or \
+                settle_status(sources.result_records(fid))[1] == "score_conflict":
+            conflicts.append(fid)
+            continue
+        score, _reason = regular_score(confidence.load_result(store, fid))
         if score is None:
-            pending.append(row["fixture_id"])
+            pending.append(fid)
         else:
-            scores[row["fixture_id"]] = score
-    return scores, pending
+            scores[fid] = score
+    return scores, pending, conflicts
 
 
 def slope(pairs: list[tuple[float, float]]) -> float | None:
@@ -1390,10 +1509,15 @@ def evaluate_b(window: list[dict], scores: dict, lock: dict) -> dict:
 
 
 def b_flow(rows: list[dict], lock: dict, window: list[dict]) -> dict:
-    """同一 B 范围、锁定后、每场首份的全部正式报告分母流向，逐项计数，不按玩法凑数。"""
-    last = max((r["kickoff_utc"] for r in window), default=None)
+    """同一 B 范围、锁定后、每场首份的全部正式报告分母流向，逐项计数，不按玩法凑数。
+    与主检验用同一个截止日：统计到截止 UTC 日次日零点（不含），覆盖截止日最后一场入组之后的正式报告。
+    空窗口返回空字典，不当作不限日期。"""
+    if not window:
+        return {}
+    last = max(_utc(r["kickoff_utc"]) for r in window).astimezone(timezone.utc)
+    end_exclusive = last.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
     flow: Counter = Counter()
-    for row in _first_per_fixture(rows, lock, Counter(), until=last).values():
+    for row in _first_per_fixture(rows, lock, Counter(), before=end_exclusive).values():
         b = row["b"]
         status = b["status"]
         if status == "insufficient":
@@ -1507,19 +1631,29 @@ def cmd_evaluate(args) -> int:
     loaded = _load_run(store, args.run)
     if loaded is None:
         return _fail(f"找不到盘点 runs/{args.run}（先运行 inventory）")
-    rows, _inputs = loaded
-    study = study_window(rows, lock)
+    rows, inputs = loaded
+    sources, err = _sources_from_inputs(store, inputs)
+    if sources is None:
+        return _fail(err)
+    eval_rows = recheck_void(rows, sources)
+    study = study_window(eval_rows, lock)
     prog = study["progress"]
     print(f"研究 {lock['study_id']}（{lock['track']}）进度：入组 {prog['entrants']}/{prog['target_n']} 场，"
           f"比赛日 {prog['days']}/{prog['min_days']}，分组计数 {prog['per_group']}（每组至少 {prog['min_per_group']}）")
     print(f"排除：{prog['excluded'] or '无'}；已证实无效 {prog['void']}；截断日 {prog['cutoff_day'] or '未到'}")
+    if prog["excluded"].get("a_eligibility_unknown"):
+        print("提示：清单缺少 A 的资格字段（旧版盘点），这些记录未当作合格；请从原稿用新的 --run 重做 inventory")
     if not any(_scope(r, lock) for r in rows):
         print("当前盘点没有该组的记录（版本或配置不一致的记录不会混入）")
     window = study["window"]
     if not study["complete"]:
         print("检验窗未完整：只报告进度，不显示结果")
         return 0
-    scores, pending = _scores_for(store, window)
+    scores, pending, conflicts = _scores_for(store, window, sources)
+    if conflicts:
+        print(f"窗口内 {len(conflicts)} 场比分冲突（score_conflict），截断日 {prog['cutoff_day']}：仍留在原窗口，"
+              "不跳过、不补下一场；核实来源后用新的 --run 重做 inventory。不显示结果")
+        return 0
     if pending:
         print(f"窗口内 {len(pending)} 场缺核对后的常规时间比分（先运行 scores）；存在未判定的早期缺口，不显示结果")
         return 0
@@ -1533,7 +1667,7 @@ def cmd_evaluate(args) -> int:
               "record_ids": [r["record_id"] for r in window], "fixture_ids": [r["fixture_id"] for r in window],
               "excluded": prog["excluded"], "void": prog["void"], "results_sha256": digest, "run": args.run}
     if lock["track"] == "B":
-        cohort["flow"] = b_flow(rows, lock, window)
+        cohort["flow"] = b_flow(eval_rows, lock, window)
     folder = store / "evaluations" / lock["study_id"]
     saved_path = folder / "cohort.json"
     revision = 1

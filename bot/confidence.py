@@ -258,12 +258,13 @@ def describe_selection(payload) -> dict:
         out["status"] = "pass"
         return _with_text(out)
     out["odds_selected"] = _num(formal.get("odds"))
-    if formal["tier"] == "explore":
+    tier = out["tier"]                      # 旧定稿可能没写 tier：缺失与显式 null 同样处理，不按金额推断
+    if tier == "explore":
         out["status"] = "explore"
         return _with_text(out)
-    if formal["tier"] != "value" or out["stake"] is None or out["stake"] <= 0:
-        why = ("zero_or_missing_stake" if formal["tier"] == "value" else
-               "tier_not_recorded" if formal["tier"] is None else "not_value")
+    if tier != "value" or out["stake"] is None or out["stake"] <= 0:
+        why = ("zero_or_missing_stake" if tier == "value" else
+               "tier_not_recorded" if tier is None else "not_value")
         out["status"], out["reasons"] = "not_rated", [why]
         return _with_text(out)
     pricing = formal.get("pricing_v2")

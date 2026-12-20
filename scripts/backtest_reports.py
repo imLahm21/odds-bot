@@ -224,19 +224,36 @@ def _layer(text: str, key: str) -> str | None:
 # 与 bot/typesafe_decisions.py 的 _DECISION_FINAL_RE 同口径；脚本保持不依赖 bot 包。
 _DECISION_FINAL_RE = re.compile(
     r"(?m)^[ \t]*<!--[ \t]*decision_final[ \t]+(\{.*\})[ \t]*-->")
+# 先找最后一个定稿标记所在的物理行，再只解析这一行：末条被截断（缺右花括号或 -->）时判损坏，
+# 不向前找更早的定稿。标记后须是空白、{、--> 或行尾，decision_final_extra 这类前缀不算。
+_FINAL_MARKER_RE = re.compile(r"(?m)^[ \t]*<!--[ \t]*decision_final(?=[ \t{]|-->|$|\r)[^\r\n]*")
+_FINAL_LINE_RE = re.compile(r"[ \t]*<!--[ \t]*decision_final[ \t]+(\{.*\})[ \t]*-->[ \t]*")
 _LEAN_ID_RE = re.compile(r"C\d{2,}")
 
 
-def decision_final(text: str) -> dict | None:
-    """报告里最后一条 decision_final 注释 → dict；没有或不合法返回 None。"""
-    matches = list(_DECISION_FINAL_RE.finditer(text or ""))
-    if not matches:
-        return None
+def decision_final_status(text: str) -> tuple[str, dict | None]:
+    """最后一条 decision_final：ok / missing / corrupt。只对解析用文本去掉文件起始 BOM；
+    末条不完整、JSON 错、非对象或 schema 不是 decision_final/1 都是 corrupt，不回退。"""
+    body = (text or "").lstrip("\ufeff")
+    markers = list(_FINAL_MARKER_RE.finditer(body))
+    if not markers:
+        return "missing", None
+    line = _FINAL_LINE_RE.fullmatch(markers[-1].group(0))
+    if line is None:
+        return "corrupt", None
     try:
-        data = json.loads(matches[-1].group(1))
+        data = json.loads(line.group(1))
     except json.JSONDecodeError:
-        return None
-    return data if isinstance(data, dict) and data.get("schema") == "decision_final/1" else None
+        return "corrupt", None
+    if not isinstance(data, dict) or data.get("schema") != "decision_final/1":
+        return "corrupt", None
+    return "ok", data
+
+
+def decision_final(text: str) -> dict | None:
+    """报告里最后一条 decision_final 注释 → dict；没有或末条不合法返回 None。"""
+    status, data = decision_final_status(text)
+    return data if status == "ok" else None
 
 
 def _lean_from_final(final: dict | None) -> dict | None:
