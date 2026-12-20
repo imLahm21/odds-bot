@@ -387,6 +387,24 @@ SHADOW_LEAN_MODE = os.getenv("SHADOW_LEAN_MODE", "on").strip().lower()   # on / 
 SHADOW_LEAN_CONF_MIN = 50        # 低于此值视为不合法（强制选边时把握不可能低于抛硬币）
 SHADOW_LEAN_CONF_MAX = 100
 
+# 置信度研究记录（docs/置信度评分与决策可靠性改造计划.md 4.1）：三个状态都没有修改决策的权限。
+#   off     —— 默认，不写任何研究文件；
+#   record  —— 每次正式定稿后把原稿与上下文存进 CONFIDENCE_STORE/records（TG 与归档逐字不变）；
+#   display —— 同 record，另在普通与全模型精算的 TG 消息末尾附一行「正式选项复核」（只用于显示）。
+# 不会自动修改 DECISION_V2_MODE；研究开关单独开启不触发新版定价。
+def _confidence_mode(raw: str | None) -> str:
+    """只在配置入口处理空格、大小写与非法值；非法值按启动检查提示并回到 off。"""
+    mode = (raw or "off").strip().lower()
+    if mode in {"off", "record", "display"}:
+        return mode
+    TYPESAFE_STARTUP_ISSUES.append("CONFIDENCE_MODE 无效，已设为 off")
+    _typesafe_log.warning("TypeSafe 启动检查：%s", "CONFIDENCE_MODE 无效，已设为 off")
+    return "off"
+
+
+CONFIDENCE_MODE = _confidence_mode(os.getenv("CONFIDENCE_MODE"))
+CONFIDENCE_STORE = "data/confidence"          # 已被 Git 忽略；清单是可重建的派生物
+
 # 探索注（无正 edge 时收集 BCG 执行样本，见 reference_staking_kelly 3.4）
 EXPLORE_MODE = os.getenv("EXPLORE_MODE", "on").strip().lower()   # on / off
 EXPLORE_MIN_EDGE = float(os.getenv("EXPLORE_MIN_EDGE", "-0.03"))  # 只在价格接近公平时探索

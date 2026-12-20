@@ -224,19 +224,36 @@ def _layer(text: str, key: str) -> str | None:
 # 与 bot/typesafe_decisions.py 的 _DECISION_FINAL_RE 同口径；脚本保持不依赖 bot 包。
 _DECISION_FINAL_RE = re.compile(
     r"(?m)^[ \t]*<!--[ \t]*decision_final[ \t]+(\{.*\})[ \t]*-->")
+# 先找最后一个定稿标记所在的物理行，再只解析这一行：末条被截断（缺右花括号或 -->）时判损坏，
+# 不向前找更早的定稿。标记后须是空白、{、--> 或行尾，decision_final_extra 这类前缀不算。
+_FINAL_MARKER_RE = re.compile(r"(?m)^[ \t]*<!--[ \t]*decision_final(?=[ \t{]|-->|$|\r)[^\r\n]*")
+_FINAL_LINE_RE = re.compile(r"[ \t]*<!--[ \t]*decision_final[ \t]+(\{.*\})[ \t]*-->[ \t]*")
 _LEAN_ID_RE = re.compile(r"C\d{2,}")
 
 
-def decision_final(text: str) -> dict | None:
-    """报告里最后一条 decision_final 注释 → dict；没有或不合法返回 None。"""
-    matches = list(_DECISION_FINAL_RE.finditer(text or ""))
-    if not matches:
-        return None
+def decision_final_status(text: str) -> tuple[str, dict | None]:
+    """最后一条 decision_final：ok / missing / corrupt。只对解析用文本去掉文件起始 BOM；
+    末条不完整、JSON 错、非对象或 schema 不是 decision_final/1 都是 corrupt，不回退。"""
+    body = (text or "").lstrip("\ufeff")
+    markers = list(_FINAL_MARKER_RE.finditer(body))
+    if not markers:
+        return "missing", None
+    line = _FINAL_LINE_RE.fullmatch(markers[-1].group(0))
+    if line is None:
+        return "corrupt", None
     try:
-        data = json.loads(matches[-1].group(1))
+        data = json.loads(line.group(1))
     except json.JSONDecodeError:
-        return None
-    return data if isinstance(data, dict) and data.get("schema") == "decision_final/1" else None
+        return "corrupt", None
+    if not isinstance(data, dict) or data.get("schema") != "decision_final/1":
+        return "corrupt", None
+    return "ok", data
+
+
+def decision_final(text: str) -> dict | None:
+    """报告里最后一条 decision_final 注释 → dict；没有或末条不合法返回 None。"""
+    status, data = decision_final_status(text)
+    return data if status == "ok" else None
 
 
 def _lean_from_final(final: dict | None) -> dict | None:
@@ -251,6 +268,44 @@ def _lean_from_final(final: dict | None) -> dict | None:
             or isinstance(conf, bool) or not isinstance(conf, int) or not 50 <= conf <= 100):
         return None
     return {"id": cid, "play": play.strip(), "odds": float(odds), "conf": conf}
+
+
+# ─── 规则指纹与版本分组（docs/置信度评分与决策可靠性改造计划.md 2.1）──────────────
+# 只取 rules_manifest 注释里的 JSON 对象（不把中文前缀送进 json.loads），只用 CLAUDE.md 与资金规则两项 sha；
+# 不按整份 manifest 摘要拆组（联赛材料不同也会改变总摘要）。未知指纹单列，不并入已知组。
+_RULES_MANIFEST_RE = re.compile(r"(?m)^[ \t]*<!--[ \t]*rules_manifest[^{\n]*(\{.*\})[ \t]*-->")
+STAKING_RULES_SHA = "131dffa9"
+INPUT_VERSIONS = {("4f1d6b68", STAKING_RULES_SHA): "fund/1",      # 影子倾向上线后的旧输入组
+                  ("d60964b5", STAKING_RULES_SHA): "fund/2"}      # F09 基本面改版组
+LEAN_V1_RULES = frozenset({"4f1d6b68", "d60964b5"})                # 评分锚点未改的两版 CLAUDE.md
+UNKNOWN = "unknown"
+
+
+def rule_fingerprints(text: str) -> dict:
+    """最后一条 rules_manifest 里 CLAUDE.md 与 reference_staking_kelly.md 的 sha；缺失为 None。"""
+    out = {"rules_sha": None, "staking_sha": None}
+    matches = list(_RULES_MANIFEST_RE.finditer(text or ""))
+    if not matches:
+        return out
+    try:
+        data = json.loads(matches[-1].group(1))
+    except json.JSONDecodeError:
+        return out
+    for item in (data.get("files") or []) if isinstance(data, dict) else []:
+        if not isinstance(item, dict) or not isinstance(item.get("sha"), str):
+            continue
+        name = str(item.get("file") or "").replace("\\", "/").rsplit("/", 1)[-1]
+        if name == "CLAUDE.md":
+            out["rules_sha"] = item["sha"]
+        elif name == "reference_staking_kelly.md":
+            out["staking_sha"] = item["sha"]
+    return out
+
+
+def rule_versions(rules_sha: str | None, staking_sha: str | None) -> tuple[str, str]:
+    """(input_version, lean_version)：只认已核对的指纹，其余一律 unknown。"""
+    return (INPUT_VERSIONS.get((rules_sha, staking_sha), UNKNOWN),
+            "lean/1" if rules_sha in LEAN_V1_RULES and staking_sha == STAKING_RULES_SHA else UNKNOWN)
 
 
 def _lean_line_kind(plain7: str) -> str | None:
@@ -315,6 +370,9 @@ def extract_one(path: str, text: str) -> dict | None:
     row["writer_model"] = str((final or {}).get("writer_model") or "")
     row["lean_cls"] = classify_play(lean["play"], home, away) if lean else None
     row["lean_line"] = _lean_line_kind(plain7)
+    # 评分版本与输入指纹（分组用，不按当前默认模型或日期推断）
+    row.update(rule_fingerprints(text))
+    row["input_version"], row["lean_version"] = rule_versions(row["rules_sha"], row["staking_sha"])
     if row["rule"] is None and row["hypotheses"]:
         m = next((h["code"] for h in row["hypotheses"] if h["code"].startswith("H-M")), None)
         row["rule"] = int(m[3:]) if m and m[3:].isdigit() else None
@@ -434,16 +492,19 @@ def classify_play(play: str, home: str, away: str) -> dict | None:
     return {"market": "ah", "side": side, "line": line}
 
 
-def parse_section8(s8: str, home: str, away: str) -> dict | None:
-    if not s8.strip():
-        return None
-    lines = s8.splitlines()
-    header, cols = None, {}
-    rows = []
-    for i, line in enumerate(lines):
+_ID_COLUMNS = ("id", "候选id", "candidateid", "候选编号")
+
+
+def section8_tables(s8: str, home: str, away: str) -> list[list[dict]]:
+    """第 8 节里每张候选表的行（表内原顺序）。有 ID 列时保留原始候选 ID，旧表无 ID 留空，
+    不按过滤后的下标推断。parse_section8 只取第一张。"""
+    tables: list[list[dict]] = []
+    header, cols, rows = None, {}, []
+    for i, line in enumerate(s8.splitlines()):
         if not line.strip().startswith("|"):
             if header is not None and rows:
-                break
+                tables.append(rows)
+                header, cols, rows = None, {}, []
             continue
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
         if header is None:
@@ -461,6 +522,8 @@ def parse_section8(s8: str, home: str, away: str) -> dict | None:
                     cols.setdefault("p_final", j)
                 elif "资格" in k:
                     cols.setdefault("elig", j)
+                elif k in _ID_COLUMNS:
+                    cols.setdefault("id", j)
             if "play" in cols and "odds" in cols:
                 header = i
             else:
@@ -486,11 +549,24 @@ def parse_section8(s8: str, home: str, away: str) -> dict | None:
             v = _first_num(cells[cols[key]])
             return v / 100 if v is not None and "%" in cells[cols[key]] and 0 <= v <= 100 else None
 
+        shown = re.search(_NUM, _plain(odds_cell)).group(0)
         rows.append({"play": _plain(play), "odds": odds, "edge": edge,
                      "p_market": prob("p_market"), "p_final": prob("p_final"),
-                     "excluded": excluded, "cls": classify_play(play, home, away)})
-    if not rows:
+                     "excluded": excluded, "cls": classify_play(play, home, away),
+                     "candidate_id": _plain(cells[cols["id"]]).strip().upper() if "id" in cols else "",
+                     "odds_dp": len(shown.split(".", 1)[1]) if "." in shown else 0})
+    if rows:
+        tables.append(rows)
+    return tables
+
+
+def parse_section8(s8: str, home: str, away: str) -> dict | None:
+    if not s8.strip():
         return None
+    tables = section8_tables(s8, home, away)
+    if not tables:
+        return None
+    rows = tables[0]
     plain = _plain(s8)
     sel = re.search(r"(?m)^\s*[-*]?\s*(?:最终)?选中项\s*[：:]\s*(.*)$", plain)
     sel_text = sel.group(1).strip() if sel else ""
@@ -1070,16 +1146,26 @@ def lean_bucket(conf: int) -> str:
     return "—"
 
 
+def lean_group(row: dict) -> tuple[str, str, str]:
+    """(出稿模型, 输入版本, 评分版本)。旧 features.json 缺版本字段时记 unknown（需重新 extract）。"""
+    return (row.get("writer_model") or "（未记录）", row.get("input_version") or UNKNOWN,
+            row.get("lean_version") or UNKNOWN)
+
+
+def _group_name(group: tuple[str, str, str]) -> str:
+    return "｜".join(group)
+
+
 def lean_samples(rows: list[dict], cache: Path) -> tuple[list[dict], dict]:
     """赛前报告 → 已结算的影子倾向样本（按开球日期排序）。
-    同一场同一模型出现多份（管理员 + 访客）只算一份，优先管理员报告。"""
+    同一场同一模型同一版本出现多份（管理员 + 访客）只算一份，优先管理员报告；
+    不同评分版本或输入版本在去重前就分开，不会被互相删掉。"""
     picked: dict[tuple, dict] = {}
     dup = 0
     for r in rows:
         if _lean_ah(r) is None:
             continue
-        key = (r["kickoff_date"], _norm_team(r["home"]), _norm_team(r["away"]),
-               r.get("writer_model") or "")
+        key = (r["kickoff_date"], _norm_team(r["home"]), _norm_team(r["away"]), *lean_group(r))
         prev = picked.get(key)
         if prev is None:
             picked[key] = r
@@ -1093,9 +1179,11 @@ def lean_samples(rows: list[dict], cache: Path) -> tuple[list[dict], dict]:
         if not res:
             unmatched += 1
             continue
+        model, input_version, lean_version = lean_group(r)
         samples.append({
             "date": r["kickoff_date"], "path": r["path"],
-            "model": r.get("writer_model") or "（未记录）",
+            "model": model, "input_version": input_version, "lean_version": lean_version,
+            "group": _group_name((model, input_version, lean_version)),
             "conf": r["lean"]["conf"], "odds": r["lean"]["odds"],
             "result": settle_cls(_lean_ah(r), res["gh"], res["ga"]),
         })
@@ -1180,38 +1268,82 @@ def _lean_group_table(groups: list[tuple[str, list[dict]]], head: str) -> list[s
     return out + [""]
 
 
-def build_lean_md(rows: list[dict], cache: Path, threshold: int = 0,
-                  since: str = "") -> list[str]:
-    """lean.md 正文。threshold=0（定线期）时只看置信度分布，全文不出现命中率与收益数字。"""
+def _known_group(group: tuple[str, str, str]) -> bool:
+    model, input_version, lean_version = group
+    return model not in ("", "（未记录）") and UNKNOWN not in (input_version, lean_version)
+
+
+def _calibration_line(name: str, items: list[dict]) -> str:
+    """一组的定线结果：只用本组按开球日期排序的前 60 场已结算样本，只看分数分布。"""
+    if len(items) < LEAN_CALIBRATION_N:
+        return (f"- {name}：定线期：还差 {LEAN_CALIBRATION_N - len(items)} 场"
+                f"（已结算 {len(items)} / {LEAN_CALIBRATION_N}）")
+    head = items[:LEAN_CALIBRATION_N]
+    confs = [s["conf"] for s in head]
+    if len(set(confs)) == 1:
+        return (f"- {name}：前 {LEAN_CALIBRATION_N} 场全部同分（{confs[0]}），分数不能区分场次，"
+                "不给检验线")
+    t = suggest_threshold(confs)
+    share = sum(c >= t for c in confs) / len(confs)
+    low = (f"；≥T 实际只占 {share:.0%}，与 {LEAN_TARGET_SHARE:.0%} 的目标相差较大"
+           if abs(share - LEAN_TARGET_SHARE) > 0.10 else "")
+    return (f"- {name}：建议检验线 T = {t}（前 {LEAN_CALIBRATION_N} 场中 ≥T 占 {share:.0%}{low}）；"
+            f"定线期最后一场开球日期 {head[-1]['date']}，检验期起算日期建议取其后一天")
+
+
+def build_lean_md(rows: list[dict], cache: Path, threshold: int = 0, since: str = "",
+                  writer_model: str = "", input_version: str = "",
+                  lean_version: str = "") -> list[str]:
+    """lean.md 正文。threshold=0（定线期）时只看置信度分布，全文不出现命中率与收益数字。
+    按（出稿模型, 输入版本, 评分版本）分组：每组只用本组样本定线，多组时不给混合检验线、
+    不调用混合裁决；threshold>0 必须给出 since。只剩一个已知版本组时才给「旧版历史复核」结论。"""
     from statistics import mean, median
-    leans = [r for r in rows if r.get("lean")]
-    samples, info = lean_samples(rows, cache)
+    wanted = (writer_model, input_version, lean_version)
+
+    def selected(r: dict) -> bool:
+        return all(not w or g == w for w, g in zip(wanted, lean_group(r)))
+
+    scoped = [r for r in rows if selected(r)]
+    leans = [r for r in scoped if r.get("lean")]
+    samples, info = lean_samples(scoped, cache)
+    stale = sum(1 for r in rows if r.get("lean") and "input_version" not in r)
     md = ["# 影子倾向置信度（H-CONF01 预登记检验）", "",
           "- 口径见 docs/置信度影子倾向计划.md 第 2.4 节与 reference_staking_kelly.md 7.4；"
           "数据只取报告第 8 节 decision_final 的 lean 键",
           f"- 模式：{'检验期（T = %d%s）' % (threshold, '，起算 ' + since if since else '') if threshold > 0 else '定线期（--threshold 0）'}",
-          "", "## 1. 样本概况", "",
-          f"- 赛前报告 {len(rows)} 份；含 decision_final {sum(bool(r.get('has_final')) for r in rows)} 份",
-          f"- 有影子倾向 {len(leans)} 份（玩法可解析 {sum(_lean_ah(r) is not None for r in rows)} 份）；"
-          f"配到完场比分 {len(samples)} 场；未配到比分 {info['unmatched']} 场；"
-          f"同场同模型重复报告去重 {info['dup']} 份",
-          f"- 写了影子倾向行但未入库：写「无」{sum(r.get('lean_line') == 'none' for r in rows)} 份；"
-          f"选了边却无 lean（不合法 / 非 active 定稿）"
-          f"{sum(r.get('lean_line') == 'pick' and not r.get('lean') for r in rows)} 份",
-          f"- 新格式报告（decision_final 含 writer_model）缺影子倾向行 "
-          f"{sum(bool(r.get('writer_model')) and r.get('lean_line') is None for r in rows)} 份", ""]
+          "- 分组：出稿模型｜输入版本｜评分版本；不同组分别定线、分别复核，不合并计数"]
+    if any(wanted):
+        md.append("- 筛选：" + "；".join(f"{k}={v}" for k, v in
+                                       zip(("writer_model", "input_version", "lean_version"), wanted) if v))
+    if stale:
+        md.append(f"- ⚠️ {stale} 份旧 features.json 记录缺版本字段，已记为 unknown；请先重新运行 extract")
+    md += ["", "## 1. 样本概况", "",
+           f"- 赛前报告 {len(rows)} 份；含 decision_final {sum(bool(r.get('has_final')) for r in rows)} 份",
+           f"- 有影子倾向 {len(leans)} 份（玩法可解析 {sum(_lean_ah(r) is not None for r in scoped)} 份）；"
+           f"配到完场比分 {len(samples)} 场；未配到比分 {info['unmatched']} 场；"
+           f"同场同组重复报告去重 {info['dup']} 份",
+           f"- 写了影子倾向行但未入库：写「无」{sum(r.get('lean_line') == 'none' for r in rows)} 份；"
+           f"选了边却无 lean（不合法 / 非 active 定稿）"
+           f"{sum(r.get('lean_line') == 'pick' and not r.get('lean') for r in rows)} 份",
+           f"- 新格式报告（decision_final 含 writer_model）缺影子倾向行 "
+           f"{sum(bool(r.get('writer_model')) and r.get('lean_line') is None for r in rows)} 份", ""]
+    if threshold > 0 and not since:
+        md += ["拒绝：检验期必须指定 --since（起算日期须事先确定，不能回溯挑日期）。", ""]
+        return md
     if not leans:
         md += ["暂无样本：现有报告的 decision_final 里都没有 lean 键"
                "（影子倾向上线前的旧报告，或 TYPESAFE_DECISION_MODE 不是 active）。", ""]
         return md
 
-    by_model: dict[str, list[int]] = defaultdict(list)
+    groups: dict[tuple[str, str, str], list[int]] = defaultdict(list)
     for r in leans:
-        by_model[r.get("writer_model") or "（未记录）"].append(r["lean"]["conf"])
-    md += ["## 2. 按模型", "", "| 模型 | 份数 | 置信度均值 | 中位数 |",
-           "|------|------|-----------|--------|"]
-    for model, confs in sorted(by_model.items(), key=lambda kv: -len(kv[1])):
-        md.append(f"| {model} | {len(confs)} | {mean(confs):.1f} | {median(confs):g} |")
+        groups[lean_group(r)].append(r["lean"]["conf"])
+    order = sorted(groups, key=lambda g: (-len(groups[g]), g))
+    md += ["## 2. 按版本分组", "", "| 出稿模型 | 输入版本 | 评分版本 | 份数 | 置信度均值 | 中位数 |",
+           "|------|------|------|------|-----------|--------|"]
+    for g in order:
+        confs = groups[g]
+        md.append(f"| {g[0]} | {g[1]} | {g[2]} | {len(confs)} | {mean(confs):.1f} | {median(confs):g} |")
     md += ["", "## 3. 置信度分布（全部有影子倾向的报告）", "", "| 置信度 | 份数 | 占比 |",
            "|--------|------|------|"]
     for _lo, _hi, name in LEAN_BUCKETS:
@@ -1221,47 +1353,47 @@ def build_lean_md(rows: list[dict], cache: Path, threshold: int = 0,
 
     if threshold <= 0:
         md += ["## 4. 建议检验线（定线期）", "",
-               f"- 定线期样本 = 按开球日期排序的前 {LEAN_CALIBRATION_N} 场已结算样本；只看置信度分布"]
-        groups = [("全部模型", samples)]
-        if len(by_model) > 1:
-            groups += [(m, [s for s in samples if s["model"] == m]) for m in sorted(by_model)]
-            md.append("- ⚠️ 模型不止一个：不同模型的打分尺度不同，需分别定线、分别检验")
-        for name, items in groups:
-            if len(items) < LEAN_CALIBRATION_N:
-                md.append(f"- {name}：定线期：还差 {LEAN_CALIBRATION_N - len(items)} 场"
-                          f"（已结算 {len(items)} / {LEAN_CALIBRATION_N}）")
+               f"- 定线期样本 = 每组按开球日期排序的前 {LEAN_CALIBRATION_N} 场已结算样本；只看置信度分布"]
+        if len(groups) > 1:
+            md.append(f"- 全部：{len(leans)} 份，分属 {len(groups)} 组；不同组打分尺度可能不同，"
+                      "只报份数与分布，不给混合检验线")
+        for g in order:
+            name = _group_name(g)
+            if not _known_group(g):
+                md.append(f"- {name}：缺出稿模型或版本未知，只作描述，不给检验线")
                 continue
-            head = items[:LEAN_CALIBRATION_N]
-            t = suggest_threshold([s["conf"] for s in head])
-            share = sum(s["conf"] >= t for s in head) / len(head)
-            md.append(f"- {name}：建议检验线 T = {t}（前 {LEAN_CALIBRATION_N} 场中 ≥T 占 {share:.0%}）；"
-                      f"定线期最后一场开球日期 {head[-1]['date']}，检验期起算日期建议取其后一天")
+            md.append(_calibration_line(name, [s for s in samples if s["group"] == name]))
         md += ["- 需人工确认 T 与起算日期后写入 reference_staking_kelly.md 7.4，之后不改", ""]
         return md
 
-    tested = [s for s in samples if not since or s["date"] >= since]
+    tested = [s for s in samples if s["date"] >= since]
+    if len(groups) > 1 or not _known_group(order[0]):
+        md += ["## 5. 各组覆盖（不出混合裁决）", "", f"| 组 | 起算后已结算 | ≥{threshold} 场数 |",
+               "|----|------|------|"]
+        for g in order:
+            items = [s for s in tested if s["group"] == _group_name(g)]
+            md.append(f"| {_group_name(g)} | {len(items)} | {sum(s['conf'] >= threshold for s in items)} |")
+        md += ["", "- 多组：请用 --writer-model / --input-version / --lean-version 选出唯一一组后再复核"
+               if len(groups) > 1 else "- 缺出稿模型或版本未知：不出正式裁决", ""]
+        return md
+
     ge = [s for s in tested if s["conf"] >= threshold]
     lt = [s for s in tested if s["conf"] < threshold]
     md += ["## 5. 描述性分桶表（仅作描述，不据此调整检验线）", "",
-           f"- 样本：{'起算日期 ' + since + ' 之后的' if since else '全部'}已结算样本 {len(tested)} 场", ""]
+           f"- 组：{_group_name(order[0])}；样本：起算日期 {since} 之后的已结算样本 {len(tested)} 场", ""]
     md += _lean_group_table(
         [(name, [s for s in tested if lean_bucket(s["conf"]) == name])
          for _lo, _hi, name in LEAN_BUCKETS], "置信度")
     verdict, unmet, detail = hconf01_verdict(ge)
-    md += [f"## 6. H-CONF01 检验：置信度 ≥ {threshold} 时按首要分析庄赔率下注亚盘主线该侧，ROI > 0", ""]
+    md += [f"## 6. H-CONF01 旧版历史复核：置信度 ≥ {threshold} 时按首要分析庄赔率下注亚盘主线该侧，ROI > 0", ""]
     md += _lean_group_table([(f"≥{threshold}", ge), (f"<{threshold}", lt)], "分组")
     md += [f"- ≥T 组前半 ROI {_pct(detail['roi_first'], True)}、后半 ROI {_pct(detail['roi_second'], True)}"
            "（按开球日期排序对半分）",
            f"- 去掉盈利最大一笔后 ROI {_pct(detail['roi_drop_best'], True)}",
-           f"- 方向命中率 95% 区间上限 {_pct(detail['hit_upper'])}"]
-    models = defaultdict(int)
-    for s in ge:
-        models[s["model"]] += 1
-    md.append("- 各模型 ≥T 场数：" + ("；".join(f"{m} {k}" for m, k in sorted(models.items()))
-                                     if models else "无"))
-    if len({s["model"] for s in tested}) > 1:
-        md.append("- ⚠️ 不同模型需分别检验：上表混合了多个模型的样本，结论只作参考")
-    md += ["", f"**结论：{verdict}**" + (f"（未满足：{'；'.join(unmet)}）" if unmet else ""), ""]
+           f"- 方向命中率 95% 区间上限 {_pct(detail['hit_upper'])}",
+           "- 旧版 50% 命中率否决只作历史复现，不作为新方案结论；新研究统一走 "
+           "scripts.confidence_audit（docs/置信度评分与决策可靠性改造计划.md 第 7 节）"]
+    md += ["", f"**结论（旧版历史复核）：{verdict}**" + (f"（未满足：{'；'.join(unmet)}）" if unmet else ""), ""]
     return md
 
 
@@ -1270,9 +1402,12 @@ def cmd_lean(args) -> None:
     since = args.since.strip()
     if since and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", since):
         raise SystemExit("--since 须为 YYYY-MM-DD")
+    if args.threshold > 0 and not since:
+        raise SystemExit("--threshold > 0 必须同时指定 --since（检验期起算日期）")
     f = out / "features.json"
     rows = json.load(open(f, encoding="utf-8")) if f.exists() else []
-    md = build_lean_md(rows, out / "fixtures_by_date", args.threshold, since)
+    md = build_lean_md(rows, out / "fixtures_by_date", args.threshold, since,
+                       args.writer_model.strip(), args.input_version.strip(), args.lean_version.strip())
     out.mkdir(parents=True, exist_ok=True)
     (out / "lean.md").write_text("\n".join(md), encoding="utf-8")
     print("\n".join(md))
@@ -1288,7 +1423,11 @@ def main() -> None:
     ap.add_argument("--status-only", action="store_true", help="results：只看套餐与额度，不拉比分")
     ap.add_argument("--threshold", type=int, default=0,
                     help="lean：检验线 T（0 = 还在定线期，只看置信度分布）")
-    ap.add_argument("--since", default="", help="lean：检验期起算日期 YYYY-MM-DD（按开球日期过滤）")
+    ap.add_argument("--since", default="",
+                    help="lean：检验期起算日期 YYYY-MM-DD（按开球日期过滤；--threshold > 0 时必填）")
+    ap.add_argument("--writer-model", default="", help="lean：只看该出稿模型")
+    ap.add_argument("--input-version", default="", help="lean：只看该输入版本（如 fund/1、fund/2）")
+    ap.add_argument("--lean-version", default="", help="lean：只看该评分版本（如 lean/1）")
     args = ap.parse_args()
     {"extract": cmd_extract, "results": cmd_results, "stats": cmd_stats,
      "roi": cmd_roi, "lean": cmd_lean}[args.cmd](args)

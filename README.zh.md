@@ -365,6 +365,10 @@ EOF
   旧报告只读复算：`python -B -m scripts.audit_decisions baseline --root report/2026/12`。
 - `SHADOW_LEAN_MODE`（默认 `on`）：要求第 7 节写一行只作记录的「影子倾向」，不参与任何选择与注额。
   统计：`python -m scripts.backtest_reports lean`。
+- `CONFIDENCE_MODE`（默认 `off`）：置信度研究记录（`docs/置信度评分与决策可靠性改造计划.md`）。
+  `record` 在每次普通精算、全模型精算和串关单腿定稿后，把原稿存进 `data/confidence/records/`（已被 Git 忽略），
+  Telegram 与归档逐字不变；`display` 另在普通与全模型精算的 Telegram 消息末尾附一行「正式选项复核」。
+  三个状态都不改选项、概率、k 或注额，也不会打开 `DECISION_V2_MODE`。盘点与检验：`python -B -m scripts.confidence_audit`。
 
 候选表的「资格」列是内部字段，Telegram、Ghost 和微信出口会自动隐藏。
 
