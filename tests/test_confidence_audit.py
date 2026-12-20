@@ -12,6 +12,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -499,6 +500,215 @@ class TestLeanGrouping(unittest.TestCase):
         legacy = bt.extract_one("report/2026-12-01/Arsenal_vs_Chelsea_report.md",
                                 report(tbl=table(with_ids=False)))
         self.assertEqual({r["candidate_id"] for r in legacy["s8"]["rows"]}, {""})
+
+
+# ─── P2：预登记与检验（计划第 7~8 节）─────────────────────────────────────────
+def _ah_v2_rows() -> list[dict]:
+    base = {"book": "Pinnacle", "n_books": 5, "p_market": 0.5, "s_fund": None, "base_source": "h2h_split",
+            "edge_final": -0.02, "eligible": True, "reason": "", "book_role": "primary", "loo_status": "not_computed",
+            "spread_minutes": 5.0, "pool_status": "market_only"}
+    home = {"win": 0.45, "half_win": 0.0, "push": 0.0, "half_lose": 0.25, "lose": 0.30}
+    away = {"win": 0.30, "half_win": 0.25, "push": 0.0, "half_lose": 0.0, "lose": 0.45}
+    return [{**base, "id": "C01", "market": "ah", "side": "home", "line": -0.25, "play": "让球 Arsenal -0.25",
+             "odds_ref": 1.93, "s_base": home, "s_final": home},
+            {**base, "id": "C02", "market": "ah", "side": "away", "line": 0.25, "play": "让球 Chelsea +0.25",
+             "odds_ref": 1.95, "s_base": away, "s_final": away}]
+
+
+def live_report(fid: int, kickoff: str, asof: str, conf: int, rules=NEW_RULES, writer="gpt-6.3-astra-cpa") -> str:
+    pricing = {"version": "pricing/2", "rows": _ah_v2_rows(), "quotes": [],
+               "input": {"fixture_id": fid, "kickoff_utc": kickoff, "asof_utc": asof, "run_kind": "prematch",
+                         "weight": 0.1, "weight_effective": 0.0, "form_status": "missing_snapshot"},
+               "observation": {"strategy": "v2_observe", "policy": "B", "passed": [], "blocked": [], "top": None,
+                               "final_match": {"status": "old_only"}}}
+    return report(final=final_line(lean=("C01", "让球 Arsenal -0.25", 1.93, conf), writer=writer,
+                                   pricing=pricing), rules=rules)
+
+
+def save_live(store: Path, fid: int, kickoff: str, predicted: str, conf: int, **kw) -> None:
+    confidence.save_record(store, report=live_report(fid, kickoff, predicted, conf, **kw), context={
+        "origin": "live", "kind": "analyze", "audience": "admin", "fixture_id": fid, "kickoff_utc": kickoff,
+        "predicted_utc": predicted, "decision_mode": "observe", "is_custom": False, "lean_version": "lean/1",
+        "input_version": "fund/2", "b_version": "robustness/1"})
+
+
+class TestSettlementAndStatistics(unittest.TestCase):
+    def test_quarter_and_level_lines_at_nil_nil(self):
+        from scripts.audit_decisions import settle_key
+        got = [settle_key(k, (0, 0)) for k in (("ah", "away", 0.25), ("ah", "home", -0.25), ("ah", "home", 0.0))]
+        self.assertEqual(got, [0.5, -0.5, 0.0])
+        self.assertEqual([round(bt.pnl(r, 1.90), 6) for r in got], [0.45, -0.5, 0.0])
+
+    def test_two_one_across_markets(self):
+        from scripts.audit_decisions import settle_key
+        keys = (("ou", "over", 2.75), ("ou_home", "over", 1.5), ("ou_away", "over", 1.5), ("btts", "yes", None),
+                ("h2h", "draw", None))
+        self.assertEqual([settle_key(k, (2, 1)) for k in keys], [0.5, 1.0, -1.0, 1.0, -1.0])
+        states = confidence.clean_states({"win": 0.40, "push": 0.25, "lose": 0.35})
+        self.assertAlmostEqual(confidence.direction_value(states), 0.05)
+
+    def test_a1_slope_and_reproducible_day_bootstrap(self):
+        self.assertAlmostEqual(ca.slope([(0, -0.5), (1, 0.0), (2, 0.5)]), 0.5)
+        self.assertIsNone(ca.slope([(1, -0.5), (1, 0.0), (1, 0.5)]))                      # 常数 x 不给斜率
+        by_day = {"d1": [(0, -0.5)], "d2": [(1, 0.0)], "d3": [(2, 0.5), (1, 0.2)]}
+        one = ca.day_bootstrap(by_day, ca.slope, 500, 20261214)
+        two = ca.day_bootstrap(by_day, ca.slope, 500, 20261214)
+        self.assertEqual(one, two)
+        self.assertEqual(one["valid"] + one["discarded"], 500)
+        self.assertGreater(one["discarded"], 0)                                           # 无方差的重复丢弃并计数
+        self.assertEqual(ca.halves(["d3", "d1", "d2", "d2"]), ({"d1"}, {"d2", "d3"}))
+
+    def test_b1_delta_when_both_groups_lose(self):
+        lock = {"reps": 300, "seed": 20261214}
+
+        def row(fid, status, odds, day):
+            return {"fixture_id": fid, "kickoff_utc": f"2026-02-{day:02d}T12:00:00Z",
+                    "b": {"status": status, "key": ["h2h", "home", None], "odds_selected": odds,
+                          "fund_status": "missing", "edge_base": 0.01}}
+
+        window = [row(1, "robust", 1.96, 1), row(2, "robust", 1.96, 2), row(3, "sensitive", 1.84, 1),
+                  row(4, "sensitive", 1.84, 2)]
+        scores = {1: (1, 0), 2: (0, 1), 3: (1, 0), 4: (0, 1)}
+        out = ca.evaluate_b(window, scores, lock)
+        self.assertAlmostEqual(out["groups"]["robust"]["roi_ref"], -0.02)
+        self.assertAlmostEqual(out["groups"]["sensitive"]["roi_ref"], -0.08)
+        self.assertAlmostEqual(out["delta"], 0.06)
+        self.assertTrue(out["both_losing"])
+        missing = ca.evaluate_b(window[:2], scores, lock)
+        self.assertIsNone(missing["delta"])
+        self.assertEqual(missing["verdict"], "无法比较（缺任一组）")
+
+
+class TestRegisterAndEvaluate(TempCase):
+    LOCK_TIME = "2026-02-01T00:00:00.000000Z"
+
+    def _inventory(self, name: str) -> list[dict]:
+        code, _out, err = run("inventory", "--store", self.store, "--run", name)
+        self.assertEqual(code, 0, err)
+        return json.loads((self.store / "runs" / name / "groups.json").read_text(encoding="utf-8"))
+
+    def _lock(self, group: dict, **kw) -> dict:
+        body = {"study_id": "direction01", "track": "A",
+                "group": {"group_id": group["group_id"], "fields": group["fields"]},
+                "rule_version": ca.RULE_VERSION, "primary_metric": ca.METRIC["A"], "target_n": 3, "min_days": 2,
+                "min_per_group": 1, "seed": 20261214, "reps": 400, "calibration_run": "r0",
+                "created_utc": self.LOCK_TIME, **kw}
+        body["lock_sha256"] = ca.lock_digest(body)
+        confidence.write_once(self.store / "locks" / "direction01.json",
+                              (confidence.canonical_json(body) + "\n").encode("utf-8"))
+        return body
+
+    def _seed(self):
+        save_live(self.store, 900, "2026-02-05T12:00:00Z", "2026-01-20T10:00:00.000000Z", 70)   # 锁定前
+        save_live(self.store, 1, "2026-02-10T12:00:00Z", "2026-02-10T10:00:00.000001Z", 50)
+        save_live(self.store, 2, "2026-02-10T18:00:00Z", "2026-02-10T16:00:00.000000Z", 55)     # 同日多场
+        save_live(self.store, 3, "2026-02-11T12:00:00Z", "2026-02-11T10:00:00.000000Z", 50)
+        save_live(self.store, 4, "2026-02-12T12:00:00Z", "2026-02-12T10:00:00.000000Z", 55)     # 截断日之后
+        save_live(self.store, 1, "2026-02-10T12:00:00Z", "2026-02-10T11:00:00.000000Z", 70)     # 重跑
+        save_live(self.store, 5, "2026-02-10T12:00:00Z", "2026-02-10T10:00:00.000000Z", 60,
+                  rules=("aaaaaaaa", "131dffa9"))                                              # 指纹变化
+        save_live(self.store, 6, "2026-02-10T12:00:00Z", "2026-02-10T10:00:00.000000Z", 60,
+                  writer="other-model")                                                         # 换模型
+        for fid, score in ((1, (1, 0)), (2, (0, 0)), (3, (0, 2)), (4, (2, 2)), (900, (1, 1))):
+            confidence.save_result(self.store, {"id": fid, "status": "FT", "home": score[0], "away": score[1],
+                                                "ft_home": score[0], "ft_away": score[1], "source": "test"})
+
+    def _main_group(self, groups: list[dict]) -> dict:
+        return next(g for g in groups if g["track"] == "A" and g["fields"]["writer_model"] == "gpt-6.3-astra-cpa"
+                    and g["fields"]["rules_sha"] == NEW_RULES[0])
+
+    def test_register_draft_commit_and_refusals(self):
+        self._seed()
+        group = self._main_group(self._inventory("r0"))
+        code, out, _ = run("register", "--store", self.store, "--run", "r0", "--study", "direction01",
+                           "--track", "A", "--group", group["group_id"])
+        self.assertEqual(code, 0)
+        self.assertIn("草案", out)
+        self.assertFalse((self.store / "locks").exists())                                  # 草案不落锁
+        self.assertNotEqual(run("register", "--store", self.store, "--run", "r0", "--study", "x",
+                                "--track", "A", "--group", "0000000000000000")[0], 0)
+        args = ("register", "--store", self.store, "--run", "r0", "--study", "direction01", "--track", "A",
+                "--group", group["group_id"], "--commit-lock")
+        self.assertEqual(run(*args)[0], 0)
+        lock = json.loads((self.store / "locks" / "direction01.json").read_text(encoding="utf-8"))
+        self.assertEqual(lock["lock_sha256"], ca.lock_digest(lock))
+        self.assertEqual((lock["target_n"], lock["min_days"], lock["min_per_group"]), (100, 20, 10))
+        code, _out, err = run(*args)
+        self.assertNotEqual(code, 0)                                                        # 已有锁拒绝覆盖
+        self.assertIn("拒绝覆盖", err)
+        tampered = dict(lock, target_n=5)
+        (self.store / "locks" / "direction01.json").write_text(json.dumps(tampered), encoding="utf-8")
+        code, _out, err = run("evaluate", "--store", self.store, "--run", "r0", "--study", "direction01")
+        self.assertNotEqual(code, 0)
+        self.assertIn("已被修改", err)
+
+    def test_window_reveal_drift_and_score_revision(self):
+        import socket
+        import urllib.request
+        self._seed()
+        lock = self._lock(self._main_group(self._inventory("r0")))
+        rows = samples(self.store, "r0")
+        study = ca.study_window(rows, lock)
+        self.assertEqual([r["fixture_id"] for r in study["window"]], [1, 2, 3])            # 完整 UTC 日截止
+        self.assertEqual(study["progress"]["cutoff_day"], "2026-02-11")
+        first = next(r for r in study["window"] if r["fixture_id"] == 1)
+        self.assertEqual(first["a"]["conf"], 50)                                           # 首份，不换重跑
+        self.assertEqual(study["progress"]["excluded"]["before_lock_or_legacy"], 1)
+        self.assertEqual(study["progress"]["excluded"]["later_rerun"], 1)
+        self.assertFalse(any(r["fixture_id"] in (5, 6) for r in study["window"]))            # 其他版本不混入
+        not_yet = ca.study_window(rows, lock, now=datetime(2026, 2, 11, 23, 0, tzinfo=timezone.utc))
+        self.assertFalse(not_yet["complete"])                                               # 截断日未过完
+
+        code, out, _ = run("evaluate", "--store", self.store, "--run", "r0", "--study", "direction01")
+        self.assertEqual(code, 0)
+        self.assertIn("加 --reveal", out)
+        self.assertFalse((self.store / "evaluations").exists())                            # 未揭晓不计算
+        guarded = [mock.patch.object(socket.socket, "connect", side_effect=AssertionError("network")),
+                   mock.patch.object(urllib.request, "urlopen", side_effect=AssertionError("network"))]
+        before = {p: hashlib.sha256((ROOT / p).read_bytes()).hexdigest()
+                  for p in ("bot/config.py", "rules/假设登记表.md", "CLAUDE.md")}
+        with contextlib.ExitStack() as stack:
+            for g in guarded:
+                stack.enter_context(g)
+            code, out, err = run("evaluate", "--store", self.store, "--run", "r0", "--study", "direction01",
+                                 "--reveal")
+        self.assertEqual(code, 0, err)
+        folder = self.store / "evaluations" / "direction01"
+        md = (folder / "evaluation.md").read_text(encoding="utf-8")
+        cohort = json.loads((folder / "cohort.json").read_text(encoding="utf-8"))
+        self.assertEqual(cohort["fixture_ids"], [1, 2, 3])
+        for text in ("A1 主检验", "参考价模拟", "是否值得另做 C 试验", "本工具不接入 C", "需用户单独批准"):
+            self.assertIn(text, md)
+        self.assertEqual(before, {p: hashlib.sha256((ROOT / p).read_bytes()).hexdigest() for p in before})
+        result = json.loads((folder / "evaluation.json").read_text(encoding="utf-8"))["result"]
+        self.assertEqual(result["n"], 3)
+
+        save_live(self.store, 7, "2026-02-10T20:00:00Z", "2026-02-10T18:00:00.000000Z", 55)  # 新数据晚到
+        confidence.save_result(self.store, {"id": 7, "status": "FT", "home": 1, "away": 0, "ft_home": 1,
+                                            "ft_away": 0, "source": "test"})
+        self._inventory("r1")
+        code, out, _ = run("evaluate", "--store", self.store, "--run", "r1", "--study", "direction01", "--reveal")
+        self.assertIn("保留原结论", out)
+        self.assertEqual((folder / "evaluation.md").read_text(encoding="utf-8"), md)          # 原窗口不漂移
+
+        code, out, _ = run("evaluate", "--store", self.store, "--run", "r0", "--study", "direction01", "--reveal")
+        self.assertIn("比分未变", out)
+        (self.store / "results" / "3.json").unlink()                                       # 比分订正
+        confidence.save_result(self.store, {"id": 3, "status": "FT", "home": 1, "away": 2, "ft_home": 1,
+                                            "ft_away": 2, "source": "corrected"})
+        code, out, _ = run("evaluate", "--store", self.store, "--run", "r0", "--study", "direction01", "--reveal")
+        self.assertIn("evaluation.r2.md", out)
+        self.assertEqual((folder / "evaluation.md").read_text(encoding="utf-8"), md)          # 初版保留
+        self.assertIn("修订 2", (folder / "evaluation.r2.md").read_text(encoding="utf-8"))
+
+    def test_pending_scores_block_reveal(self):
+        self._seed()
+        lock = self._lock(self._main_group(self._inventory("r0")))
+        (self.store / "results" / "2.json").unlink()
+        code, out, _ = run("evaluate", "--store", self.store, "--run", "r0", "--study", lock["study_id"], "--reveal")
+        self.assertEqual(code, 0)
+        self.assertIn("存在未判定的早期缺口", out)
+        self.assertFalse((self.store / "evaluations").exists())
 
 
 if __name__ == "__main__":

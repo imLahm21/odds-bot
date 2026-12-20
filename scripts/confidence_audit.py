@@ -43,6 +43,8 @@ FINAL_FIELDS = ("selected_id", "tier", "pass", "play", "odds", "stake", "source"
                 "quality", "edge")
 A_GROUP_FIELDS = ("kind", "audience", "is_custom", "writer_model", "input_version", "rules_sha",
                   "staking_sha", "decision_mode", "pricing_version", "lean_version")
+COMMON_GROUP_FIELDS = A_GROUP_FIELDS[:-1]
+B_SCOPE_FIELDS = COMMON_GROUP_FIELDS + ("b_version", "policy", "weight")   # B 组 = 范围 + market
 # 赛果原因码：只说明能否结算，不含比分
 FETCH_REASONS = {"no_source", "no_score", "not_final", "extra_time_without_fulltime"}
 
@@ -702,7 +704,14 @@ def derive(record_id: str, env: dict, sources: Sources, db: Path | None) -> tupl
     row["observation_top"] = ({"id": top.get("id"), "key": top.get("key"), "play": top.get("play")}
                               if top else None)
     row["relation"] = relation(a, row["final"], row["b"], home, away)
+    if row["b"].get("key"):
+        v2 = next((r for r in (pricing or {}).get("rows") or []
+                   if isinstance(r, dict) and [r.get("market"), r.get("side"), r.get("line")] == row["b"]["key"]),
+                  None)
+        row["b"]["edge_base"] = (v2 or {}).get("edge_base")
+    row["b_version"] = row["b_version"] or row["b"]["b_version"]
     row["analysis_group"] = {k: row[k] for k in A_GROUP_FIELDS}
+    assign_groups(row)
     return row, gaps
 
 
@@ -894,6 +903,8 @@ def cmd_inventory(args) -> int:
             f.write(confidence.canonical_json(g) + "\n")
     (tmp / "inputs.json").write_text(json.dumps(inputs, ensure_ascii=False, indent=1) + "\n",
                                      encoding="utf-8")
+    (tmp / "groups.json").write_text(json.dumps(build_groups(rows, gaps), ensure_ascii=False, indent=1) + "\n",
+                                     encoding="utf-8")
     (tmp / "inventory.md").write_text("\n".join(inventory_md(rows, gaps, issues, args.run)),
                                       encoding="utf-8")
     try:
@@ -993,6 +1004,565 @@ def cmd_scores(args) -> int:
     return 0
 
 
+# ─── P2：分组、预登记与检验（计划第 7~8 节）────────────────────────────────────
+# 场数、天数与区间门槛是首版「建议研究门槛」，只在用户确认后由 register --commit-lock 写进锁文件；
+# 冻结前的记录只用于分布与覆盖，不用历史收益选规则。检验全程只读本地文件，零网络请求。
+RULE_VERSION = "confidence_study/1"
+DEFAULTS = {"target_n": 100, "min_days": 20, "seed": 20261214, "reps": 2000}
+MIN_PER_GROUP = {"A": 10, "B": 20}
+METRIC = {"A": "A1_beta_rank_vs_market", "B": "B1_delta_robust_minus_sensitive"}
+MIN_VALID_REPS = 1900
+_STATE_OF = {1.0: "win", 0.5: "half_win", 0.0: "push", -0.5: "half_lose", -1.0: "lose"}
+
+
+def group_id(fields: dict) -> str:
+    """排序后组字段规范 JSON 的 SHA-256 前 16 位。"""
+    return confidence.sha256_hex(confidence.canonical_json(fields).encode("utf-8"))[:16]
+
+
+def assign_groups(row: dict) -> None:
+    """A 组 = 公共字段 + 评分版本；B 范围 = 公共字段 + 分级版本 + 筛选政策 + 权重，B 组再加正式选项的玩法。
+    每条记录都有 A 组与 B 范围（无 A、PASS 也在内，供「首份报告」择一与分母流向）。"""
+    a_fields = {k: row[k] for k in A_GROUP_FIELDS}
+    b_scope = {k: row[k] for k in B_SCOPE_FIELDS}
+    market = (row["b"].get("key") or [None])[0]
+    row["a_group_id"] = group_id(a_fields)
+    row["b_scope_id"] = group_id(b_scope)
+    row["b_market"] = market
+    row["b_group_id"] = group_id({**b_scope, "market": market}) if market else None
+
+
+def build_groups(rows: list[dict], gaps: list[dict]) -> list[dict]:
+    """groups.json：A、B 分别列组 ID、组字段全文、唯一场数、缺口、最近开球时间与有效权重分布。"""
+    gap_by_record = Counter(g["record_id"] for g in gaps)
+    out = []
+    for track, key in (("A", "a_group_id"), ("B", "b_group_id")):
+        members: dict[str, list[dict]] = defaultdict(list)
+        for row in rows:
+            if row.get(key):
+                members[row[key]].append(row)
+        for gid, items in sorted(members.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            first = items[0]
+            fields = {k: first[k] for k in (A_GROUP_FIELDS if track == "A" else B_SCOPE_FIELDS)}
+            if track == "B":
+                fields["market"] = first["b_market"]
+            kicks = [r["kickoff_utc"] for r in items if r["kickoff_utc"]]
+            entry = {"group_id": gid, "track": track, "fields": fields, "records": len(items),
+                     "unique_fixtures": len({r["fixture_id"] for r in items if r["fixture_id"] is not None}),
+                     "gaps": sum(gap_by_record[r["record_id"]] for r in items),
+                     "latest_kickoff_utc": max(kicks) if kicks else None,
+                     "weight_effective": dict(Counter(str(r["weight_effective"]) for r in items))}
+            if track == "A":
+                entry["with_a"] = sum(bool(r["a"]) for r in items)
+                entry["with_fund"] = sum(bool(r["a"] and r["a"]["v2"].get("s_fund")) for r in items)
+            else:
+                entry["b_status"] = dict(Counter(r["b"]["status"] for r in items))
+                entry["with_fund"] = sum(r["b"].get("fund_status") not in (None, "missing") for r in items)
+            out.append(entry)
+    return out
+
+
+def _load_groups(store: Path, run: str) -> list[dict] | None:
+    path = store / "runs" / run / "groups.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def lock_digest(body: dict) -> str:
+    return confidence.sha256_hex(confidence.canonical_json(
+        {k: v for k, v in body.items() if k != "lock_sha256"}).encode("utf-8"))
+
+
+def cmd_register(args) -> int:
+    store = Path(args.store)
+    if not _check_run_name(args.study):
+        return _fail("--study 只能是一个名称（字母数字开头，可含 . _ -）")
+    groups = _load_groups(store, args.run) if _check_run_name(args.run) else None
+    if groups is None:
+        return _fail(f"找不到盘点 runs/{args.run}/groups.json（先运行 inventory）")
+    group = next((g for g in groups if g["group_id"] == args.group and g["track"] == args.track), None)
+    if group is None:
+        return _fail(f"盘点 {args.run} 里没有 {args.track} 组 {args.group}；从 groups.json 选真实 group_id")
+    draft = {"study_id": args.study, "track": args.track,
+             "group": {"group_id": group["group_id"], "fields": group["fields"]},
+             "rule_version": RULE_VERSION, "primary_metric": METRIC[args.track],
+             "target_n": args.target_n, "min_days": args.min_days,
+             "min_per_group": args.min_per_group if args.min_per_group is not None else MIN_PER_GROUP[args.track],
+             "seed": args.seed, "reps": args.reps, "calibration_run": args.run}
+    print(json.dumps(draft, ensure_ascii=False, indent=1))
+    print(f"组现状：记录 {group['records']}，唯一比赛 {group['unique_fixtures']}，缺口 {group['gaps']}")
+    if group["records"] == 0:
+        print("该组尚无真实记录：先补采集缺口，不用虚构的组登记")
+        return 1 if args.commit_lock else 0
+    if not args.commit_lock:
+        print("以上是草案，尚未登记。用户确认模型、输入版本、研究对象与样本门槛后，"
+              "用同一命令末尾加 --commit-lock 创建本地锁文件（不做 git commit）。")
+        return 0
+    path = store / "locks" / f"{args.study}.json"
+    if path.exists():
+        return _fail(f"锁已存在：locks/{args.study}.json；拒绝覆盖，修改口径请另起 study_id")
+    body = {**draft, "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")}
+    body["lock_sha256"] = lock_digest(body)
+    try:
+        confidence.write_once(path, (confidence.canonical_json(body) + "\n").encode("utf-8"))
+    except confidence.StoreError as exc:
+        return _fail(str(exc))
+    print(f"已创建锁 locks/{args.study}.json（{body['lock_sha256'][:16]}）；只计入此后完成且开球更晚的报告")
+    return 0
+
+
+def load_lock(store: Path, study: str) -> tuple[dict | None, str]:
+    path = store / "locks" / f"{study}.json"
+    if not _check_run_name(study) or not path.is_file():
+        return None, f"没有锁 locks/{study}.json（先 register --commit-lock）"
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return None, "锁文件无法读取"
+    if not isinstance(body, dict) or body.get("lock_sha256") != lock_digest(body):
+        return None, "锁文件摘要不符（已被修改），拒绝检验"
+    return body, ""
+
+
+def _day(stamp: str | None) -> str | None:
+    dt = _utc(stamp)
+    return dt.strftime("%Y-%m-%d") if dt else None
+
+
+def _scope(row: dict, lock: dict) -> bool:
+    fields = lock["group"]["fields"]
+    keys = A_GROUP_FIELDS if lock["track"] == "A" else B_SCOPE_FIELDS
+    return all(row.get(k) == fields.get(k) for k in keys)
+
+
+def _eligible(row: dict, lock: dict) -> str:
+    """赛前就能确定的入组条件；返回空串为入组，否则为原因。不看赛果。"""
+    if lock["track"] == "A":
+        a = row.get("a")
+        if not a:
+            return "no_a"
+        if a["status"] != "verified":
+            return "main_line_unverified"
+        if a["v2"]["status"] != "matched":
+            return f"a_{a['v2']['status']}"
+        return "" if a["v2"].get("m") is not None else "no_s_base"
+    b = row["b"]
+    if b["status"] not in ("robust", "sensitive"):
+        return f"b_{b['status']}"
+    return "" if row.get("b_market") == lock["group"]["fields"].get("market") else "other_market"
+
+
+def _first_per_fixture(rows: list[dict], lock: dict, excluded: Counter, until: str | None = None) -> dict:
+    """锁定之后完成、开球更晚、已确认赛前的在线报告，每场取首次完成的一份（同秒按微秒与 record_id）。
+    先选记录，再看 A、PASS、定价与比分；不因首份不合格改用第二次。"""
+    created = _utc(lock["created_utc"])
+    first: dict[int, dict] = {}
+    for row in rows:
+        if not _scope(row, lock):
+            continue
+        predicted, kickoff = _utc(row.get("predicted_utc")), _utc(row.get("kickoff_utc"))
+        if row.get("origin") != "live" or predicted is None or predicted <= created:
+            excluded["before_lock_or_legacy"] += 1
+            continue
+        if kickoff is None or kickoff <= created:
+            excluded["kickoff_before_lock"] += 1
+            continue
+        if until and row["kickoff_utc"] > until:
+            continue
+        if row.get("time_status") != "verified_prematch":
+            excluded[f"time_{row.get('time_status')}"] += 1
+            continue
+        if row.get("fixture_id") is None:
+            excluded["no_fixture_id"] += 1
+            continue
+        prev = first.get(row["fixture_id"])
+        if prev is not None:
+            excluded["later_rerun"] += 1
+        if prev is None or (row["predicted_utc"], row["record_id"]) < (prev["predicted_utc"], prev["record_id"]):
+            first[row["fixture_id"]] = row
+    return first
+
+
+def study_window(rows: list[dict], lock: dict, now: datetime | None = None) -> dict:
+    """入组后按开球时间、fixture_id 排序，截在首次同时满足场数、比赛日数与分组门槛的那个完整 UTC 日末。
+    门槛只用赛前信息与赛程状态（已证实无效单列，不计入）。"""
+    now = now or datetime.now(timezone.utc)
+    excluded: Counter = Counter()
+    entrants, void = [], []
+    for row in _first_per_fixture(rows, lock, excluded).values():
+        reason = _eligible(row, lock)
+        if reason:
+            excluded[reason] += 1
+        elif row.get("result_status") == "void":
+            void.append(row)
+        else:
+            entrants.append(row)
+    entrants.sort(key=lambda r: (r["kickoff_utc"], r["fixture_id"]))
+    track, need = lock["track"], lock["min_per_group"]
+    cutoff_day = None
+    for i, row in enumerate(entrants):
+        head = entrants[: i + 1]
+        days = {_day(r["kickoff_utc"]) for r in head}
+        if track == "A":
+            per = Counter(r["a"]["conf"] for r in head)
+            group_ok = sum(v >= need for v in per.values()) >= 2
+        else:
+            per = Counter(r["b"]["status"] for r in head)
+            group_ok = per["robust"] >= need and per["sensitive"] >= need
+        if len(head) >= lock["target_n"] and len(days) >= lock["min_days"] and group_ok:
+            cutoff_day = _day(row["kickoff_utc"])
+            break
+    window = [r for r in entrants if cutoff_day and _day(r["kickoff_utc"]) <= cutoff_day]
+    shown = window or entrants
+    progress = {"entrants": len(shown), "target_n": lock["target_n"],
+                "days": len({_day(r["kickoff_utc"]) for r in shown}), "min_days": lock["min_days"],
+                "per_group": dict(Counter(r["a"]["conf"] if track == "A" else r["b"]["status"] for r in shown)),
+                "min_per_group": need, "void": len(void), "excluded": dict(excluded),
+                "cutoff_day": cutoff_day}
+    complete = bool(cutoff_day) and now >= _utc(cutoff_day + "T00:00:00Z") + timedelta(days=1)
+    return {"window": window, "progress": progress, "complete": complete}
+
+
+def _scores_for(store: Path, window: list[dict]) -> tuple[dict[int, tuple[int, int]], list[int]]:
+    """只读 results/ 里核对过的常规时间比分；缺任何一场都算未判定。"""
+    from scripts.backtest_hypotheses import regular_score
+    scores, pending = {}, []
+    for row in window:
+        score, _reason = regular_score(confidence.load_result(store, row["fixture_id"]))
+        if score is None:
+            pending.append(row["fixture_id"])
+        else:
+            scores[row["fixture_id"]] = score
+    return scores, pending
+
+
+def slope(pairs: list[tuple[float, float]]) -> float | None:
+    """beta = Σ(x−x̄)(y−ȳ) / Σ(x−x̄)²；分数没有变化时为 None。"""
+    if len(pairs) < 2:
+        return None
+    mx = sum(x for x, _ in pairs) / len(pairs)
+    my = sum(y for _, y in pairs) / len(pairs)
+    sxx = sum((x - mx) ** 2 for x, _ in pairs)
+    if sxx <= 1e-12:
+        return None
+    return sum((x - mx) * (y - my) for x, y in pairs) / sxx
+
+
+def day_bootstrap(by_day: dict[str, list], stat, reps: int, seed: int) -> dict:
+    """按比赛日成组有放回抽取同样天数，每次对完整 (x, y) 列表重算统计量；无效重复丢弃并计数。"""
+    import random
+    days = sorted(by_day)
+    if not days:
+        return {"valid": 0, "discarded": reps, "p2_5": None, "p97_5": None}
+    rng = random.Random(seed)
+    stats, discarded = [], 0
+    for _ in range(reps):
+        items = [it for d in [rng.choice(days) for _ in days] for it in by_day[d]]
+        value = stat(items)
+        if value is None:
+            discarded += 1
+        else:
+            stats.append(value)
+    if not stats:
+        return {"valid": 0, "discarded": discarded, "p2_5": None, "p97_5": None}
+    stats.sort()
+    return {"valid": len(stats), "discarded": discarded,
+            "p2_5": stats[int(0.025 * (len(stats) - 1))], "p97_5": stats[int(0.975 * (len(stats) - 1))]}
+
+
+def halves(days: list[str]) -> tuple[set[str], set[str]]:
+    """前 floor(日数/2) 个完整比赛日为前半，其余为后半，不拆开同一天。"""
+    ordered = sorted(set(days))
+    cut = len(ordered) // 2
+    return set(ordered[:cut]), set(ordered[cut:])
+
+
+def _mean(values: list[float]) -> float | None:
+    return sum(values) / len(values) if values else None
+
+
+def evaluate_a(window: list[dict], scores: dict, lock: dict) -> dict:
+    """A1：x = (conf−50)/5，m = W_base − L_base，y = r − m，beta 为 y 对 x 的斜率（单位：结算值）。"""
+    from scripts.audit_decisions import score_states, settle_key
+    items = []
+    for row in window:
+        v2 = row["a"]["v2"]
+        r = settle_key(tuple(v2["key"]), scores[row["fixture_id"]])
+        items.append({"day": _day(row["kickoff_utc"]), "conf": row["a"]["conf"], "x": (row["a"]["conf"] - 50) / 5,
+                      "m": v2["m"], "r": r, "y": r - v2["m"], "u": bt.pnl(r, row["a"]["odds_a"]),
+                      "v2": v2, "snapshot": row.get("snapshot_id") is not None})
+    by_day: dict[str, list] = defaultdict(list)
+    for it in items:
+        by_day[it["day"]].append((it["x"], it["y"]))
+    boot = day_bootstrap(by_day, slope, lock["reps"], lock["seed"])
+    first, second = halves([it["day"] for it in items])
+    beta_1 = slope([(it["x"], it["y"]) for it in items if it["day"] in first])
+    beta_2 = slope([(it["x"], it["y"]) for it in items if it["day"] in second])
+    if boot["valid"] < MIN_VALID_REPS:
+        verdict = "区间不稳定（有效重复不足），证据不足，保持影子权限"
+    elif boot["p2_5"] > 0 and (beta_1 or 0) > 0 and (beta_2 or 0) > 0:
+        verdict = "有相对市场的排序证据，可申请下一次离线实验"
+    elif boot["p97_5"] < 0:
+        verdict = "该组高分方向相对更差，保留记录，不自动反向使用"
+    else:
+        verdict = "证据不足，保持影子权限"
+    buckets = []
+    for _lo, _hi, name in bt.LEAN_BUCKETS:
+        group = [it for it in items if bt.lean_bucket(it["conf"]) == name]
+        buckets.append({"bucket": name, "n": len(group), "mean_m": _mean([it["m"] for it in group]),
+                        "mean_r": _mean([it["r"] for it in group]), "mean_y": _mean([it["y"] for it in group]),
+                        "roi_ref": _mean([it["u"] for it in group])})
+    hi = [it["y"] for it in items if it["conf"] >= 60]
+    lo = [it["y"] for it in items if it["conf"] < 60]
+    model = {"n_fund": 0, "n_pooled_nonzero": 0}
+    diffs: dict[str, list[float]] = defaultdict(list)
+    for it in items:
+        v2 = it["v2"]
+        if v2.get("pool_status") == "pooled" and (v2.get("weight_effective") or 0) > 0:
+            model["n_pooled_nonzero"] += 1
+        if not v2.get("s_fund"):
+            continue
+        model["n_fund"] += 1
+        state = _STATE_OF[it["r"]]
+        base = score_states(v2["s_base"], state)
+        for name in ("s_fund", "s_final"):
+            if v2.get(name):
+                other = score_states(v2[name], state)
+                diffs[f"{name}_brier"].append(other[0] - base[0])
+                diffs[f"{name}_logloss"].append(other[1] - base[1])
+    model.update({k: _mean(v) for k, v in diffs.items()})
+    wins = sum(it["r"] > 0 for it in items)
+    losses = sum(it["r"] < 0 for it in items)
+    return {"n": len(items), "days": len(by_day), "beta": slope([(it["x"], it["y"]) for it in items]),
+            "bootstrap": boot, "beta_first": beta_1, "beta_second": beta_2, "verdict": verdict,
+            "buckets": buckets, "ge60_minus_lt60": _mean(hi) - _mean(lo) if hi and lo else None,
+            "hit_rate_desc": wins / (wins + losses) if wins + losses else None,
+            "coverage": {"base_source": dict(Counter(str(it["v2"].get("base_source")) for it in items)),
+                         "support": dict(Counter(str(it["v2"].get("support")) for it in items)),
+                         "snapshot": dict(Counter("有快照" if it["snapshot"] else "无快照" for it in items))},
+            "model_scores": model, "roi_ref": _mean([it["u"] for it in items])}
+
+
+def _roi_block(items: list[dict]) -> dict:
+    us = [it["u"] for it in items]
+    first, second = halves([it["day"] for it in items])
+    return {"n": len(items), "mean_odds": _mean([it["odds"] for it in items]), "roi_ref": _mean(us),
+            "roi_first": _mean([it["u"] for it in items if it["day"] in first]),
+            "roi_second": _mean([it["u"] for it in items if it["day"] in second]),
+            "roi_drop_best": _mean(sorted(us)[:-1]),
+            "lines": dict(Counter(str(it["key"][2]) for it in items)),
+            "fund_share": _mean([1.0 if it["fund"] else 0.0 for it in items]),
+            "mean_edge_base": _mean([it["edge_base"] for it in items if it["edge_base"] is not None])}
+
+
+def evaluate_b(window: list[dict], scores: dict, lock: dict) -> dict:
+    """B1：delta = mean(u_robust) − mean(u_sensitive)，按两组比赛日的并集抽样，同一次抽取分别重算再相减。"""
+    from scripts.audit_decisions import bootstrap, settle_key
+    groups: dict[str, list[dict]] = {"robust": [], "sensitive": []}
+    for row in window:
+        b = row["b"]
+        r = settle_key(tuple(b["key"]), scores[row["fixture_id"]])
+        groups[b["status"]].append({"day": _day(row["kickoff_utc"]), "u": bt.pnl(r, b["odds_selected"]),
+                                    "odds": b["odds_selected"], "key": b["key"],
+                                    "fund": b.get("fund_status") not in (None, "missing"),
+                                    "edge_base": b.get("edge_base")})
+    stats = {name: _roi_block(items) for name, items in groups.items()}
+    out = {"groups": stats, "delta": None, "bootstrap": {"valid": 0}, "verdict": "无法比较（缺任一组）",
+           "both_losing": False}
+    if not (groups["robust"] and groups["sensitive"]):
+        return out
+    by = {name: defaultdict(list) for name in groups}
+    for name, items in groups.items():
+        for it in items:
+            by[name][it["day"]].append(it["u"])
+    out["delta"] = stats["robust"]["roi_ref"] - stats["sensitive"]["roi_ref"]
+    boot = bootstrap(dict(by["robust"]), reps=lock["reps"], seed=lock["seed"], paired=dict(by["sensitive"]))
+    out["bootstrap"] = boot
+    if boot.get("valid", 0) < MIN_VALID_REPS:
+        out["verdict"] = "区间不稳定（有效重复不足），未观察到稳定差异"
+    elif boot["p2_5"] > 0:
+        out["verdict"] = "样本内稳健组相对表现较好"
+    elif boot["p97_5"] < 0:
+        out["verdict"] = "与预设方向相反"
+    else:
+        out["verdict"] = "未观察到稳定差异"
+    out["both_losing"] = stats["robust"]["roi_ref"] < 0 and stats["sensitive"]["roi_ref"] < 0
+    return out
+
+
+def b_flow(rows: list[dict], lock: dict, window: list[dict]) -> dict:
+    """同一 B 范围、锁定后、每场首份的全部正式报告分母流向，逐项计数，不按玩法凑数。"""
+    last = max((r["kickoff_utc"] for r in window), default=None)
+    flow: Counter = Counter()
+    for row in _first_per_fixture(rows, lock, Counter(), until=last).values():
+        b = row["b"]
+        status = b["status"]
+        if status == "insufficient":
+            reasons = b.get("reasons") or []
+            status = ("insufficient:no_pricing" if "no_pricing_v2" in reasons else
+                      "insufficient:unaligned" if "unaligned" in reasons else
+                      "insufficient:quote_mismatch" if "quote_mismatch" in reasons else "insufficient:data")
+        elif status in ("robust", "sensitive") and row.get("b_market") != lock["group"]["fields"].get("market"):
+            status = f"{status}:other_market"
+        flow[status] += 1
+    return dict(flow)
+
+
+def c_checklist(track: str, result: dict) -> list[dict]:
+    """第 8 节：是否值得另做 C 试验。只列实际值、标准、缺口与来源；首版永远不改生产选择。"""
+    boot = result["bootstrap"]
+    stable = boot.get("valid", 0) >= MIN_VALID_REPS
+    if track == "A":
+        ok = stable and boot["p2_5"] > 0 and (result["beta_first"] or 0) > 0 and (result["beta_second"] or 0) > 0
+        rows = [{"item": "A1 排序证据", "actual": f"beta {_fmt(result['beta'])}；区间 "
+                 f"[{_fmt(boot.get('p2_5'))}, {_fmt(boot.get('p97_5'))}]",
+                 "standard": "区间下界 > 0 且前后半期斜率均 > 0", "gap": "" if ok else "未达标",
+                 "source": "本次 evaluation.json"},
+                {"item": "下一步（仅当上一行达标）", "actual": "离线校准研究：某模型、某输入版本、亚盘同盘口",
+                 "standard": "在更晚、未参与定线或本次检验的新比赛上比较市场基线、现有融合与加入 A 的模型",
+                 "gap": "需新窗口与新计划；不能把分数改写成概率或按登记命中率再平移", "source": "计划 8.1"}]
+    else:
+        ok = stable and result["delta"] is not None and boot["p2_5"] > 0
+        rows = [{"item": "B1 稳健组与敏感组差异", "actual": f"delta {_fmt(result['delta'], True)}；{result['verdict']}",
+                 "standard": "区间下界 > 0", "gap": "" if ok else "未达标", "source": "本次 evaluation.json"},
+                {"item": "下一步（仅当上一行达标）", "actual": "离线筛选对照：保持相同价格与候选范围",
+                 "standard": "先证明新增检查相对现有政策筛选有增量",
+                 "gap": "同一组证据不能既改概率又上调 k", "source": "计划 8.2"}]
+    return rows + [
+        {"item": "独立融合准入", "actual": "未检验", "standard": "≥300 场时间外同场胜平负检验，其他玩法分市场 ≥100 场",
+         "gap": "研究用样本不能抵扣", "source": "决策分层计划 12.4"},
+        {"item": "价值策略准入", "actual": "无执行报价与成交凭证（本检验为参考价模拟）",
+         "standard": "≥100 笔同盘口、赛前可复核价格的独立已结算候选，含收益稳定性、金额与步长检查",
+         "gap": "缺执行价", "source": "决策分层计划 12.4"},
+        {"item": "启用 C", "actual": "未接入",
+         "standard": "首次正面结果先在新窗口复验；新计划列明唯一改变项、基线、范围、冻结样本、风险与撤回方法，"
+                     "并经用户单独批准", "gap": "需用户单独批准", "source": "计划 8.4"}]
+
+
+def _fmt(value, pct: bool = False) -> str:
+    if value is None:
+        return "—"
+    return f"{value:+.1%}" if pct else f"{value:+.4f}"
+
+
+def evaluation_md(lock: dict, cohort: dict, result: dict, revision: int) -> list[str]:
+    track = lock["track"]
+    md = [f"# 置信度研究检验 {lock['study_id']}（{track}，修订 {revision}）", "",
+          f"- 锁：{lock['lock_sha256'][:16]}，创建 {lock['created_utc']}，规则 {lock['rule_version']}，"
+          f"主指标 {lock['primary_metric']}",
+          f"- 组：{lock['group']['group_id']}（" + "；".join(
+              f"{k}={v}" for k, v in lock["group"]["fields"].items()) + "）",
+          f"- 窗口：{cohort['date_range'][0]} ~ {cohort['date_range'][1]}（UTC 开球日），"
+          f"{len(cohort['fixture_ids'])} 场；已证实无效 {cohort['void']} 场单列",
+          "- 参考价模拟：没有执行报价与成交凭证；走盘计入分母，PASS 不当作投注", ""]
+    if track == "A":
+        boot = result["bootstrap"]
+        hit = result["hit_rate_desc"]
+        model = result["model_scores"]
+        md += ["## A1 主检验：分数越高是否越能超过市场基线", "",
+               f"- 场数 {result['n']}，比赛日 {result['days']}；beta（每 5 分的结算值变化）{_fmt(result['beta'])}",
+               f"- 比赛日成组抽样：有效 {boot['valid']} 次（丢弃 {boot['discarded']}），"
+               f"2.5% {_fmt(boot['p2_5'])}，97.5% {_fmt(boot['p97_5'])}",
+               f"- 前半期 beta {_fmt(result['beta_first'])}，后半期 beta {_fmt(result['beta_second'])}",
+               f"- 结论：**{result['verdict']}**", "",
+               "## 次要描述（不能代替 A1）", "",
+               "| 分数段 | 场数 | 平均市场期望 m | 平均实际结算 r | 平均差值 r−m | 参考 ROI |",
+               "|---|---|---|---|---|---|"]
+        md += [f"| {b['bucket']} | {b['n']} | {_fmt(b['mean_m'])} | {_fmt(b['mean_r'])} | {_fmt(b['mean_y'])} | "
+               f"{_fmt(b['roi_ref'], True)} |" for b in result["buckets"]]
+        md += ["", f"- ≥60 与 <60 的平均差值之差（描述性对照）：{_fmt(result['ge60_minus_lt60'])}",
+               "- 方向命中率（半赢算中、半输算未中、走盘不计，仅描述）：" + ("—" if hit is None else f"{hit:.1%}"),
+               f"- 样本量：base_source {result['coverage']['base_source']}；support {result['coverage']['support']}；"
+               f"快照 {result['coverage']['snapshot']}",
+               f"- 独立模型：有 s_fund {model['n_fund']} 场，实际非零融合 {model['n_pooled_nonzero']} 场；"
+               f"Brier 差 s_fund−s_base {_fmt(model.get('s_fund_brier'))}、s_final−s_base "
+               f"{_fmt(model.get('s_final_brier'))}；Log loss 差 {_fmt(model.get('s_fund_logloss'))} / "
+               f"{_fmt(model.get('s_final_logloss'))}（负数表示改善）",
+               "- A1 有排序力、模型预测改善、参考收益为正是三条不同结论，任何一条都不能推出另两条", ""]
+    else:
+        boot = result["bootstrap"]
+        md += ["## B1 主检验：稳健组与敏感组的实际差异", "",
+               "| 组 | 场数 | 平均赔率 | 参考 ROI | 前半 | 后半 | 剔最大盈利 | 有基本面比例 | 平均市场基准 edge |",
+               "|---|---|---|---|---|---|---|---|---|"]
+        md += [f"| {name} | {g['n']} | {_fmt(g['mean_odds'])} | {_fmt(g['roi_ref'], True)} | "
+               f"{_fmt(g['roi_first'], True)} | {_fmt(g['roi_second'], True)} | {_fmt(g['roi_drop_best'], True)} | "
+               f"{_fmt(g['fund_share'], True)} | {_fmt(g['mean_edge_base'], True)} |"
+               for name, g in result["groups"].items()]
+        md += ["", f"- delta = 稳健 − 敏感：{_fmt(result['delta'], True)}；比赛日并集抽样有效 {boot.get('valid', 0)} 次，"
+               f"2.5% {_fmt(boot.get('p2_5'), True)}，97.5% {_fmt(boot.get('p97_5'), True)}",
+               f"- 结论：**{result['verdict']}**" + ("；⚠️ 两组参考 ROI 都为负" if result["both_losing"] else ""),
+               f"- 盘口分布：稳健 {result['groups']['robust']['lines']}；敏感 {result['groups']['sensitive']['lines']}",
+               "- 不同赔率构成与筛选条件都可能造成差异，不能据此宣称因果或把标签当作概率",
+               "- 分母流向：" + "；".join(f"{k} {v}" for k, v in sorted(cohort.get("flow", {}).items())), ""]
+    md += ["## 是否值得另做 C 试验", "", "| 项目 | 实际值 | 标准 | 缺口 | 证据来源 |", "|---|---|---|---|---|"]
+    md += [f"| {r['item']} | {r['actual']} | {r['standard']} | {r['gap'] or '—'} | {r['source']} |"
+           for r in c_checklist(track, result)]
+    return md + ["", "首版永远不修改生产选择、假设状态、推荐项或资金；本工具不接入 C。", ""]
+
+
+def cmd_evaluate(args) -> int:
+    store = Path(args.store)
+    lock, err = load_lock(store, args.study)
+    if lock is None:
+        return _fail(err)
+    loaded = _load_run(store, args.run)
+    if loaded is None:
+        return _fail(f"找不到盘点 runs/{args.run}（先运行 inventory）")
+    rows, _inputs = loaded
+    study = study_window(rows, lock)
+    prog = study["progress"]
+    print(f"研究 {lock['study_id']}（{lock['track']}）进度：入组 {prog['entrants']}/{prog['target_n']} 场，"
+          f"比赛日 {prog['days']}/{prog['min_days']}，分组计数 {prog['per_group']}（每组至少 {prog['min_per_group']}）")
+    print(f"排除：{prog['excluded'] or '无'}；已证实无效 {prog['void']}；截断日 {prog['cutoff_day'] or '未到'}")
+    if not any(_scope(r, lock) for r in rows):
+        print("当前盘点没有该组的记录（版本或配置不一致的记录不会混入）")
+    window = study["window"]
+    if not study["complete"]:
+        print("检验窗未完整：只报告进度，不显示结果")
+        return 0
+    scores, pending = _scores_for(store, window)
+    if pending:
+        print(f"窗口内 {len(pending)} 场缺核对后的常规时间比分（先运行 scores）；存在未判定的早期缺口，不显示结果")
+        return 0
+    if not args.reveal:
+        print("检验窗已完整；确认揭晓后加 --reveal 计算一次")
+        return 0
+    digest = confidence.sha256_hex(confidence.canonical_json(
+        {str(fid): list(scores[fid]) for fid in sorted(scores)}).encode("utf-8"))
+    cohort = {"lock_sha256": lock["lock_sha256"], "track": lock["track"],
+              "date_range": [_day(window[0]["kickoff_utc"]), _day(window[-1]["kickoff_utc"])],
+              "record_ids": [r["record_id"] for r in window], "fixture_ids": [r["fixture_id"] for r in window],
+              "excluded": prog["excluded"], "void": prog["void"], "results_sha256": digest, "run": args.run}
+    if lock["track"] == "B":
+        cohort["flow"] = b_flow(rows, lock, window)
+    folder = store / "evaluations" / lock["study_id"]
+    saved_path = folder / "cohort.json"
+    revision = 1
+    if saved_path.is_file():
+        saved = json.loads(saved_path.read_text(encoding="utf-8"))
+        if (saved["lock_sha256"], saved["record_ids"]) != (cohort["lock_sha256"], cohort["record_ids"]):
+            print("已揭晓的窗口与本次计算不同（新报告到达或版本变化）：保留原结论，不改写")
+            return 0
+        cohort = {**saved, "results_sha256": digest}
+        revisions = sorted(folder.glob("evaluation.r*.json"), key=lambda p: int(p.stem.rsplit(".r", 1)[1]))
+        last = json.loads((revisions[-1] if revisions else folder / "evaluation.json").read_text(encoding="utf-8"))
+        if last["results_sha256"] == digest:
+            print(f"已揭晓，比分未变：见 evaluations/{lock['study_id']}/")
+            return 0
+        revision = len(revisions) + 2                     # 比分订正：新修订号，保留初版
+    result = evaluate_a(window, scores, lock) if lock["track"] == "A" else evaluate_b(window, scores, lock)
+    body = {"revision": revision, "results_sha256": digest, "lock_sha256": lock["lock_sha256"],
+            "result": result, "c_checklist": c_checklist(lock["track"], result)}
+    suffix = "" if revision == 1 else f".r{revision}"
+    if revision == 1:
+        confidence.write_once(saved_path, (confidence.canonical_json(cohort) + "\n").encode("utf-8"))
+    confidence.write_once(folder / f"evaluation{suffix}.json",
+                          (json.dumps(body, ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
+    confidence.write_once(folder / f"evaluation{suffix}.md",
+                          "\n".join(evaluation_md(lock, cohort, result, revision)).encode("utf-8"))
+    print(f"已揭晓：evaluations/{lock['study_id']}/evaluation{suffix}.md")
+    return 0
+
+
 # ─── CLI ─────────────────────────────────────────────────────────────────────
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
@@ -1014,6 +1584,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fetch", action="store_true", help="允许请求比分接口（须给 --limit）")
     p.add_argument("--limit", type=int, default=None, help="--fetch 时本次最多处理的比赛数")
     p.set_defaults(func=cmd_scores)
+    p = sub.add_parser("register", help="打印研究方案草案；--commit-lock 才创建本地锁文件")
+    p.add_argument("--store", required=True)
+    p.add_argument("--run", required=True, help="提供 groups.json 的盘点名")
+    p.add_argument("--study", required=True, help="研究 ID（锁文件名）")
+    p.add_argument("--track", required=True, choices=["A", "B"])
+    p.add_argument("--group", required=True, help="groups.json 里的真实 group_id")
+    p.add_argument("--target-n", type=int, default=DEFAULTS["target_n"])
+    p.add_argument("--min-days", type=int, default=DEFAULTS["min_days"])
+    p.add_argument("--min-per-group", type=int, default=None, help="默认 A 10、B 20")
+    p.add_argument("--seed", type=int, default=DEFAULTS["seed"])
+    p.add_argument("--reps", type=int, default=DEFAULTS["reps"])
+    p.add_argument("--commit-lock", action="store_true", help="用户确认后才加：创建锁文件（不做 git commit）")
+    p.set_defaults(func=cmd_register)
+    p = sub.add_parser("evaluate", help="按锁文件报告进度；窗口完整后 --reveal 计算一次")
+    p.add_argument("--store", required=True)
+    p.add_argument("--run", required=True, help="最新盘点名")
+    p.add_argument("--study", required=True)
+    p.add_argument("--reveal", action="store_true")
+    p.set_defaults(func=cmd_evaluate)
     return ap
 
 
