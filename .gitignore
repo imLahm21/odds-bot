@@ -63,3 +63,7 @@ CLAUDE_rules_audit.md
 # 本地 Jev 更新计划副本
 jev调用.md
 jev调研.md
+
+# 任务计划、方案与本地工作文档（只留本地，不进公开仓库）；docs/screenshots/ 供 README 使用，照常提交
+docs/*
+!docs/screenshots/
