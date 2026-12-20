@@ -375,9 +375,9 @@ def _play_key(text: str) -> str:
     return re.sub(r"\s+", " ", bt._plain(text)).strip()
 
 
-def verify_lean(text: str, lean: dict, home: str, away: str) -> tuple[str, list[str], float | None]:
+def verify_lean(text: str, lean: dict, home: str, away: str) -> tuple[str, list[str], dict | None]:
     """影子倾向必须能在第 8 节原表里按原始 ID 找到唯一一行，玩法与展示精度赔率一致，
-    且是表首一对互为镜像的让球主线。返回 (verified|main_line_unverified, 原因, 原表赔率)。"""
+    且是表首一对互为镜像的让球主线。返回 (verified|main_line_unverified, 原因, 原表那一行)。"""
     tables = bt.section8_tables(bt._section(text, "8"), home, away)
     if not tables:
         return "main_line_unverified", ["no_table"], None
@@ -390,12 +390,12 @@ def verify_lean(text: str, lean: dict, home: str, away: str) -> tuple[str, list[
     checked = [(rows, row, _row_reasons(rows, row, lean, home, away)) for rows, row in hits]
     full = [(rows, row) for rows, row, reasons in checked if not reasons]
     if len({(r["play"], r["odds"]) for _rows, r in full}) == 1:
-        return "verified", [], full[0][1]["odds"]          # 唯一可证明匹配（多张相同表视为同一行）
+        return "verified", [], full[0][1]                  # 唯一可证明匹配（多张相同表视为同一行）
     if full:
         return "main_line_unverified", ["id_ambiguous"], None
     if len(checked) > 1:
         return "main_line_unverified", ["id_ambiguous"], None
-    return "main_line_unverified", checked[0][2], checked[0][1]["odds"]
+    return "main_line_unverified", checked[0][2], checked[0][1]
 
 
 def _row_reasons(rows: list[dict], row: dict, lean: dict, home: str, away: str) -> list[str]:
@@ -414,6 +414,97 @@ def _row_reasons(rows: list[dict], row: dict, lean: dict, home: str, away: str) 
     if not mirrored or not any(r is row for r in pair):
         reasons.append("not_main_pair")
     return reasons
+
+
+# ─── A 与 V2 对齐、两者关系（计划第 5 节）─────────────────────────────────────
+_CLS_TO_V2 = {"ah": "ah", "1x2": "h2h", "ou": "ou", "tt_home": "ou_home", "tt_away": "ou_away", "btts": "btts"}
+_LINED = ("ah", "ou", "ou_home", "ou_away")
+
+
+def cls_key(cls: dict | None) -> list | None:
+    """classify_play 的结构化结果 → V2 主键 [market, side, line]（选中方有符号盘口）。"""
+    if not cls or cls.get("market") not in _CLS_TO_V2:
+        return None
+    market = _CLS_TO_V2[cls["market"]]
+    return [market, cls.get("side"), float(cls["line"]) if market in _LINED else None]
+
+
+def _same_key(a: list | None, b: list | None) -> bool:
+    if not a or not b or a[0] != b[0] or a[1] != b[1]:
+        return False
+    return (a[2] is None and b[2] is None) or (
+        a[2] is not None and b[2] is not None and abs(float(a[2]) - float(b[2])) < 1e-9)
+
+
+def align_a(a: dict, pricing: dict | None) -> dict:
+    """在 pricing_v2.rows 里按保留正负号的玩法文本找唯一一行，并与 classify_play 的结构化结果核对。
+    冲突或多行 ambiguous_key，无对应行 unmatched_line，不就近替换盘口。只记录，不改 A 原始分数。"""
+    from bot.typesafe_decisions import play_match_key
+    out = {"status": "no_pricing_v2", "reasons": [], "key": None, "v2_main_changed": False}
+    if a.get("status") != "verified":
+        out["reasons"].append("main_line_unverified")
+    if not isinstance(pricing, dict):
+        out["reasons"].append("no_pricing_v2")
+        return out
+    rows = [r for r in (pricing.get("rows") or []) if isinstance(r, dict)]
+    want = play_match_key(a["play"])
+    hits = [r for r in rows if play_match_key(str(r.get("play") or "")) == want]
+    key = cls_key(a.get("cls"))
+    if len(hits) != 1:
+        out["status"] = "ambiguous_key" if hits else "unmatched_line"
+        out["reasons"].append(out["status"])
+        return out
+    row = hits[0]
+    v2_key = [row.get("market"), row.get("side"), row.get("line")]
+    if not _same_key(key, v2_key):
+        out["status"] = "ambiguous_key"
+        out["reasons"].append("ambiguous_key")
+        return out
+    s_base = confidence.clean_states(row.get("s_base"))
+    s_fund = confidence.clean_states(row.get("s_fund"))
+    s_final = confidence.clean_states(row.get("s_final"))
+    m = confidence.direction_value(s_base)
+    fund_m = confidence.direction_value(s_fund)
+    if m is None or fund_m is None:
+        support = "unknown"
+    else:
+        diff = fund_m - m
+        support = "fund_more_positive" if diff > 1e-9 else "fund_less_positive" if diff < -1e-9 else "equal"
+    pinput = pricing.get("input") if isinstance(pricing.get("input"), dict) else {}
+    out.update({
+        "status": "matched", "key": v2_key, "id": row.get("id"),
+        "v2_main_changed": not any(r is row for r in rows[:2]),
+        "odds_ref": row.get("odds_ref"), "book": row.get("book"), "p_market": row.get("p_market"),
+        "s_base": s_base, "s_fund": s_fund, "s_final": s_final, "base_source": row.get("base_source"),
+        "pool_status": row.get("pool_status"), "weight_effective": pinput.get("weight_effective"),
+        "m": m, "support": support})
+    if row.get("s_base") is not None and s_base is None:
+        out["reasons"].append("bad_states")
+    if out["v2_main_changed"]:
+        out["reasons"].append("v2_main_changed")
+    return out
+
+
+def relation(a: dict | None, final: dict | None, b: dict, home: str, away: str) -> str:
+    """A 与正式选项的关系，按 no_a / pass / unaligned / same / opposite / other 顺序取第一个。
+    只按玩法主键比较，不按跨表的 C 编号。opposite 仅指同场同亚盘、主客相反且有符号盘口互为相反数。"""
+    if a is None:
+        return "no_a"
+    if final and final.get("pass") is True:
+        return "pass"
+    if not final:
+        return "unaligned"
+    a_key = a.get("v2", {}).get("key") if a.get("v2", {}).get("status") == "matched" else (
+        cls_key(a.get("cls")) if a.get("status") == "verified" else None)
+    f_key = b.get("key") or cls_key(bt.classify_play(str(final.get("play") or ""), home, away))
+    if not a_key or not f_key:
+        return "unaligned"
+    if _same_key(a_key, f_key):
+        return "same"
+    if (a_key[0] == f_key[0] == "ah" and a_key[1] != f_key[1] and a_key[2] is not None
+            and f_key[2] is not None and abs(float(a_key[2]) + float(f_key[2])) < 1e-9):
+        return "opposite"
+    return "other"
 
 
 # ─── inventory ───────────────────────────────────────────────────────────────
@@ -571,8 +662,10 @@ def derive(record_id: str, env: dict, sources: Sources, db: Path | None) -> tupl
     if lean is None and "lean" in final:
         gap("a", "lean_invalid", fixture_id)
     if lean is not None:
-        a_status, reasons, odds_table = verify_lean(text, lean, home, away)
-        a = {"id": lean["id"], "play": lean["play"], "odds_a": lean["odds"], "odds_table": odds_table,
+        a_status, reasons, table_row = verify_lean(text, lean, home, away)
+        a = {"id": lean["id"], "play": lean["play"], "odds_a": lean["odds"],
+             "odds_table": (table_row or {}).get("odds"),
+             "p_market_display": (table_row or {}).get("p_market"),
              "conf": lean["conf"], "cls": bt.classify_play(lean["play"], home, away),
              "status": a_status, "reasons": reasons}
         for reason in reasons:
@@ -599,6 +692,16 @@ def derive(record_id: str, env: dict, sources: Sources, db: Path | None) -> tupl
         "final_status": status, "final": {k: final.get(k) for k in FINAL_FIELDS} if status == "ok" else None,
         "a": a,
     }
+    # P1：A 与 V2 对齐（第 5 节）、B 正式选项复核（第 6 节）、观察第一名与两者关系。A、B 互不读取对方。
+    if a is not None:
+        a["v2"] = align_a(a, pricing)
+        for reason in a["v2"]["reasons"]:
+            gap("a_v2", reason, fixture_id)
+    row["b"] = confidence.describe_selection(final if status == "ok" else None)
+    top = obs.get("top") if isinstance(obs.get("top"), dict) else None
+    row["observation_top"] = ({"id": top.get("id"), "key": top.get("key"), "play": top.get("play")}
+                              if top else None)
+    row["relation"] = relation(a, row["final"], row["b"], home, away)
     row["analysis_group"] = {k: row[k] for k in A_GROUP_FIELDS}
     return row, gaps
 
@@ -704,8 +807,22 @@ def inventory_md(rows: list[dict], gaps: list[dict], record_issues: Counter, run
            f"- 有效定稿 {len(finals)} 份：PASS {sum(r['final']['pass'] is True for r in finals)}，"
            f"探索 {sum(r['final']['tier'] == 'explore' for r in finals)}，"
            f"价值 {sum(r['final']['tier'] == 'value' for r in finals)}",
-           f"- 正式选中 ID 与影子倾向同 ID 且非 PASS {sum(bool(r['a']) and r['final']['pass'] is False and r['final']['selected_id'] == r['a']['id'] for r in finals)} 份"
-           "（同一张表内比较，不跨表）",
+           "- A 与正式选项关系（按玩法主键，不按跨表编号）：" + "；".join(
+               f"{k} {v}" for k, v in sorted(Counter(r["relation"] for r in rows).items())), ""]
+    md += ["## 4b. A 与 V2 对齐覆盖（分母 = 含 A 的记录）", "",
+           f"- 含 A {len(lean_rows)} 份：" + ("；".join(f"{k} {v}" for k, v in sorted(Counter(
+               r["a"]["v2"]["status"] for r in lean_rows).items())) or "无"),
+           f"- V2 主线已变 {sum(r['a']['v2']['v2_main_changed'] for r in lean_rows)} 份；"
+           "独立模型相对市场：" + ("；".join(f"{k} {v}" for k, v in sorted(Counter(
+               r["a"]["v2"].get("support", "unknown") for r in lean_rows
+               if r["a"]["v2"]["status"] == "matched").items())) or "无"),
+           "", "## 4c. B 正式选项复核（分母 = 全部记录，b_version 见各行）", "",
+           "- 状态：" + "；".join(f"{k} {v}" for k, v in sorted(Counter(
+               r["b"]["status"] for r in rows).items())),
+           "- 可评级玩法（有 V2 主键）：" + ("；".join(f"{k} {v}" for k, v in sorted(Counter(
+               r["b"]["key"][0] for r in rows if r["b"].get("key")).items())) or "无"),
+           f"- 观察第一名与正式选项不同 {sum(bool(r['observation_top']) and r['observation_top'].get('key') != r['b'].get('key') for r in rows)} 份"
+           "（只作对照，不补选、不替代正式选项）",
            "", "## 5. 赛果可用性（只计数）", ""]
     for label, subset in (("全部记录", rows), ("历史代表", [r for r in rows if r["primary"]])):
         status = Counter(r.get("result_status") or "no_fixture_id" for r in subset)

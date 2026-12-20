@@ -1696,9 +1696,9 @@ def apply_selection(report: str, selection: DecisionSelection) -> str:
     return report[:start] + "\n".join(output) + report[end:]
 
 
-def read_final_decision(report: str) -> dict[str, Any] | None:
-    """读取 apply_selection 写入的 decision_final，转成 extract_decision 契约。
-    字段缺失或越界一律返回 None，由调用方走既有解析/LLM 路径。"""
+def read_final_payload(report: str) -> dict[str, Any] | None:
+    """最后一条 decision_final/1 的完整字典（末条损坏不回退到更早的定稿）；没有或不合法返回 None。
+    研究功能必须读完整 payload，不用会精简字段的 read_final_decision，也不调 extract_decision。"""
     matches = list(_DECISION_FINAL_RE.finditer(report or ""))
     if not matches:
         return None
@@ -1707,6 +1707,15 @@ def read_final_decision(report: str) -> dict[str, Any] | None:
     except json.JSONDecodeError:
         return None
     if not isinstance(data, dict) or data.get("schema") != "decision_final/1":
+        return None
+    return data
+
+
+def read_final_decision(report: str) -> dict[str, Any] | None:
+    """读取 apply_selection 写入的 decision_final，转成 extract_decision 契约。
+    字段缺失或越界一律返回 None，由调用方走既有解析/LLM 路径。"""
+    data = read_final_payload(report)
+    if data is None:
         return None
     evidence = data.get("evidence")
     if evidence not in _EVIDENCE_LABELS:
@@ -1751,14 +1760,8 @@ def read_final_decision(report: str) -> dict[str, Any] | None:
 
 def read_pricing_v2(report: str) -> dict[str, Any] | None:
     """最后一条 decision_final 里的 pricing_v2 对象；没有或不合法返回 None。"""
-    matches = list(_DECISION_FINAL_RE.finditer(report or ""))
-    if not matches:
-        return None
-    try:
-        data = json.loads(matches[-1].group(1))
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(data, dict) or data.get("schema") != "decision_final/1":
+    data = read_final_payload(report)
+    if data is None:
         return None
     pricing = data.get("pricing_v2")
     return pricing if isinstance(pricing, dict) else None
@@ -2129,14 +2132,19 @@ def _obs_row(cid: str, row: Any) -> dict[str, Any]:
             "edge_stress": row.edge_stress, "edge_loo": row.edge_loo}
 
 
+def play_match_key(play: str) -> str:
+    """跨表对齐玩法文本的键：保留正负号（主 −0.25 与客 +0.25 不同），不用会抹掉符号的 _normalized_play。"""
+    return _header_key(play).replace("−", "-")
+
+
 def _final_match(final: DecisionSelection | None, rows: list, top: dict | None) -> dict[str, Any]:
     """旧定稿与观察第一名按 key 对齐；旧文本追加项无法匹配时列 old_only，不猜。"""
     if final is None:
         return {"status": "no_final"}
     if final.candidate is None:
         return {"status": "final_pass", "same": top is None}
-    wanted = _header_key(final.candidate.play).replace("−", "-")
-    hits = [r for r in rows if _header_key(r.play).replace("−", "-") == wanted]
+    wanted = play_match_key(final.candidate.play)
+    hits = [r for r in rows if play_match_key(r.play) == wanted]
     if len(hits) != 1:
         return {"status": "old_only", "final_play": final.candidate.play, "same": False}
     key = _key_list(hits[0].key)

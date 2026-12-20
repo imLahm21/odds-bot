@@ -34,7 +34,7 @@ from dotenv import load_dotenv
 
 from . import (config, db, api_client, analyzer, llm_client, multi_analyzer,
                ghost_publish, wechat_publish, lesson_archive, report_paths,
-               full_model_ui, focus)
+               full_model_ui, focus, confidence)
 
 load_dotenv()
 log = logging.getLogger("odds_bot.tgbot")
@@ -1155,8 +1155,9 @@ def _build_csv(fid: int):
         ])
     meta = {"home": home, "away": away, "league": league,
             "kick_cst": kick_cst, "rows": len(rows)}
-    if config.DECISION_V2_MODE != "off" and fx:
-        # 新版定价输入：比赛 ID、联赛、赛季与开球 UTC（CSV 仍保持 19 列）
+    if (config.DECISION_V2_MODE != "off" or config.CONFIDENCE_MODE != "off") and fx:
+        # 新版定价输入 / 置信度研究记录：比赛 ID、联赛、赛季与开球 UTC（只补 meta，CSV 仍保持 19 列；
+        # 是否计算新版定价仍只看 _pricing_kwargs 里的 config.decision_v2_mode()）
         meta.update({"fid": fid, "commence_utc": fx[3], "league_id": fx[6], "season": fx[7]})
     # 同节点时间一致性（审查第 7 项）：SQL 按 (节点,公司,市场,盘口) 各取最新行，
     # 并非为整个节点选共同快照。某公司/某条线较早停更时，其旧报价会与其他分组的
@@ -2772,9 +2773,13 @@ def _run_sop(chat_id: int, fid: int, extra_instruction: str = "",
         send(chat_id, "❌ 精算未产出报告，请稍后重试。")
         return
     report = fundamentals.attach_snapshot_ref(report, fund_flags)
+    # 置信度研究：同一份原稿存档一次；附注只拼在 TG 显示文本后，不写回 report
+    research_note = confidence.record_prediction(
+        report, kind="analyze", fixture_id=fid, meta=meta, admin=not _visitor,
+        extra_instruction=extra_instruction)
     if msg_id:
         edit_text(chat_id, msg_id, title + "\n\n✅ 全部 7 步完成，报告如下：", _NO_KB)
-    _send_long(chat_id, _md_to_tg(report))   # TG 显示纯文本；归档仍用原始 report
+    _send_long(chat_id, _md_to_tg(report) + research_note)   # TG 显示纯文本；归档仍用原始 report
     path = _archive_report(meta, report, chat_id=chat_id)
     if path:
         send(chat_id, f"📁 报告已归档：{path}")
@@ -2928,8 +2933,11 @@ def _run_multi_sop(chat_id: int, fid: int, extra_instruction: str = "",
                    + f"\n{statuses['synthesis']} 最终合并模型链"
                    + f"\n{statuses['audit']} 最终审计模型链", _NO_KB)
     report = fundamentals.attach_snapshot_ref(report, fund_flags)
+    research_note = confidence.record_prediction(
+        report, kind="consult", fixture_id=fid, meta=meta, admin=True,
+        extra_instruction=extra_instruction)
     _send_audit_notice(chat_id, summary.get("audit"))
-    _send_long(chat_id, _md_to_tg(report))
+    _send_long(chat_id, _md_to_tg(report) + research_note)
     path = _archive_report(meta, report, suffix="consult", chat_id=chat_id)
     if path:
         send(chat_id, f"📁 全模型精算报告已归档：{path}")
@@ -2997,6 +3005,9 @@ def _analyze_leg(chat_id: int, fid: int, effort: str,
             return None, meta
     if report:
         report = fundamentals.attach_snapshot_ref(report, fund_flags)
+        # 串关单腿只存档，不产生附注，也绝不把研究结果传给串关裁判
+        confidence.record_prediction(report, kind="parlay_leg", fixture_id=fid, meta=meta,
+                                     admin=not _visitor)
     return report, meta
 
 
