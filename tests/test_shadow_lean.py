@@ -429,6 +429,7 @@ class TestLeanBacktest(unittest.TestCase):
             rows.append({"path": f"report/{day}/Arsenal_vs_Chelsea_report.md",
                          "kickoff_date": day, "home": "Arsenal", "away": "Chelsea",
                          "has_final": True, "writer_model": "gpt-6-astra-cpa",
+                         "input_version": "fund/1", "lean_version": "lean/1",
                          "lean": {"id": "C01", "play": "让球 Arsenal -0.5", "odds": 1.93,
                                   "conf": conf(i)},
                          "lean_cls": {"market": "ah", "side": "home", "line": -0.5},
@@ -449,7 +450,7 @@ class TestLeanBacktest(unittest.TestCase):
             self.assertNotIn("ROI", text)
             self.assertNotIn("roi", text.lower())
         self.assertIn("H-CONF01", tested)
-        self.assertIn("**结论：", tested)
+        self.assertIn("**结论（旧版历史复核）：", tested)
         self.assertIn("仅作描述，不据此调整检验线", tested)
 
     def test_17b_no_samples_finishes_normally(self):
