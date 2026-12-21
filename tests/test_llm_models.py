@@ -1617,7 +1617,7 @@ class TestModelProfile(unittest.TestCase):
         runtime["fallback_heavy"] = ""
         sent_payloads = []
 
-        def fake_stream(ep, payload, first_byte_to, idle_to, retries):
+        def fake_stream(ep, payload, first_byte_to, idle_to, retries, ctl=None):
             sent_payloads.append(payload)
             yield (llm_client._USAGE_EVENT, {
                 "prompt_tokens": 267943,
@@ -1691,7 +1691,7 @@ class TestModelProfile(unittest.TestCase):
         runtime["fallback_heavy_visitor"] = "gpt-6-astra"
         routed = []
 
-        def fake_stream(ep, payload, first_byte_to, idle_to, retries):
+        def fake_stream(ep, payload, first_byte_to, idle_to, retries, ctl=None):
             routed.append(payload["model"])
             yield ("done", "ok")
 
@@ -1718,7 +1718,7 @@ class TestModelProfile(unittest.TestCase):
         breakers = [_FakeBreaker() for _ in endpoints]
         calls = []
 
-        def fake_stream(ep, payload, first_byte_to, idle_to, retries):
+        def fake_stream(ep, payload, first_byte_to, idle_to, retries, ctl=None):
             calls.append((payload["model"],
                           payload.get("reasoning_effort")))
             if payload["model"] == "gpt-6-astra":
@@ -1758,7 +1758,7 @@ class TestModelProfile(unittest.TestCase):
         runtime["fallback_heavy"] = "glm-5.3"
         calls = []
 
-        def fake_stream(ep, payload, first_byte_to, idle_to, retries):
+        def fake_stream(ep, payload, first_byte_to, idle_to, retries, ctl=None):
             calls.append((ep["label"], payload["model"],
                           payload.get("max_tokens"),
                           payload.get("reasoning_effort")))
@@ -1805,7 +1805,7 @@ class TestModelProfile(unittest.TestCase):
         runtime["fallback_heavy"] = "glm-5.3"
         routed = []
 
-        def fake_stream(ep, payload, first_byte_to, idle_to, retries):
+        def fake_stream(ep, payload, first_byte_to, idle_to, retries, ctl=None):
             routed.append(payload["model"])
             yield ("delta", "部分正文")
             yield (llm_client._TOKEN_EXHAUSTED_EVENT,
@@ -1840,7 +1840,7 @@ class TestModelProfile(unittest.TestCase):
         runtime["model_heavy"] = "gpt-6-astra"
         runtime["fallback_heavy"] = "gpt-5.6-sol"
 
-        def fake_stream(ep, payload, first_byte_to, idle_to, retries):
+        def fake_stream(ep, payload, first_byte_to, idle_to, retries, ctl=None):
             yield ("delta", "已经吐出的正文")
             yield ("error", "读取中断")
 

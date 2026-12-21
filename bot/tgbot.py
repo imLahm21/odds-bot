@@ -21,12 +21,15 @@ Telegram bot —— 实时操控关注的联赛/庄家 + 查询数据
 
 import os
 import re
+import json
 import time
 import uuid
 import logging
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass
 from html import escape as _html_escape, unescape as _html_unescape
 
 import requests
@@ -132,41 +135,247 @@ _analysis_pool = ThreadPoolExecutor(max_workers=_ANALYSIS_MAX_CONCURRENT,
 # 复盘不赶时效：全部进单线程队列一场一场跑，不占精算的并行名额；
 # 有精算在跑或在排队时，下一场复盘先让路（已经开跑的那场不打断）。
 _REVIEW_KINDS = frozenset({"复盘", "全模型复盘"})
-_STAGGER_KINDS = frozenset({"精算", "全模型精算"})
+# 提交时错峰只剩普通精算：全模型专家按各自实际端点限流，不再按普通面板的重档主模型
+# 推断整组专家的预热分组；CPA GPT 的已验证模型改在发包层按实际发出时刻错峰（见 _stagger_delay）。
+_STAGGER_KINDS = frozenset({"精算"})
 _REVIEW_MAX_QUEUED_PER_CHAT = 20
 _REVIEW_YIELD_POLL_SECONDS = 5
 _review_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="review")
+# 全模型精算：全局同时推进 config.FULL_CONSULT_MAX_ACTIVE 场，其余在进分析池之前排队
+# （等待中的全模型任务不占分析线程，也不占普通精算的模型名额）。
+_FULL_CONSULT_KIND = "全模型精算"
 
-# 进行中的分析任务：task_id -> {"chat_id", "cancel": Event, "kind": "精算"/"复盘"}。
+# 进行中的分析任务：task_id -> 任务记录（字段见 _submit_analysis）。
 # 按 task_id（非 chat_id）做键，故【同一 chat 可并行多个】分析；每个任务的
 # 停止按钮带自己的 task_id（stopan:<task_id>），点哪个停哪个、互不影响。
 # 停止键置位对应 Event，分析循环每收到一块流式数据就检查、置位则收尾退出。
+# 任务身份 identity（chat、类型、场次、强度、规范化侧重、复盘子模式）只用于查重；
+# task_id 每次执行唯一，不作查重键。
+# state：queued（等线程池）/ waiting（全模型等名额）/ running / stopping（已请求停止、尚未退出）
+#        / delivering（已进入不可撤销的正式交付）。
 _analysis_tasks: dict[str, dict] = {}
 _analysis_lock = threading.Lock()
-# 缓存预热：授权组 -> 本批领头场发出的 monotonic 时刻
+# 全模型精算等待队列：按（已知开球时间升序，到达序号）补位；由 _analysis_lock 保护
+_full_waiting: list[str] = []
+_task_seq = [0]
+# 缓存预热（旧路径，非发包层错峰的组/模型）：授权组 -> 本批领头场发出的 monotonic 时刻
 _warmup_leader_at: dict[str, float] = {}
 
 # 清空内联键盘的常量（收尾时移除「停止」按钮）
 _NO_KB = {"inline_keyboard": []}
 
+_TASK_STATE_ZH = {"queued": "排队中", "waiting": "等待全模型名额", "running": "运行中",
+                  "stopping": "停止中", "delivering": "正在送达"}
+
+
+@dataclass(frozen=True)
+class SubmitResult:
+    """_submit_analysis 的结果。status：accepted（新建）/ duplicate（同参任务已在排队或运行）
+    / full（名额已满）/ failed（提交线程池失败）。accepted 与 duplicate 带 task_id。
+    禁止按真假值判断（会把重复误当成功新建），一律按 status 判断。"""
+    status: str
+    task_id: str | None = None
+    state: str = ""
+
+    def __bool__(self) -> bool:
+        raise TypeError("SubmitResult 须按 .status 判断（accepted/duplicate/full/failed）")
+
+
+def _normalize_focus(text: str) -> str:
+    """侧重规范化（查重用）：复用 focus.parse 与 focus.encode 的固定模式顺序，自由文字原样保留。"""
+    parsed = focus.parse(text or "")
+    return focus.encode(parsed.modes, parsed.text)
+
+
+def _task_identity(chat_id: int, kind: str, params: dict) -> tuple:
+    """任务身份：同 chat、同类型、同场次（串关为有序三腿）、同强度、同规范化侧重、同复盘子模式。"""
+    return (chat_id, kind, params.get("fid"), tuple(params.get("fids") or ()),
+            params.get("effort") or "",
+            _normalize_focus(params.get("extra_instruction") or ""),
+            params.get("sub_mode") or "")
+
+
+def _submit_reply(result: SubmitResult, accepted: str, kind: str = "") -> str:
+    """提交结果对应的用户提示：满额与重复分开说明。"""
+    if result.status == "accepted":
+        return accepted
+    if result.status == "duplicate":
+        state = _TASK_STATE_ZH.get(result.state, result.state or "进行中")
+        return f"该场相同任务已在排队或运行（{state}），未重复提交。"
+    if result.status == "full":
+        limit = (_REVIEW_MAX_QUEUED_PER_CHAT if kind in _REVIEW_KINDS
+                 else _ANALYSIS_MAX_PER_CHAT)
+        return f"并行分析已达上限（{limit}），请先停止一个或等待"
+    return "提交失败，请稍后重试"
+
 
 def _analysis_count_for_chat(chat_id: int, review: bool = False) -> int:
-    """该 chat 当前进行中/排队中的任务数（调用方须持 _analysis_lock）。
+    """该 chat 当前登记中（排队、等名额、运行、停止中、送达中）的任务数（调用方须持 _analysis_lock）。
     review=True 只数复盘，否则只数非复盘——两类名额互不占用。"""
     return sum(1 for t in _analysis_tasks.values()
                if t["chat_id"] == chat_id
                and (t["kind"] in _REVIEW_KINDS) == review)
 
 
-def _analysis_cancel(task_id: str) -> str | None:
-    """请求中断指定 task_id 的分析任务：置位其 cancel 事件。
-    返回被中断任务的类型（用于提示），无此任务返回 None。"""
+def _find_duplicate(identity: tuple) -> tuple[str, dict] | None:
+    """同身份且未在停止中的已登记任务（调用方须持 _analysis_lock）。
+    已请求停止的任务不挡重新提交（它仍占名额，直到真正退出）。"""
+    for tid, t in _analysis_tasks.items():
+        if t["identity"] == identity and t["state"] != "stopping":
+            return tid, t
+    return None
+
+
+def _full_active_count_locked() -> int:
+    """正在推进（非等待）的全模型精算场数（调用方须持 _analysis_lock）。"""
+    return sum(1 for t in _analysis_tasks.values()
+               if t["kind"] == _FULL_CONSULT_KIND and t["state"] != "waiting")
+
+
+def _full_admit_locked() -> list[str]:
+    """全模型名额空出时按（已知开球时间升序、未知排后，再按到达序号）补入等待任务，
+    返回需要提交分析池的 task_id（调用方须持 _analysis_lock，并在锁外提交）。"""
+    limit = max(1, int(config.FULL_CONSULT_MAX_ACTIVE))
+    _full_waiting.sort(key=lambda tid: _analysis_tasks[tid]["order"]
+                       if tid in _analysis_tasks else (float("inf"), 0))
+    admitted = []
+    while _full_waiting and _full_active_count_locked() < limit:
+        tid = _full_waiting.pop(0)
+        rec = _analysis_tasks.get(tid)
+        if rec is None or rec["cancel"].is_set():
+            continue
+        rec["state"] = "queued"
+        admitted.append(tid)
+    return admitted
+
+
+def _release_task(task_id: str, rec: dict | None = None) -> None:
+    """按 task_id 清理登记；rec 给定时只删同一条记录（不误删重开的任务）。
+    全模型精算退出后补入下一场等待任务。"""
+    with _analysis_lock:
+        cur = _analysis_tasks.get(task_id)
+        if cur is None or (rec is not None and cur is not rec):
+            return
+        _analysis_tasks.pop(task_id, None)
+        if task_id in _full_waiting:
+            _full_waiting.remove(task_id)
+        admitted = _full_admit_locked() if cur["kind"] == _FULL_CONSULT_KIND else []
+    for tid in admitted:
+        _start_task(tid)
+
+
+def _start_task(task_id: str) -> None:
+    """把已登记任务提交到它的线程池（锁外调用）。受理消息发出前不提交（由受理方补提），
+    同一任务只提交一次；提交失败按 task_id 清理并告知用户。"""
+    with _analysis_lock:
+        rec = _analysis_tasks.get(task_id)
+        if rec is None or not rec["ready"] or rec["dispatched"]:
+            return
+        rec["dispatched"] = True
+        pool, runner = rec["pool"], rec["runner"]
+    try:
+        future = pool.submit(runner)
+    except Exception:  # noqa: BLE001 — 线程池已关闭等
+        log.exception("提交分析任务失败 task=%s kind=%s", task_id, rec["kind"])
+        _release_task(task_id, rec)
+        _notify_task(rec, f"❌ {rec['kind']}提交失败，请稍后重试。")
+        return
+    with _analysis_lock:
+        if _analysis_tasks.get(task_id) is rec:
+            rec["future"] = future
+
+
+def _analysis_cancel(task_id: str, chat_id: int | None = None) -> str | None:
+    """请求中断指定 task_id 的分析任务，返回任务类型；无此任务（或不属于该 chat）返回 None。
+    - 等全模型名额 / 尚未开跑的排队任务：直接撤销并移除登记，不会发出任何模型请求；
+    - 已开跑：置位 cancel 并标为停止中，退出后才释放登记（仍占名额，避免重复补发）；
+    - 已进入正式送达：不再停止（返回类型但不置位）。
+    Future.cancel() 可能同步执行完成回调，故在锁外调用。"""
+    future = None
     with _analysis_lock:
         t = _analysis_tasks.get(task_id)
-        if not t:
+        if not t or (chat_id is not None and t["chat_id"] != chat_id):
             return None
+        kind = t["kind"]
+        if t["state"] == "delivering":
+            return kind
         t["cancel"].set()
-        return t["kind"]
+        if t["state"] == "waiting":
+            if task_id in _full_waiting:
+                _full_waiting.remove(task_id)
+            _analysis_tasks.pop(task_id, None)
+            return kind
+        if t["state"] == "queued":
+            future = t.get("future")
+        t["state"] = "stopping"
+    if future is not None and future.cancel():
+        _release_task(task_id, t)
+    return kind
+
+
+def _task_state(task_id: str, chat_id: int | None = None) -> str | None:
+    with _analysis_lock:
+        t = _analysis_tasks.get(task_id)
+        if not t or (chat_id is not None and t["chat_id"] != chat_id):
+            return None
+        return t["state"]
+
+
+def _task_msg_id(task_id: str) -> int | None:
+    """受理时发出的那条带停止键的消息号；运行函数复用它显示进度。"""
+    if not task_id:
+        return None
+    with _analysis_lock:
+        t = _analysis_tasks.get(task_id)
+        return t["message_id"] if t else None
+
+
+def _task_begin_delivery(task_id: str, cancel: "threading.Event | None") -> bool:
+    """进入不可撤销的正式交付阶段（定稿已完成、即将归档与发送）。
+    已请求停止则返回 False，调用方按停止收尾、不归档不发送；否则标为送达中，之后停止键不再生效。"""
+    if cancel is not None and cancel.is_set():
+        return False
+    if not task_id:
+        return True
+    with _analysis_lock:
+        t = _analysis_tasks.get(task_id)
+        if t is None:
+            return not (cancel is not None and cancel.is_set())
+        if t["cancel"].is_set():
+            return False
+        t["state"] = "delivering"
+    return True
+
+
+def _task_mark(task_id: str, event: str, **fields) -> None:
+    """任务时序日志（单调时钟，相对受理时刻）。只记标识、状态与计数，不记提示词与正文。"""
+    if not task_id:
+        return
+    with _analysis_lock:
+        t = _analysis_tasks.get(task_id)
+        base = t["submitted"] if t else None
+    offset = "-" if base is None else f"{time.monotonic() - base:.1f}s"
+    extra = " ".join(f"{k}={v}" for k, v in fields.items() if v not in (None, ""))
+    log.info("分析任务时序 task=%s event=%s t=%s%s", task_id, event, offset,
+             f" {extra}" if extra else "")
+
+
+def _notify_task(rec: dict, text: str) -> None:
+    """把一句收尾说明写到该任务的受理消息上（无消息则新发），并移除停止键。"""
+    if rec.get("message_id"):
+        edit_text(rec["chat_id"], rec["message_id"], text, _NO_KB)
+    else:
+        send(rec["chat_id"], text)
+
+
+def _stop_keyboard(task_id: str, kind: str) -> dict:
+    return {"inline_keyboard": [[
+        {"text": f"🛑 停止{kind}", "callback_data": f"stopan:{task_id}"}]]}
+
+
+def _stopping_keyboard(task_id: str) -> dict:
+    return {"inline_keyboard": [[
+        {"text": "⏳ 已请求停止，正在收尾…", "callback_data": f"stopan:{task_id}"}]]}
 
 
 def _heavy_route_group(chat_id: int) -> str:
@@ -180,11 +389,24 @@ def _heavy_route_group(chat_id: int) -> str:
         return ""
 
 
-def _stagger_delay(chat_id: int, kind: str, running: int) -> float:
-    """本场发起前要等的秒数（调用方须持 _analysis_lock）。只对精算类任务错峰。"""
-    if kind not in _STAGGER_KINDS:
+def _uses_network_warmup(chat_id: int) -> bool:
+    """该 chat 的普通精算是否改由发包层按「领头场实际发出时刻」错峰（CPA GPT 已验证模型）。
+    是则提交时不再等待，避免两层叠加；实际是否带键、是否等待仍由发包时的真实端点决定。"""
+    try:
+        model = llm_client.get_tier_model("heavy", visitor=not _is_admin(chat_id))
+    except Exception:
+        log.exception("取重档模型失败，按旧错峰处理")
+        return False
+    return any(config.llm_prompt_cache_key_enabled(model, group)
+               for group in config.llm_route_groups_for_model(model)[:1])
+
+
+def _stagger_delay(group: str, kind: str, running: int, *,
+                   network_warmup: bool = False) -> float:
+    """本场发起前要等的秒数（调用方须持 _analysis_lock；group 须在锁外取好）。
+    只对普通精算错峰；发包层已接管的目标路径返回 0。"""
+    if kind not in _STAGGER_KINDS or network_warmup:
         return 0
-    group = _heavy_route_group(chat_id)
     if config.llm_group_uses_cache_warmup(group):
         warmup = config.LLM_CACHE_WARMUP_SECONDS
         if warmup <= 0:
@@ -205,67 +427,148 @@ def _other_analysis_active(exclude: str = "") -> bool:
                    for tid, t in _analysis_tasks.items() if tid != exclude)
 
 
-def _submit_analysis(chat_id: int, kind: str, fn, *args) -> str | None:
-    """把一个分析任务提交到后台池，并登记到中断注册表。
-    fn 的末两个参数会追加为 (task_id, cancel 事件)。
-    返回新任务的 task_id；该 chat 同类任务数已达上限则返回 None（调用方据此提示）。
+def _kickoff_order(fid) -> float | None:
+    """全模型补位排序用的开球时间（UTC 时间戳）；无确定开球时间返回 None（排在已知之后）。"""
+    if fid is None:
+        return None
+    try:
+        from datetime import datetime
+        conn = db.get_conn()
+        try:
+            row = db.get_fixture_meta(conn, int(fid))
+        finally:
+            conn.close()
+        raw = row[8] if row else None
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp() if raw else None
+    except Exception:  # noqa: BLE001 — 排序信息缺失不影响受理
+        return None
 
-    精算类：进并行分析池，按 _stagger_delay 错峰（延迟用 cancel.wait 实现，
-    等待期间点「停止」立刻生效且不会发出 LLM 请求）。
+
+def _task_intro(kind: str, params: dict, *, note: str, delay: float, group: str,
+                reviews_ahead: int, busy: bool, waiting_ahead: int) -> str:
+    """受理消息：带场次、强度、侧重与排队说明（停止键随消息一起发出）。"""
+    fids = params.get("fids")
+    if fids:
+        target = " / ".join(f"fixture {f}" for f in fids)
+    elif params.get("fid") is not None:
+        target = f"fixture {params['fid']}"
+    else:
+        target = ""
+    lines = [f"⏳ 已受理{kind}" + (f"：{target}" if target else "")]
+    effort_label = config.LLM_EFFORT_LABELS.get(params.get("effort") or "", "")
+    if effort_label:
+        lines.append(f"推理强度：{effort_label}")
+    if note:
+        lines.append(note)
+    if waiting_ahead:
+        lines.append(f"全模型精算同时最多推进 {config.FULL_CONSULT_MAX_ACTIVE} 场，"
+                     f"本场排在第 {waiting_ahead} 位，轮到后自动开始。")
+    if kind in _REVIEW_KINDS and (reviews_ahead or busy):
+        ahead = f"前面还有 {reviews_ahead} 场复盘" if reviews_ahead else "有精算在跑"
+        lines.append(f"复盘已排队：{ahead}。复盘一场一场做，精算优先。")
+    elif delay >= 1:
+        why = ("等第一场写入缓存后一起发，省输入额度"
+               if config.llm_group_uses_cache_warmup(group)
+               else "错峰发起，避免多场同时打满单个 key 的限流")
+        lines.append(f"本场约 {delay:.0f}s 后开始（{why}）")
+    lines.append("准备数据与排队期间可随时停止。")
+    return "\n".join(lines)
+
+
+def _submit_analysis(chat_id: int, kind: str, fn, *, note: str = "",
+                     **params) -> SubmitResult:
+    """把一个分析任务提交到后台池并登记到中断注册表。
+
+    params 为明确的业务参数（fid / fids / effort / extra_instruction / sub_mode），
+    以关键字传给 fn(chat_id, **params, task_id=..., cancel=...)，后台不按位置猜参数。
+    在同一次 _analysis_lock 临界区内按「查重复 → 查上限 → 登记」执行；锁内不发 TG、
+    不查库、不调模型。重复返回已有任务（不再提交、不计费、不发第二条进度）。
+    受理后立即发一条带场次与 stopan:<task_id> 的消息：等线程池、准备数据、缓存预热、
+    模型排队期间都可停止，运行函数复用这条消息显示进度。
+
+    精算类：进并行分析池，按 _stagger_delay 错峰（cancel.wait 实现，停止立即生效）。
     复盘类：进单线程复盘队列，一场一场跑；轮到时若有精算在跑/排队则先让路。
+    全模型精算：已有 FULL_CONSULT_MAX_ACTIVE 场在推进时，在进分析池之前排队。
     """
     is_review = kind in _REVIEW_KINDS
-    with _analysis_lock:
-        running = _analysis_count_for_chat(chat_id, review=is_review)
-        limit = _REVIEW_MAX_QUEUED_PER_CHAT if is_review else _ANALYSIS_MAX_PER_CHAT
-        if running >= limit:
-            return None
-        task_id = uuid.uuid4().hex[:10]
-        cancel = threading.Event()
-        reviews_ahead = sum(1 for t in _analysis_tasks.values()
-                            if t["kind"] in _REVIEW_KINDS)
-        _analysis_tasks[task_id] = {"chat_id": chat_id, "cancel": cancel,
-                                    "kind": kind}
-        delay = _stagger_delay(chat_id, kind, running)
+    identity = _task_identity(chat_id, kind, params)
+    # 锁外取数：错峰分组要查运行时模型（可能读库）；全模型补位顺序要读开球时间
+    group = _heavy_route_group(chat_id) if kind in _STAGGER_KINDS else ""
+    network_warmup = kind in _STAGGER_KINDS and _uses_network_warmup(chat_id)
+    kickoff = _kickoff_order(params.get("fid")) if kind == _FULL_CONSULT_KIND else None
+    task_id = uuid.uuid4().hex[:10]
+    cancel = threading.Event()
 
     def _run() -> None:
+        with _analysis_lock:
+            rec = _analysis_tasks.get(task_id)
+            if rec is None:                     # 已在排队期被撤销
+                return
+            if rec["state"] == "queued":
+                rec["state"] = "running"
         try:
-            if delay > 0:
-                # 可被停止键打断的等待：置位则直接收尾，不发起 LLM 请求
-                if cancel.wait(delay):
-                    log.info("分析任务在错峰等待期被停止 chat=%s kind=%s", chat_id, kind)
-                    return
+            _task_mark(task_id, "started")
+            if rec["delay"] > 0 and cancel.wait(rec["delay"]):
+                log.info("分析任务在错峰等待期被停止 chat=%s kind=%s", chat_id, kind)
+                _notify_task(rec, f"🛑 已停止{kind}（尚未发出模型请求）。")
+                return
             if is_review:
-                while _other_analysis_active():
+                while _other_analysis_active(exclude=task_id):
                     if cancel.wait(_REVIEW_YIELD_POLL_SECONDS):
                         break
             if cancel.is_set():
                 log.info("分析任务在排队期被停止 chat=%s kind=%s", chat_id, kind)
+                _notify_task(rec, f"🛑 已停止{kind}（尚未发出模型请求）。")
                 return
-            fn(*args, task_id, cancel)
+            fn(chat_id, **params, task_id=task_id, cancel=cancel)
         except Exception:
-            log.exception("分析任务出错 chat=%s kind=%s", chat_id, kind)
+            log.exception("分析任务出错 chat=%s kind=%s task=%s", chat_id, kind, task_id)
+            _notify_task(rec, f"❌ {kind}异常中止（详见日志），本次未产出报告。")
         finally:
-            with _analysis_lock:
-                _analysis_tasks.pop(task_id, None)
+            _task_mark(task_id, "finished")
+            _release_task(task_id, rec)
 
-    (_review_pool if is_review else _analysis_pool).submit(_run)
-    if is_review:
-        busy = _other_analysis_active()
-        if reviews_ahead or busy:
-            ahead = (f"前面还有 {reviews_ahead} 场复盘" if reviews_ahead
-                     else "有精算在跑")
-            send(chat_id,
-                 f"⏳ 复盘已排队：{ahead}。复盘一场一场做，精算优先。",
-                 {"inline_keyboard": [[
-                     {"text": "🛑 取消排队",
-                      "callback_data": f"stopan:{task_id}"}]]})
-    elif delay >= 1:
-        why = ("等第一场写入缓存后一起发，省输入额度"
-               if config.llm_group_uses_cache_warmup(_heavy_route_group(chat_id))
-               else "错峰发起，避免多场同时打满单个 key 的限流")
-        send(chat_id, f"⏳ 已排队：本场约 {delay:.0f}s 后开始（{why}）")
-    return task_id
+    waiting_ahead = 0
+    with _analysis_lock:
+        dup = _find_duplicate(identity)
+        if dup is not None:
+            return SubmitResult("duplicate", dup[0], dup[1]["state"])
+        running = _analysis_count_for_chat(chat_id, review=is_review)
+        limit = _REVIEW_MAX_QUEUED_PER_CHAT if is_review else _ANALYSIS_MAX_PER_CHAT
+        if running >= limit:
+            return SubmitResult("full")
+        reviews_ahead = sum(1 for t in _analysis_tasks.values()
+                            if t["kind"] in _REVIEW_KINDS)
+        delay = _stagger_delay(group, kind, running, network_warmup=network_warmup)
+        _task_seq[0] += 1
+        rec = {"chat_id": chat_id, "kind": kind, "cancel": cancel, "identity": identity,
+               "state": "queued", "future": None, "message_id": None,
+               "submitted": time.monotonic(), "fid": params.get("fid"), "delay": delay,
+               "order": (kickoff if kickoff is not None else float("inf"), _task_seq[0]),
+               "pool": _review_pool if is_review else _analysis_pool, "runner": _run,
+               "ready": False, "dispatched": False}
+        if kind == _FULL_CONSULT_KIND and (
+                _full_waiting
+                or _full_active_count_locked() >= max(1, int(config.FULL_CONSULT_MAX_ACTIVE))):
+            rec["state"] = "waiting"
+            _full_waiting.append(task_id)
+            waiting_ahead = len(_full_waiting)
+        _analysis_tasks[task_id] = rec
+    busy = is_review and _other_analysis_active(exclude=task_id)
+    msg_id = send(chat_id, _task_intro(
+        kind, params, note=note, delay=delay, group=group, reviews_ahead=reviews_ahead,
+        busy=busy, waiting_ahead=waiting_ahead), _stop_keyboard(task_id, kind))
+    with _analysis_lock:
+        rec["message_id"] = msg_id
+        rec["ready"] = True
+        waiting = rec["state"] == "waiting"
+    _task_mark(task_id, "submitted", kind=kind, fixture=params.get("fid"),
+               delay=f"{delay:.0f}s" if delay else "", waiting=waiting_ahead or "")
+    if not waiting:          # 含受理消息发出期间已被补位转为 queued 的全模型任务
+        _start_task(task_id)
+    with _analysis_lock:
+        state = rec["state"]
+    return SubmitResult("accepted", task_id, state)
 
 
 def _parse_ids(raw: str) -> set[int]:
@@ -288,22 +591,20 @@ _ADMIN_ONLY_CMDS = {"leagues", "bookmakers", "add", "remove", "publish", "llm",
 
 API_BASE = f"{config.TELEGRAM_API}/bot{TOKEN}"
 
-# 自定义侧重的按钮选择态：chat_id -> {"fid", "effort", "modes": set[str]}
-# 用户点「✍️ 自定义侧重」并选完推理强度后置位，展示侧重键盘（fo:t:<mode> 切换、
-# fo:x 补充文字、fo:go 开始精算）；开始或转入补充文字后清除。
-_pending_focus: dict[int, dict] = {}
+# 自定义侧重面板：(chat_id, panel_id) -> {"fid", "effort", "modes": set[str], "message_id", "created"}
+# 每个面板一个独立短 ID，按钮回调 fo:<panel_id>:t:<mode>（切换）/ fo:<panel_id>:x（补充文字）
+# / fo:<panel_id>:go（开始）都带它；回调核对所属 chat 与面板消息号，绝不取该 chat 最新面板。
+# 开始或转入补充文字后清除；旧格式（fo:t:/fo:x/fo:go）与过期面板一律提示重新打开。
+_pending_focus: dict[tuple[int, str], dict] = {}
 
-# 等待用户回复自定义侧重文字的会话状态：chat_id -> (fixture_id, effort, modes)
-# 侧重键盘点「✍️ 补充文字」后置位，下一条非命令文本与已选模式一起
-# 经 focus.encode 编码为 extra_instruction，消费后清除。
-_pending_custom: dict[int, tuple[int, str, tuple[str, ...]]] = {}
-
-# 全模型精算的自定义侧重等待态：chat_id -> fixture_id。
-# 与旧版 _pending_custom 分开，避免改变旧版 effort→文本流程。
-_pending_multi_custom: dict[int, int] = {}
-
-# 全模型复盘的自定义侧重等待态：chat_id -> fixture_id。
-_pending_multi_review_custom: dict[int, int] = {}
+# 等待用户回复文字的分析请求：chat_id -> {req_id: {"kind", "fid", "effort", "modes",
+#   "message_id", "created"}}。kind：custom（普通自定义补充文字）/ multi（全模型精算侧重）
+#   / multi_review（全模型复盘侧重）。message_id 是 force_reply 提示消息号：用户回复时先按
+#   reply_to_message 找到具体请求；无引用且只有一个等待项时保留直发体验；有多个时提示回复
+#   对应消息（不猜、不提交、不丢状态）；引用未知消息时不回落到别场。消费、取消、过期都清理。
+_pending_texts: dict[int, dict[str, dict]] = {}
+_PENDING_TTL_SECONDS = 6 * 3600
+_PENDING_TEXT_KINDS = {"custom": "自定义精算", "multi": "全模型精算", "multi_review": "全模型复盘"}
 
 # 等待管理员回复「LLM 参数新值」的会话状态：chat_id -> 参数 key（LLM_SETTING_SPECS 键）。
 # 点 /llm 面板某参数按钮(ls:<key>)后置位，下一条纯数字文本被当作新值消费、校验范围后写库。
@@ -369,15 +670,27 @@ def _analyze_quota_left(chat_id: int) -> int:
     return max(0, limit - used)
 
 
-def _analyze_consume(chat_id: int) -> None:
-    """记一次 /analyze 使用（管理员/未设限时不计）。"""
-    if _is_admin(chat_id) or config.VISITOR_ANALYZE_DAILY_LIMIT <= 0:
-        return
-    conn = db.get_conn()
+def _reserve_quota(chat_id: int, *, analyze: int = 0,
+                   parlay: int = 0) -> tuple[bool, dict[str, int]]:
+    """访客额度原子占用（管理员免扣；某项上限 ≤0 时只跳过该项）。
+    普通精算 analyze=1；串关 analyze=PARLAY_LEGS、parlay=1，两桶要么都扣要么都不扣。
+    预览里的剩余次数只作提示，实际能否执行以这里的占用结果为准。
+    额度库读写失败按「不足」处理（不放行未计费的访客请求）。
+    返回 (是否成功, 剩余量)；剩余量为空 dict 表示不受限。"""
+    if _is_admin(chat_id):
+        return True, {}
     try:
-        db.incr_analyze_used(conn, chat_id, _today_cst())
-    finally:
-        conn.close()
+        conn = db.get_conn()
+        try:
+            return db.reserve_usage(
+                conn, chat_id, _today_cst(),
+                analyze_need=analyze, analyze_limit=config.VISITOR_ANALYZE_DAILY_LIMIT,
+                parlay_need=parlay, parlay_limit=config.VISITOR_PARLAY_DAILY_LIMIT)
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("访客额度占用失败（%s），本次不执行", type(exc).__name__)
+        return False, {"error": 1}
 
 
 # ─── Telegram HTTP 封装 ──────────────────────────────────────────────────────
@@ -421,19 +734,78 @@ def edit_markup(chat_id: int, message_id: int, reply_markup: dict) -> None:
 
 
 def edit_text(chat_id: int, message_id: int, text: str,
-              reply_markup: dict | None = None) -> None:
+              reply_markup: dict | None = None) -> bool:
     """编辑已发消息的文字（用于原地更新进度）。
-    reply_markup 给定时一并替换内联键盘（用于多步流程的原地推进）。"""
+    reply_markup 给定时一并替换内联键盘（用于多步流程的原地推进）。
+    返回是否提交成功（供进度消息判断「上次成功提交的内容」）。"""
     payload = {
         "chat_id": chat_id, "message_id": message_id,
         "text": text, "parse_mode": "HTML"}
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
-    _post("editMessageText", payload)
+    resp = _post("editMessageText", payload)
+    return bool(isinstance(resp, dict) and resp.get("ok"))
 
 
 def answer_callback(callback_id: str, text: str = "") -> None:
     _post("answerCallbackQuery", {"callback_query_id": callback_id, "text": text})
+
+
+class _Progress:
+    """一个任务的进度消息：优先复用受理时发出的那条带停止键的消息（无则新发），
+    保存上次成功提交的可见文字与键盘，内容和键盘都没变就跳过编辑。
+    任务已请求停止时，带停止键的键盘换成「已请求停止」，真正退出后由调用方写「已停止」。"""
+
+    def __init__(self, chat_id: int, task_id: str, text: str, keyboard: dict | None,
+                 cancel: "threading.Event | None" = None) -> None:
+        self.chat_id = chat_id
+        self.task_id = task_id
+        self.cancel = cancel
+        self._last: tuple | None = None
+        self.msg_id = _task_msg_id(task_id)
+        if self.msg_id:
+            self.update(text, keyboard)
+        else:
+            self.msg_id = send(chat_id, text, keyboard)
+            if self.msg_id:
+                self._last = self._key(text, self._keyboard(keyboard))
+
+    def __bool__(self) -> bool:
+        return bool(self.msg_id)
+
+    @staticmethod
+    def _key(text: str, keyboard: dict | None) -> tuple:
+        return text, (json.dumps(keyboard, ensure_ascii=False, sort_keys=True)
+                      if keyboard is not None else None)
+
+    def _keyboard(self, keyboard: dict | None) -> dict | None:
+        if (keyboard and self.task_id and self.cancel is not None and self.cancel.is_set()
+                and "stopan:" in json.dumps(keyboard)):
+            return _stopping_keyboard(self.task_id)
+        return keyboard
+
+    def update(self, text: str, keyboard: dict | None = None) -> None:
+        keyboard = self._keyboard(keyboard)
+        key = self._key(text, keyboard)
+        if not self.msg_id or key == self._last:
+            return
+        if edit_text(self.chat_id, self.msg_id, text, keyboard):
+            self._last = key
+
+
+_delivery_locks: dict[int, threading.Lock] = {}
+_delivery_locks_guard = threading.Lock()
+
+
+@contextmanager
+def _delivery(chat_id: int):
+    """同一 chat 以「整份报告」为单位串行发送（完成提示、审计提醒、全部正文分段、附注、
+    归档回执），保证不同任务的报告分段不交错；不同 chat 互不阻塞。
+    只包发送：模型请求、归档写入、停止回调都不持此锁；_send_long 内部不再取锁。"""
+    with _delivery_locks_guard:
+        lock = _delivery_locks.setdefault(chat_id, threading.Lock())
+    with lock:
+        yield
 
 
 # ─── 管理员告警（额度等运维信号）────────────────────────────────────────────
@@ -1516,21 +1888,25 @@ def _md_to_tg(text: str) -> str:
     return "\n".join(out)
 
 
-def _send_long(chat_id: int, text: str, plain: bool = True) -> None:
+def _send_long(chat_id: int, text: str, plain: bool = True) -> bool:
     """长文本按 TG_MSG_MAX 拆段发送，优先在换行处断开。
     默认 plain=True（纯文本）：LLM 报告/基本面含 <>&| 等字符，HTML 模式会
     400 整条失败。需要 HTML 渲染（如含 <pre> 表格的盘口走势）时传 plain=False。
+    返回是否每一段都发送成功（单段失败不重跑模型，由调用方如实提示）。
+    本函数不取发送锁：整份报告的串行由调用方的 _delivery 负责。
     """
     limit = config.TG_MSG_MAX
+    ok = True
     while text:
         if len(text) <= limit:
-            send(chat_id, text, plain=plain)
+            ok = send(chat_id, text, plain=plain) is not None and ok
             break
         cut = text.rfind("\n", 0, limit)
         if cut <= 0:
             cut = limit
-        send(chat_id, text[:cut], plain=plain)
+        ok = send(chat_id, text[:cut], plain=plain) is not None and ok
         text = text[cut:].lstrip("\n")
+    return ok
 
 
 _REPORT_ROOT = "report"
@@ -1573,21 +1949,137 @@ def _report_path(meta: dict, suffix: str = "report",
     return os.path.join(report_paths.canonical_date_dir(base, value), filename)
 
 
+class _ArchivePath(str):
+    """归档标准路径（仍是 str，旧调用方照常使用）；.version 为本次另存的独立版本路径。"""
+    version: str | None = None
+
+
+_VERSIONS_DIR = ".versions"
+_archive_locks: dict[str, threading.Lock] = {}
+_archive_locks_guard = threading.Lock()
+
+
+def _archive_lock(path: str) -> threading.Lock:
+    key = os.path.normcase(os.path.abspath(path))
+    with _archive_locks_guard:
+        return _archive_locks.setdefault(key, threading.Lock())
+
+
+def _version_ident(meta: dict) -> str:
+    """版本目录标识：单场用 fid；串关合并用有序三腿组成的 version_id；都没有退回队名。"""
+    ident = meta.get("fid") or meta.get("version_id")
+    if ident is None or ident == "":
+        ident = f"{meta.get('home', '')}_vs_{meta.get('away', '')}".replace(" ", "_")
+    return str(ident)
+
+
+def _version_dirs(meta: dict, suffix: str, chat_id: int | None, *,
+                  existing: bool = False) -> list[str]:
+    """该场该类报告的版本目录：report/.../<开球日期>/.versions/<fid>/<suffix>/。
+    existing=True 时按读取顺序列出新旧日期目录下的候选。"""
+    value = (meta.get("kick_cst") or "")[:10] or "未知日期"
+    base = _report_base(chat_id)
+    dirs = (report_paths.date_dir_candidates(base, value) if existing
+            else [report_paths.canonical_date_dir(base, value)])
+    return [os.path.join(d, _VERSIONS_DIR, _version_ident(meta), suffix) for d in dirs]
+
+
+def _atomic_write(path: str, data: bytes, *, exclusive: bool = False) -> None:
+    """目标同目录临时文件写完、关闭后再 os.replace；exclusive=True 时目标已存在即报错（版本不覆盖）。"""
+    import tempfile
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".archive-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if exclusive and os.path.exists(path):
+            raise FileExistsError(path)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _version_name(stamp: str, tag: str) -> str:
+    # 不以 _report.md / _consult.md 结尾，避免被批量审计与置信度导入重复计入
+    return f"{stamp}-{tag}.md"
+
+
+def _preserve_unversioned(path: str, vdir: str) -> None:
+    """标准稿已存在却没有任何版本与之逐字相同（历史标准稿）时，先把原稿另存一版再覆盖。"""
+    if not os.path.isfile(path):
+        return
+    with open(path, "rb") as f:
+        current = f.read()
+    for name in os.listdir(vdir):
+        candidate = os.path.join(vdir, name)
+        if (name.endswith(".md") and os.path.getsize(candidate) == len(current)):
+            with open(candidate, "rb") as f:
+                if f.read() == current:
+                    return
+    from datetime import datetime, timezone
+    stamp = datetime.fromtimestamp(os.path.getmtime(path), timezone.utc).strftime(
+        "%Y%m%dT%H%M%S%fZ")
+    _atomic_write(os.path.join(vdir, _version_name(stamp, "legacy-" + uuid.uuid4().hex[:6])),
+                  current, exclusive=True)
+
+
 def _archive_report(meta: dict, report: str, suffix: str = "report",
-                    chat_id: int | None = None) -> str | None:
+                    chat_id: int | None = None, *, task_id: str = "") -> str | None:
     """把报告存一份 md。路径规则见 _report_path。
-    suffix: 'report'（精算）/ 'review'（复盘）/ 'review_blind'（只盲推）。
+    suffix: 'report'（精算）/ 'consult' / 'review'（复盘）/ 'review_blind'（只盲推）/ 'parlay' 等。
+
+    标准路径继续表示最近一次成功落盘的版本；每次另存一份不覆盖的独立版本
+    （.versions/<fid>/<suffix>/<完成时间戳>-<task_id>.md），回执附带该路径。
+    同一标准路径的并发落盘用短锁串行；临时文件在目标同目录，写完关闭再 os.replace；
+    历史标准稿尚未留版时先另存原稿。写入失败返回 None，旧标准稿保持不变。
+    返回 _ArchivePath（str 子类，.version 为本次版本路径）。
     """
-    import os
+    from datetime import datetime, timezone
     try:
         path = _report_path(meta, suffix, chat_id)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(report)
-        return path
+        vdir = _version_dirs(meta, suffix, chat_id)[0]
+        data = report.encode("utf-8")
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        version = os.path.join(vdir, _version_name(stamp, task_id or uuid.uuid4().hex[:10]))
+        with _archive_lock(path):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            os.makedirs(vdir, exist_ok=True)
+            _preserve_unversioned(path, vdir)
+            _atomic_write(version, data, exclusive=True)
+            _atomic_write(path, data)
+        out = _ArchivePath(path)
+        out.version = version
+        return out
     except Exception as e:
         log.warning("报告归档失败: %s", e)
         return None
+
+
+def _archive_receipt(label: str, path: str | None) -> str:
+    """归档回执：标准路径 + 本次可取回的独立版本路径；失败如实提示。"""
+    if not path:
+        return f"⚠️ {label}归档失败（已保留原有标准稿），本次报告请以上方消息为准。"
+    version = getattr(path, "version", None)
+    return f"📁 {label}已归档：{path}" + (f"\n本次版本：{version}" if version else "")
+
+
+def _report_read_candidates(meta: dict, suffix: str, chat_id: int | None) -> list[str]:
+    """读取顺序：本 chat 目录下该 fid、该 suffix 的最新成功版本 → 标准稿 → 历史扁平档。"""
+    out = []
+    for vdir in _version_dirs(meta, suffix, chat_id, existing=True):
+        try:
+            names = sorted((n for n in os.listdir(vdir) if n.endswith(".md")), reverse=True)
+        except OSError:
+            continue
+        if names:
+            out.append(os.path.join(vdir, names[0]))
+            break
+    out.append(_report_path(meta, suffix, chat_id, existing=True))
+    return out
 
 
 def _pricing_kwargs(meta: dict, fund_flags: dict | None) -> dict:
@@ -1622,17 +2114,18 @@ def _bound_snapshot_id(meta: dict, fid: int, chat_id: int | None,
     """从已归档的精算报告读快照引用（报告绑定的那一份）；没有则返回 None。"""
     from . import fundamentals
     for suffix in suffixes:
-        path = _report_path(meta, suffix, chat_id, existing=True)
-        if not os.path.isfile(path):
-            continue
-        try:
-            with open(path, encoding="utf-8") as f:
-                sid = fundamentals.parse_snapshot_ref(f.read(), fid)
-        except OSError as e:
-            log.warning("读取归档报告失败 %s: %s", path, e)
-            continue
-        if sid is not None:
-            return sid
+        for path in _report_read_candidates(meta, suffix, chat_id):
+            if not os.path.isfile(path):
+                continue
+            try:
+                with open(path, encoding="utf-8") as f:
+                    # 引用不属于本场 fid 时返回 None，不会拿别场快照
+                    sid = fundamentals.parse_snapshot_ref(f.read(), fid)
+            except OSError as e:
+                log.warning("读取归档报告失败 %s: %s", path, e)
+                continue
+            if sid is not None:
+                return sid
     return None
 
 
@@ -1659,9 +2152,8 @@ def _load_blind_forecast(meta: dict, chat_id: int | None = None) -> str | None:
     其次 _review.md（合并档，切出「# 第二步·对照复盘」之前的第一步部分）。
     都没有则返回 None（调用方提示先跑盲推）。
     """
-    import os
-    for suffix in ("review_blind", "review"):
-        path = _report_path(meta, suffix, chat_id, existing=True)
+    for suffix, path in ((s, p) for s in ("review_blind", "review")
+                         for p in _report_read_candidates(meta, s, chat_id)):
         if not os.path.exists(path):
             continue
         try:
@@ -2451,34 +2943,62 @@ _FOCUS_PROMPT = ("✍️ 选择本场侧重（可多选）：\n"
                  "· 补充文字：伤停消息、想深挖的节点、情景假设")
 
 
-def _focus_keyboard(state: dict) -> dict:
+def _focus_keyboard(state: dict, panel_id: str) -> dict:
     """自定义侧重键盘：四个模式按钮（已选加 ✅）+ 补充文字 + 开始精算。
-    回调格式 fo:t:<mode>（切换）/ fo:x（补充文字）/ fo:go（开始）。"""
+    回调格式 fo:<panel_id>:t:<mode>（切换）/ fo:<panel_id>:x（补充文字）/ fo:<panel_id>:go（开始）；
+    UTF-8 长度不超过 Telegram 的 64 字节上限。"""
     chosen = state.get("modes") or set()
 
     def button(mode: str) -> dict:
         text = focus.MODES[mode]["label"]
         return {"text": ("✅ " + text) if mode in chosen else text,
-                "callback_data": f"fo:t:{mode}"}
+                "callback_data": f"fo:{panel_id}:t:{mode}"}
 
     return {"inline_keyboard": [
         [button("ou"), button("score")],
         [button("aggressive"), button("conservative")],
-        [{"text": "✍️ 补充文字", "callback_data": "fo:x"},
-         {"text": "▶️ 开始精算", "callback_data": "fo:go"}],
+        [{"text": "✍️ 补充文字", "callback_data": f"fo:{panel_id}:x"},
+         {"text": "▶️ 开始精算", "callback_data": f"fo:{panel_id}:go"}],
     ]}
+
+
+def _pending_expired(state: dict) -> bool:
+    return time.monotonic() - state.get("created", time.monotonic()) > _PENDING_TTL_SECONDS
+
+
+def _open_focus_panel(chat_id: int, fid: int, effort: str, text: str) -> str:
+    """登记一个新的侧重面板并发出键盘；同一 chat 可同时开多个面板，互不覆盖。"""
+    for key in [k for k, st in _pending_focus.items() if _pending_expired(st)]:
+        _pending_focus.pop(key, None)
+    panel_id = uuid.uuid4().hex[:8]
+    state = {"fid": fid, "effort": effort, "modes": set(), "message_id": None,
+             "created": time.monotonic()}
+    _pending_focus[(chat_id, panel_id)] = state
+    state["message_id"] = send(chat_id, text, _focus_keyboard(state, panel_id))
+    return panel_id
 
 
 def _handle_focus_callback(cb_id: str, chat_id: int, message_id: int,
                            data: str) -> None:
-    """侧重键盘回调（访客可用，与自定义侧重入口权限一致）。"""
-    state = _pending_focus.get(chat_id)
-    if state is None:
-        answer_callback(cb_id, "已失效，请重新 /analyze")
+    """侧重键盘回调（访客可用，与自定义侧重入口权限一致）。
+    按 (chat_id, panel_id) 取面板并核对面板消息号；旧格式、过期或不匹配的按钮不触发任务。"""
+    parts = data.split(":")
+    expired = "已失效，请重新 /analyze"
+    if len(parts) < 3 or parts[1] in ("t", "x", "go") or not parts[1]:
+        answer_callback(cb_id, expired)          # 旧格式按钮：不再按 chat 取最新面板
+        return
+    panel_id, action = parts[1], parts[2]
+    key = (chat_id, panel_id)
+    state = _pending_focus.get(key)
+    if state is None or _pending_expired(state) or (
+            state.get("message_id") is not None and message_id != state["message_id"]):
+        if state is not None and _pending_expired(state):
+            _pending_focus.pop(key, None)
+        answer_callback(cb_id, expired)
         return
     modes: set[str] = state["modes"]
-    if data.startswith("fo:t:"):
-        mode = data[len("fo:t:"):]
+    if action == "t":
+        mode = parts[3] if len(parts) > 3 else ""
         if mode not in focus.MODES:
             answer_callback(cb_id, "未知侧重")
             return
@@ -2490,40 +3010,109 @@ def _handle_focus_callback(cb_id: str, chat_id: int, message_id: int,
                 modes.difference_update(focus.EXCLUSIVE)
             modes.add(mode)
             answer_callback(cb_id, f"已选 {focus.MODES[mode]['label']}")
-        edit_markup(chat_id, message_id, _focus_keyboard(state))
+        edit_markup(chat_id, message_id, _focus_keyboard(state, panel_id))
         return
-    ordered = tuple(key for key in focus.MODES if key in modes)
+    ordered = tuple(k for k in focus.MODES if k in modes)
     fid, eff = state["fid"], state["effort"]
-    if data == "fo:go":
+    if action == "go":
         if not ordered:
             answer_callback(cb_id, "请至少选一个侧重，或点补充文字")
             return
-        tid = _submit_analysis(chat_id, "精算", _run_sop, chat_id, fid,
-                               focus.encode(ordered), eff)
-        if not tid:
-            answer_callback(cb_id, f"并行分析已达上限（{_ANALYSIS_MAX_PER_CHAT}），"
-                                   "请先停止一个或等待")
-            return
-        _pending_focus.pop(chat_id, None)
-        answer_callback(cb_id, "已开始精算…")
-        edit_markup(chat_id, message_id, {"inline_keyboard": []})
-        send(chat_id, f"收到自定义侧重（{focus.label(focus.parse(focus.encode(ordered)))}），"
-                      f"开始精算 fixture {fid} …")
+        extra = focus.encode(ordered)
+        result = _submit_analysis(
+            chat_id, "精算", _run_sop, fid=fid, extra_instruction=extra, effort=eff,
+            note=f"侧重：{focus.label(focus.parse(extra))}")
+        answer_callback(cb_id, _submit_reply(result, "已开始精算…", "精算"))
+        if result.status == "accepted":
+            _pending_focus.pop(key, None)
+            edit_markup(chat_id, message_id, {"inline_keyboard": []})
         return
-    if data == "fo:x":
-        _pending_focus.pop(chat_id, None)
-        _pending_custom[chat_id] = (fid, eff, ordered)
+    if action == "x":
+        _pending_focus.pop(key, None)
         answer_callback(cb_id, "请回复补充文字")
         edit_markup(chat_id, message_id, {"inline_keyboard": []})
         chosen = ("已选侧重：" + " + ".join(focus.MODES[k]["label"] for k in ordered) + "\n"
                   if ordered else "")
-        send(chat_id,
-             f"{chosen}✍️ 请发一条消息，补充对 fixture {fid} 的信息或关注点\n"
-             "例：「主队主力前锋确认缺阵」「重点看临场④的异动」「如果临场再升盘怎么办」\n"
-             "（直接发文字即可；发 /cancel 取消）",
-             {"force_reply": True, "input_field_placeholder": "输入补充信息…"})
+        _add_pending_text(
+            chat_id, "custom", fid, effort=eff, modes=ordered,
+            prompt=(f"{chosen}✍️ 请回复本条消息，补充对 fixture {fid} 的信息或关注点\n"
+                    "例：「主队主力前锋确认缺阵」「重点看临场④的异动」「如果临场再升盘怎么办」\n"
+                    "（同时有多场待补充时请务必「回复」对应提示；发 /cancel 取消）"),
+            placeholder="输入补充信息…")
         return
     answer_callback(cb_id, "未知操作")
+
+
+def _add_pending_text(chat_id: int, kind: str, fid: int, *, effort: str = "",
+                      modes: tuple[str, ...] = (), prompt: str, placeholder: str) -> str:
+    """登记一个等待回复文字的分析请求，并保存 force_reply 提示的消息号。"""
+    bucket = _pending_texts.setdefault(chat_id, {})
+    for rid in [r for r, st in bucket.items() if _pending_expired(st)]:
+        bucket.pop(rid, None)
+    req_id = uuid.uuid4().hex[:8]
+    rec = {"kind": kind, "fid": fid, "effort": effort, "modes": tuple(modes),
+           "message_id": None, "created": time.monotonic()}
+    bucket[req_id] = rec
+    rec["message_id"] = send(chat_id, prompt,
+                             {"force_reply": True, "input_field_placeholder": placeholder})
+    return req_id
+
+
+def _live_pending_texts(chat_id: int) -> dict[str, dict]:
+    """该 chat 未过期的等待项（顺手清理过期项）。"""
+    bucket = _pending_texts.get(chat_id)
+    if not bucket:
+        return {}
+    for rid in [r for r, st in bucket.items() if _pending_expired(st)]:
+        bucket.pop(rid, None)
+    if not bucket:
+        _pending_texts.pop(chat_id, None)
+        return {}
+    return bucket
+
+
+def _pop_pending_text(chat_id: int, req_id: str) -> dict | None:
+    bucket = _pending_texts.get(chat_id) or {}
+    rec = bucket.pop(req_id, None)
+    if not bucket:
+        _pending_texts.pop(chat_id, None)
+    return rec
+
+
+def _consume_pending_text(chat_id: int, rec: dict, text: str) -> bool:
+    """消费一条等待项（调用方已把它移出登记）。返回 True 表示本条消息已处理完；
+    False 表示这是一条新命令，该等待项已取消、需落到下方按命令处理。"""
+    label = _PENDING_TEXT_KINDS.get(rec["kind"], "分析")
+    fid = rec["fid"]
+    if text.lstrip("/").lower() in ("cancel", "取消"):
+        send(chat_id, f"已取消 fixture {fid} 的{label}。")
+        return True
+    if text.startswith("/"):
+        send(chat_id, f"（已取消 fixture {fid} 的{label}输入，改为执行新命令）")
+        return False
+    if rec["kind"] == "custom":
+        extra = focus.encode(rec["modes"], text[:config.FOCUS_TEXT_MAX_CHARS])
+        result = _submit_analysis(chat_id, "精算", _run_sop, fid=fid,
+                                  extra_instruction=extra, effort=rec["effort"],
+                                  note=f"侧重：{focus.label(focus.parse(extra))[:120]}")
+        send(chat_id, _submit_reply(result, f"收到自定义侧重，开始精算 fixture {fid} …", "精算"))
+        return True
+    if not text.strip():
+        send(chat_id, f"自定义侧重不能为空，已取消 fixture {fid} 的{label}。")
+        return True
+    if rec["kind"] == "multi":
+        result = _submit_analysis(chat_id, "全模型精算", _run_multi_sop, fid=fid,
+                                  extra_instruction=text.strip()[:2000],
+                                  note=f"侧重：{text.strip()[:120]}")
+        send(chat_id, _submit_reply(
+            result, f"收到全模型自定义侧重，开始精算 fixture {fid} …", "全模型精算"))
+        return True
+    result = _submit_analysis(chat_id, "全模型复盘", _run_multi_review, fid=fid,
+                              extra_instruction=text.strip()[:2000],
+                              note=f"侧重：{text.strip()[:120]}")
+    send(chat_id, _submit_reply(
+        result, f"收到自定义侧重，开始全模型复盘 fixture {fid} …", "全模型复盘"))
+    return True
 
 
 def _effort_prompt(chat_id: int) -> str:
@@ -2590,6 +3179,19 @@ def _cmd_analyze(chat_id: int, args: list[str]) -> None:
                   "（预分析不影响精算质量——主 SOP 本就会自行研判原始基本面）", kb)
 
 
+def _queue_hint(meta: dict | None, phase: str = "final") -> dict:
+    """llm_client 同组排队的排序提示：已知开球时间（UTC 时间戳，未知排后）+ 阶段
+    （final=出稿 / 合稿 / 审计 / 修复，优先于 module=专家模块）。不影响请求内容。"""
+    from datetime import datetime
+    raw = (meta or {}).get("commence_utc")
+    try:
+        kickoff = (datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+                   if raw else None)
+    except ValueError:
+        kickoff = None
+    return {"kickoff": kickoff, "phase": phase}
+
+
 def _run_fundamentals(chat_id: int, fid: int,
                       task_id: str = "",
                       cancel: "threading.Event | None" = None) -> None:
@@ -2601,12 +3203,11 @@ def _run_fundamentals(chat_id: int, fid: int,
     from . import fundamentals
     stop_kb = {"inline_keyboard": [[
         {"text": "🛑 停止基本面预分析", "callback_data": f"stopan:{task_id}"}]]}
-    msg_id = send(chat_id, "🧠 正在拉取基本面数据…", stop_kb)
+    progress = _Progress(chat_id, task_id, "🧠 正在拉取基本面数据…", stop_kb, cancel)
 
     # 基本面（读库 + 调 API，失败不阻断）。拉取前后各查一次中断。
     if cancel is not None and cancel.is_set():
-        if msg_id:
-            edit_text(chat_id, msg_id, "🛑 已停止基本面预分析。", _NO_KB)
+        progress.update("🛑 已停止基本面预分析。", _NO_KB)
         return
     try:
         conn = db.get_conn()
@@ -2624,45 +3225,43 @@ def _run_fundamentals(chat_id: int, fid: int,
     league = meta[2] if meta else ""
 
     if cancel is not None and cancel.is_set():
-        if msg_id:
-            edit_text(chat_id, msg_id, "🛑 已停止基本面预分析。", _NO_KB)
+        progress.update("🛑 已停止基本面预分析。", _NO_KB)
         return
 
     # 无数据/拉取失败：直接回退展示原始文本，不跑轻量模型
     if not funds or funds.startswith("（基本面"):
-        if msg_id:
-            edit_text(chat_id, msg_id, "🧩 基本面（原始数据）", _NO_KB)
-        _send_long(chat_id, _md_to_tg("🧩 基本面\n" + funds))
+        with _delivery(chat_id):
+            progress.update("🧩 基本面（原始数据）", _NO_KB)
+            _send_long(chat_id, _md_to_tg("🧩 基本面\n" + funds))
         return
 
     # 轻量模型流式预处理：每块检查中断，令停止键低延迟生效
-    if msg_id:
-        edit_text(chat_id, msg_id, "🧠 正在分析基本面（轻量模型预处理，可停止）…",
-                  stop_kb)
+    progress.update("🧠 正在分析基本面（轻量模型预处理，可停止）…", stop_kb)
     brief = None
     _visitor = not _is_admin(chat_id)
     _llm_audit(chat_id, "fundamentals", "balanced", fid=fid)
     for ev in analyzer.analyze_fundamentals_stream(funds, home, away, league,
                                                    visitor=_visitor):
         if cancel is not None and cancel.is_set():
-            if msg_id:
-                edit_text(chat_id, msg_id, "🛑 已停止基本面预分析。", _NO_KB)
+            progress.update("🛑 已停止基本面预分析。", _NO_KB)
             return
         if ev[0] == "done":
             brief = ev[1]
         elif ev[0] == "error":
             # 轻量模型失败：回退展示原始基本面数据（仍有参考价值，不阻断精算）
             log.warning("基本面预分析失败，回退原始数据: %s", ev[1][:120])
-            if msg_id:
-                edit_text(chat_id, msg_id,
-                          "🧩 基本面（轻量模型预处理失败，展示原始数据）", _NO_KB)
-            _send_long(chat_id, _md_to_tg("🧩 基本面\n" + funds))
+            with _delivery(chat_id):
+                progress.update("🧩 基本面（轻量模型预处理失败，展示原始数据）", _NO_KB)
+                _send_long(chat_id, _md_to_tg("🧩 基本面\n" + funds))
             return
 
-    if msg_id:
-        edit_text(chat_id, msg_id, "🧩 基本面预分析完成：", _NO_KB)
-    # 轻量模型输出常带 ### / ** 等 markdown 符号，TG 纯文本展示会露出，剥成干净文字
-    _send_long(chat_id, _md_to_tg("🧩 基本面\n" + (brief or funds)))
+    with _delivery(chat_id):
+        progress.update("🧩 基本面预分析完成：", _NO_KB)
+        # 轻量模型输出常带 ### / ** 等 markdown 符号，TG 纯文本展示会露出，剥成干净文字
+        _send_long(chat_id, _md_to_tg("🧩 基本面\n" + (brief or funds)))
+
+
+_SEND_PARTIAL = "⚠️ 报告有分段未能发出（未重跑模型）；完整报告以归档为准。"
 
 
 def _run_sop(chat_id: int, fid: int, extra_instruction: str = "",
@@ -2673,29 +3272,39 @@ def _run_sop(chat_id: int, fid: int, extra_instruction: str = "",
     模式 + 补充文字）。
     effort 为推理强度；具体可选值按当前模型能力表过滤后透传给 analyzer。
     task_id/cancel：本任务的中断句柄——停止按钮带 task_id，置位 cancel 后循环收尾。
+    进度复用受理时那条带停止键的消息；定稿完成后先归档、再在本 chat 的发送锁内整份发出。
     """
     from . import fundamentals
+    stop_kb = {"inline_keyboard": [[
+        {"text": "🛑 停止精算", "callback_data": f"stopan:{task_id}"}]]}
+    progress = _Progress(chat_id, task_id, f"⏳ 正在准备精算 fixture {fid} 的数据…",
+                         stop_kb, cancel)
     if not analyzer.available():
-        send(chat_id, "未配置 LLM（.env 缺 LLM_ROUTE_ENDPOINTS），无法精算。")
+        progress.update("未配置 LLM（.env 缺 LLM_ROUTE_ENDPOINTS），无法精算。", _NO_KB)
         return
     csv_str, meta = _build_csv(fid)
     if not csv_str:
-        send(chat_id, f"fixture {fid} 暂无盘口数据，无法分析")
+        progress.update(f"fixture {fid} 暂无盘口数据，无法分析（未计入次数）", _NO_KB)
+        return
+    if cancel is not None and cancel.is_set():
+        progress.update(f"🛑 已停止精算 fixture {fid}（尚未计次、未发出模型请求）。", _NO_KB)
         return
 
-    # 访客每日限额权威卡点：确认有数据、真正发起 LLM 前才检查并计数。
-    if _analyze_quota_left(chat_id) <= 0:
-        send(chat_id, f"⛔ 你今日的精算次数已用完（每日上限 "
-                      f"{config.VISITOR_ANALYZE_DAILY_LIMIT} 次），请明天再试。")
+    # 访客每日限额权威卡点：确认有数据、真正发起 LLM 前原子占用一次
+    ok, left = _reserve_quota(chat_id, analyze=1)
+    if not ok:
+        progress.update(
+            "⛔ 额度记录失败，请稍后再试。" if left.get("error") else
+            f"⛔ 你今日的精算次数已用完（每日上限 "
+            f"{config.VISITOR_ANALYZE_DAILY_LIMIT} 次），请明天再试。", _NO_KB)
         return
-    _analyze_consume(chat_id)
-    left = _analyze_quota_left(chat_id)
-    if not _is_admin(chat_id) and config.VISITOR_ANALYZE_DAILY_LIMIT > 0:
-        send(chat_id, f"（本次精算已计入，今日剩余 {left} 次）")
+    if "analyze" in left:
+        send(chat_id, f"（本次精算已计入，今日剩余 {left['analyze']} 次）")
 
     # 重新拉基本面（与展示步独立，确保用最新数据）；赛前采集一次并存快照，
     # 精算收到的文本与快照里保存的是同一份
     funds, fund_flags = _formal_fundamentals(chat_id, fid, "analyze")
+    _task_mark(task_id, "ready", fixture=fid)
 
     # 精算阶段不再用轻量模型预处理基本面：主 SOP 重档模型的 system prompt 已
     # 加载国家队/赛事情境/大小球等全套规则，有能力直接分析原始基本面并并入推算。
@@ -2714,8 +3323,6 @@ def _run_sop(chat_id: int, fid: int, extra_instruction: str = "",
         title += f"\n侧重：{focus.label(focus_obj)[:120]}"
     total = analyzer._TOTAL_STAGES
     done_stages: list[str] = []
-    stop_kb = {"inline_keyboard": [[
-        {"text": "🛑 停止精算", "callback_data": f"stopan:{task_id}"}]]}
 
     def progress_text(cur_n: int | None, cur_name: str | None) -> str:
         lines = [title, ""]
@@ -2729,7 +3336,7 @@ def _run_sop(chat_id: int, fid: int, extra_instruction: str = "",
                 lines.append(f"⬜ {n}. {name}")
         return "\n".join(lines)
 
-    msg_id = send(chat_id, progress_text(1, "数据提取"), stop_kb)
+    progress.update(progress_text(1, "数据提取"), stop_kb)
     report = None
     queued_shown = False
     _visitor = not _is_admin(chat_id)
@@ -2737,52 +3344,65 @@ def _run_sop(chat_id: int, fid: int, extra_instruction: str = "",
     for ev in analyzer.analyze_stream(csv_str, funds, meta["home"],
                                       meta["away"], meta["league"],
                                       extra_instruction, effort,
-                                      visitor=_visitor, **_pricing_kwargs(meta, fund_flags)):
+                                      visitor=_visitor, purpose="prematch",
+                                      task_id=task_id, cancel=cancel,
+                                      queue_hint=_queue_hint(meta),
+                                      **_pricing_kwargs(meta, fund_flags)):
         # 每块数据都检查中断：用户点了停止按钮就立即收尾（不再等 LLM 跑完）
         if cancel is not None and cancel.is_set():
-            if msg_id:
-                edit_text(chat_id, msg_id,
-                          title + "\n\n🛑 已按你的要求停止精算。", _NO_KB)
+            if progress:
+                progress.update(title + "\n\n🛑 已按你的要求停止精算。", _NO_KB)
             else:
                 send(chat_id, "🛑 已停止精算。")
             return
         if ev[0] == "stage":
             _, n, name = ev
             done_stages = [analyzer._STAGE_NAMES[i] for i in range(1, n)]
-            if msg_id:
-                edit_text(chat_id, msg_id, progress_text(n, name), stop_kb)
+            progress.update(progress_text(n, name), stop_kb)
         elif ev[0] == "queued":
             # 重档并发已满：首次进入排队时提示一次（之后每 2s 的事件只用于检查停止键）
-            if msg_id and not queued_shown:
+            if not queued_shown:
                 queued_shown = True
-                edit_text(chat_id, msg_id,
-                          title + "\n\n⏳ 排队中：该供应商的重档并发已满，"
-                                  "前面的场次出完就开始。", stop_kb)
+                progress.update(title + "\n\n⏳ 排队中：该供应商的重档并发已满，"
+                                        "前面的场次出完就开始。", stop_kb)
         elif ev[0] == "done":
             report = ev[1]
         elif ev[0] == "warning":
             send(chat_id, ev[1])
         elif ev[0] == "error":
-            if msg_id:
-                edit_text(chat_id, msg_id, f"❌ 精算失败：{ev[1]}", _NO_KB)
+            if progress:
+                progress.update(f"❌ 精算失败：{ev[1]}", _NO_KB)
             else:
                 send(chat_id, f"❌ 精算失败：{ev[1]}")
             return
 
     if not report:
+        if cancel is not None and cancel.is_set():
+            progress.update(title + "\n\n🛑 已按你的要求停止精算。", _NO_KB)
+            return
         send(chat_id, "❌ 精算未产出报告，请稍后重试。")
         return
+    _task_mark(task_id, "finalized")
+    # 已定稿：进入不可撤销的正式交付（此后停止键不再生效；之前已请求停止则不归档不发送）
+    if not _task_begin_delivery(task_id, cancel):
+        progress.update(title + "\n\n🛑 已按你的要求停止精算（报告未发送、未归档）。", _NO_KB)
+        return
+    progress.update(title + "\n\n📤 已定稿，正在送达（无法再停止）…", _NO_KB)
     report = fundamentals.attach_snapshot_ref(report, fund_flags)
     # 置信度研究：同一份原稿存档一次；附注只拼在 TG 显示文本后，不写回 report
     research_note = confidence.record_prediction(
         report, kind="analyze", fixture_id=fid, meta=meta, admin=not _visitor,
         extra_instruction=extra_instruction)
-    if msg_id:
-        edit_text(chat_id, msg_id, title + "\n\n✅ 全部 7 步完成，报告如下：", _NO_KB)
-    _send_long(chat_id, _md_to_tg(report) + research_note)   # TG 显示纯文本；归档仍用原始 report
-    path = _archive_report(meta, report, chat_id=chat_id)
-    if path:
-        send(chat_id, f"📁 报告已归档：{path}")
+    # 归档先于最终发送；归档写入不持发送锁
+    path = _archive_report(meta, report, chat_id=chat_id, task_id=task_id)
+    _task_mark(task_id, "archived", ok=bool(path))
+    with _delivery(chat_id):
+        progress.update(title + "\n\n✅ 全部 7 步完成，报告如下：", _NO_KB)
+        sent_ok = _send_long(chat_id, _md_to_tg(report) + research_note)   # TG 显示纯文本；归档仍用原始 report
+        if not sent_ok:
+            send(chat_id, _SEND_PARTIAL)
+        send(chat_id, _archive_receipt("报告", path))
+    _task_mark(task_id, "delivered", complete=sent_ok)
 
 
 def _audit_notice(audit: dict | None) -> str:
@@ -2825,19 +3445,24 @@ def _full_time_score(entry: dict | None) -> tuple[int, int] | None:
 def _run_multi_sop(chat_id: int, fid: int, extra_instruction: str = "",
                    task_id: str = "",
                    cancel: "threading.Event | None" = None) -> None:
-    """管理员专用全模型交叉精算。旧版 _run_sop 保持独立不变。"""
+    """管理员专用全模型交叉精算。旧版 _run_sop 保持独立不变。
+    进度复用受理消息；定稿后先归档，再在本 chat 的发送锁内整份发出。"""
+    stop_kb = {"inline_keyboard": [[
+        {"text": "🛑 停止全模型精算", "callback_data": f"stopan:{task_id}"}]]}
+    progress = _Progress(chat_id, task_id, f"⏳ 正在准备全模型精算 fixture {fid} 的数据…",
+                         stop_kb, cancel)
     if not _is_admin(chat_id):
-        send(chat_id, "⛔ 全模型交叉精算暂仅管理员可用。")
+        progress.update("⛔ 全模型交叉精算暂仅管理员可用。", _NO_KB)
         return
     if not analyzer.available():
-        send(chat_id, "未配置 LLM（.env 缺 LLM_ROUTE_ENDPOINTS），无法精算。")
+        progress.update("未配置 LLM（.env 缺 LLM_ROUTE_ENDPOINTS），无法精算。", _NO_KB)
         return
     csv_str, meta = _build_csv(fid)
     if not csv_str:
-        send(chat_id, f"fixture {fid} 暂无盘口数据，无法精算")
+        progress.update(f"fixture {fid} 暂无盘口数据，无法精算", _NO_KB)
         return
     if cancel is not None and cancel.is_set():
-        send(chat_id, "🛑 已停止全模型交叉精算。")
+        progress.update("🛑 已停止全模型交叉精算。", _NO_KB)
         return
 
     snapshot = multi_analyzer.profile_snapshot("analyze")
@@ -2857,8 +3482,6 @@ def _run_multi_sop(chat_id: int, fid: int, extra_instruction: str = "",
     title = (f"⏳ 全模型交叉精算：{meta['home']} vs {meta['away']}\n"
              f"共 {len(tasks) + 2} 个职责，使用已保存的精算模型与推理强度（约 10~20 分钟）")
     repairing = {"on": False}
-    stop_kb = {"inline_keyboard": [[
-        {"text": "🛑 停止全模型精算", "callback_data": f"stopan:{task_id}"}]]}
 
     def progress_text() -> str:
         lines = [title, ""]
@@ -2875,7 +3498,8 @@ def _run_multi_sop(chat_id: int, fid: int, extra_instruction: str = "",
             lines.append("🛠 修复中（只改审计指出的阻断问题，验收通过才替换原稿）")
         return "\n".join(lines)
 
-    msg_id = send(chat_id, progress_text(), stop_kb)
+    _task_mark(task_id, "ready", fixture=fid)
+    progress.update(progress_text(), stop_kb)
     _llm_audit(chat_id, "full-consult", "heavy", fid=fid)
 
     def on_progress(kind: str, result: dict | None) -> None:
@@ -2900,47 +3524,53 @@ def _run_multi_sop(chat_id: int, fid: int, extra_instruction: str = "",
             repairing["on"] = True
         elif kind == "warning":
             log.warning("全模型精算预警：%s", result)
-        if msg_id:
-            edit_text(chat_id, msg_id, progress_text(), stop_kb)
+        progress.update(progress_text(), stop_kb)     # 内容与键盘都没变时不重复编辑
 
     report, summary = multi_analyzer.run(
         csv_str, funds, meta["home"], meta["away"], meta["league"],
         goals_block=goals_block, extra_instruction=extra_instruction,
         cancel=cancel, progress=on_progress, settings=snapshot,
+        queue_hint=_queue_hint(meta),
         **_pricing_kwargs(meta, fund_flags),
     )
     if cancel is not None and cancel.is_set():
-        if msg_id:
-            edit_text(chat_id, msg_id,
-                      title + "\n\n🛑 已按你的要求停止全模型精算。", _NO_KB)
+        progress.update(title + "\n\n🛑 已按你的要求停止全模型精算。", _NO_KB)
         return
     if not report:
         error = summary.get("error", "未产出报告")
-        if msg_id:
-            edit_text(chat_id, msg_id, f"❌ 全模型精算失败：{error}", _NO_KB)
+        if progress:
+            progress.update(f"❌ 全模型精算失败：{error}", _NO_KB)
         else:
             send(chat_id, f"❌ 全模型精算失败：{error}")
         return
+    _task_mark(task_id, "finalized")
+    if not _task_begin_delivery(task_id, cancel):
+        progress.update(title + "\n\n🛑 已按你的要求停止全模型精算（报告未发送、未归档）。", _NO_KB)
+        return
     statuses["synthesis"] = "✅"
     statuses["audit"] = "✅" if (summary.get("audit") or {}).get("ok") else "⚠️"
-    if msg_id:
-        edit_text(chat_id, msg_id,
-                  title + "\n\n" + "\n".join(
-                       f"{statuses[t['id']]} {t['label']}"
-                        + (" — " + multi_analyzer.execution_note(display_results[t["id"]])
-                           if t["id"] in display_results else "")
-                        for t in tasks)
-                   + f"\n{statuses['synthesis']} 最终合并模型链"
-                   + f"\n{statuses['audit']} 最终审计模型链", _NO_KB)
+    done_text = (title + "\n\n" + "\n".join(
+                     f"{statuses[t['id']]} {t['label']}"
+                     + (" — " + multi_analyzer.execution_note(display_results[t["id"]])
+                        if t["id"] in display_results else "")
+                     for t in tasks)
+                 + f"\n{statuses['synthesis']} 最终合并模型链"
+                 + f"\n{statuses['audit']} 最终审计模型链")
+    progress.update(done_text + "\n\n📤 已定稿，正在送达（无法再停止）…", _NO_KB)
     report = fundamentals.attach_snapshot_ref(report, fund_flags)
     research_note = confidence.record_prediction(
         report, kind="consult", fixture_id=fid, meta=meta, admin=True,
         extra_instruction=extra_instruction)
-    _send_audit_notice(chat_id, summary.get("audit"))
-    _send_long(chat_id, _md_to_tg(report) + research_note)
-    path = _archive_report(meta, report, suffix="consult", chat_id=chat_id)
-    if path:
-        send(chat_id, f"📁 全模型精算报告已归档：{path}")
+    path = _archive_report(meta, report, suffix="consult", chat_id=chat_id, task_id=task_id)
+    _task_mark(task_id, "archived", ok=bool(path))
+    with _delivery(chat_id):
+        progress.update(done_text, _NO_KB)
+        _send_audit_notice(chat_id, summary.get("audit"))
+        sent_ok = _send_long(chat_id, _md_to_tg(report) + research_note)
+        if not sent_ok:
+            send(chat_id, _SEND_PARTIAL)
+        send(chat_id, _archive_receipt("全模型精算报告", path))
+    _task_mark(task_id, "delivered", complete=sent_ok)
 
 
 # ─── /parlay 3串1串关（Beta）─────────────────────────────────────────────────
@@ -2957,27 +3587,12 @@ def _parlay_quota_left(chat_id: int) -> int:
     return max(0, limit - used)
 
 
-def _parlay_consume(chat_id: int) -> None:
-    """记一次串关使用：串关专属 +1，且共享 analyze 桶 +PARLAY_LEGS（每腿 1）。
-    管理员/未设限时不计。"""
-    if _is_admin(chat_id):
-        return
-    conn = db.get_conn()
-    try:
-        day = _today_cst()
-        if config.VISITOR_PARLAY_DAILY_LIMIT > 0:
-            db.incr_parlay_used(conn, chat_id, day)
-        if config.VISITOR_ANALYZE_DAILY_LIMIT > 0:
-            db.incr_analyze_used(conn, chat_id, day, config.PARLAY_LEGS)
-    finally:
-        conn.close()
-
-
 def _analyze_leg(chat_id: int, fid: int, effort: str,
-                 progress_cb, cancel) -> tuple[str | None, dict | None]:
+                 progress_cb, cancel, task_id: str = "") -> tuple[str | None, dict | None]:
     """跑单腿精算（复用单场链路，但不碰配额——配额由串关统一记）。
     progress_cb(stage_n, stage_name) 用于串关统一进度显示。
-    返回 (report, meta)；失败返回 (None, meta_or_None)。可被 cancel 中断。"""
+    返回 (report, meta)；失败返回 (None, meta_or_None)。可被 cancel 中断。
+    串关单腿不带固定缓存键（只对普通赛前预设 / 自定义精算试验）。"""
     from . import fundamentals
     csv_str, meta = _build_csv(fid)
     if not csv_str:
@@ -2991,6 +3606,8 @@ def _analyze_leg(chat_id: int, fid: int, effort: str,
     for ev in analyzer.analyze_stream(csv_str, funds, meta["home"],
                                       meta["away"], meta["league"],
                                       "", effort, visitor=_visitor,
+                                      task_id=task_id, cancel=cancel,
+                                      queue_hint=_queue_hint(meta),
                                       **_pricing_kwargs(meta, fund_flags)):
         if cancel is not None and cancel.is_set():
             return None, meta
@@ -3003,11 +3620,13 @@ def _analyze_leg(chat_id: int, fid: int, effort: str,
         elif ev[0] == "error":
             log.warning("串关腿 %s 精算出错: %s", fid, ev[1])
             return None, meta
-    if report:
+    if report and not (cancel is not None and cancel.is_set()):
         report = fundamentals.attach_snapshot_ref(report, fund_flags)
         # 串关单腿只存档，不产生附注，也绝不把研究结果传给串关裁判
         confidence.record_prediction(report, kind="parlay_leg", fixture_id=fid, meta=meta,
                                      admin=not _visitor)
+    elif cancel is not None and cancel.is_set():
+        return None, meta
     return report, meta
 
 
@@ -3045,78 +3664,76 @@ def _cmd_parlay(chat_id: int, args: list[str]) -> None:
         send(chat_id, f"以下场次暂无盘口数据，无法串关：{', '.join(missing)}")
         return
 
-    task_id = _submit_analysis(chat_id, "parlay", _run_parlay, chat_id, fids, "")
-    if task_id is None:
-        send(chat_id, f"⚠️ 你并行的分析任务已达上限"
-                      f"（{_ANALYSIS_MAX_PER_CHAT} 个），请先停止一个或等待。")
+    result = _submit_analysis(chat_id, "串关", _run_parlay, fids=fids, effort="")
+    if result.status != "accepted":
+        send(chat_id, "⚠️ " + _submit_reply(result, "", "串关"))
 
 
 def _run_parlay(chat_id: int, fids: list[int], effort: str = "",
                 task_id: str = "", cancel: "threading.Event | None" = None) -> None:
-    """串关执行：顺序跑 3 腿 + 抽取决策 + 确定性裁判。配额在此统一消费。"""
+    """串关执行：顺序跑 3 腿 + 抽取决策 + 确定性裁判。配额在此统一、原子地消费一次
+    （精算桶 PARLAY_LEGS + 串关桶 1，要么都扣要么都不扣）。"""
     from . import parlay
     effort = effort or config.LLM_EFFORT_DEFAULT
     n = config.PARLAY_LEGS
-
-    # 消费前二次校验（提交到真正开跑之间可能已被其它任务扣额）
-    if _parlay_quota_left(chat_id) <= 0 or _analyze_quota_left(chat_id) < n:
-        send(chat_id, "⛔ 串关额度不足（可能刚被其它任务占用），请稍后再试。")
-        return
-    _parlay_consume(chat_id)
-    if not _is_admin(chat_id):
-        send(chat_id, f"（本次串关已计入：串关剩 {_parlay_quota_left(chat_id)} 次、"
-                      f"精算额度剩 {_analyze_quota_left(chat_id)} 次）")
-
+    visitor = not _is_admin(chat_id)        # 本次身份：单腿抽取决策时显式传入
     stop_kb = {"inline_keyboard": [[
         {"text": "🛑 停止串关", "callback_data": f"stopan:{task_id}"}]]}
     title = f"⏳ 3串1 串关精算（{_tier_model_label(chat_id)}，约 3~9 分钟）"
-    msg_id = send(chat_id, f"{config.PARLAY_BETA_NOTICE}\n\n{title}\n\n"
-                           f"准备跑 {n} 场单场精算…", stop_kb)
+    progress = _Progress(chat_id, task_id, f"{config.PARLAY_BETA_NOTICE}\n\n{title}\n\n"
+                                           f"准备跑 {n} 场单场精算…", stop_kb, cancel)
+    if cancel is not None and cancel.is_set():
+        progress.update(title + "\n\n🛑 已停止串关（未计次）。", _NO_KB)
+        return
+
+    # 原子占用（提交到真正开跑之间可能已被其它任务扣额；不足则两桶都不变）
+    ok, left = _reserve_quota(chat_id, analyze=n, parlay=1)
+    if not ok:
+        progress.update("⛔ 额度记录失败，请稍后再试。" if left.get("error") else
+                        "⛔ 串关额度不足（可能刚被其它任务占用），请稍后再试。", _NO_KB)
+        return
+    if visitor and left:
+        send(chat_id, f"（本次串关已计入：串关剩 {left.get('parlay', '不限')} 次、"
+                      f"精算额度剩 {left.get('analyze', '不限')} 次）")
 
     legs: list[dict] = []
     for i, fid in enumerate(fids):
         if cancel is not None and cancel.is_set():
-            if msg_id:
-                edit_text(chat_id, msg_id, title + "\n\n🛑 已停止串关。", _NO_KB)
+            progress.update(title + "\n\n🛑 已停止串关。", _NO_KB)
             return
         state = {"n": 1, "name": "数据提取"}
 
         def progress_cb(sn, name, _i=i, _fid=fid, _st=state):
             _st["n"], _st["name"] = sn, name
-            if msg_id:
-                edit_text(chat_id, msg_id,
-                          f"{title}\n\n腿 {_i+1}/{n}（fixture {_fid}）："
-                          f"第 {sn}/{analyzer._TOTAL_STAGES} 步 · {name} …",
-                          stop_kb)
+            progress.update(f"{title}\n\n腿 {_i+1}/{n}（fixture {_fid}）："
+                            f"第 {sn}/{analyzer._TOTAL_STAGES} 步 · {name} …", stop_kb)
 
-        report, meta = _analyze_leg(chat_id, fid, effort, progress_cb, cancel)
+        report, meta = _analyze_leg(chat_id, fid, effort, progress_cb, cancel, task_id=task_id)
         if cancel is not None and cancel.is_set():
-            if msg_id:
-                edit_text(chat_id, msg_id, title + "\n\n🛑 已停止串关。", _NO_KB)
+            progress.update(title + "\n\n🛑 已停止串关。", _NO_KB)
             return
         if not report or not meta:
-            if msg_id:
-                edit_text(chat_id, msg_id,
-                          f"❌ 腿 {i+1}（fixture {fid}）精算失败，串关中止。"
-                          f"\n（配额已消费）", _NO_KB)
+            if progress:
+                progress.update(f"❌ 腿 {i+1}（fixture {fid}）精算失败，串关中止。"
+                                f"\n（配额已消费）", _NO_KB)
             else:
                 send(chat_id, f"❌ 腿 {i+1}（fixture {fid}）精算失败，串关中止。")
             return
-        # 单腿报告照常发 + 归档（访客也拿到 3 份单场报告）
-        _send_long(chat_id, _md_to_tg(report))
-        path = _archive_report(meta, report, chat_id=chat_id)
-        if path:
-            send(chat_id, f"📁 腿 {i+1} 报告已归档：{path}")
+        # 单腿报告照常发 + 归档（访客也拿到 3 份单场报告）；先归档再整份发送
+        path = _archive_report(meta, report, chat_id=chat_id, task_id=task_id)
+        with _delivery(chat_id):
+            if not _send_long(chat_id, _md_to_tg(report)):
+                send(chat_id, _SEND_PARTIAL)
+            send(chat_id, _archive_receipt(f"腿 {i+1} 报告", path))
 
-        # analyzer 保持串关 dict 契约；shadow 异步且不改输入，LLM fallback 仍传 visitor。
+        # analyzer 保持串关 dict 契约；shadow 异步且不改输入，LLM fallback 仍传本次身份。
         _llm_audit(chat_id, "parlay-extract", "balanced", fid=fid)
         dec = analyzer.extract_decision(
-            report, meta["home"], meta["away"], visitor=_visitor)
+            report, meta["home"], meta["away"], visitor=visitor)
         if dec is None:
-            if msg_id:
-                edit_text(chat_id, msg_id,
-                          f"❌ 腿 {i+1} 决策抽取失败，串关判定不可用。"
-                          f"\n（配额已消费；单场报告见上）", _NO_KB)
+            if progress:
+                progress.update(f"❌ 腿 {i+1} 决策抽取失败，串关判定不可用。"
+                                f"\n（配额已消费；单场报告见上）", _NO_KB)
             else:
                 send(chat_id, f"❌ 腿 {i+1} 决策抽取失败，串关判定不可用。")
             return
@@ -3124,18 +3741,22 @@ def _run_parlay(chat_id: int, fids: list[int], effort: str = "",
         legs.append(dec)
 
     # 三腿齐 → 确定性裁判
+    if not _task_begin_delivery(task_id, cancel):
+        progress.update(title + "\n\n🛑 已停止串关（串关结论未发送）。", _NO_KB)
+        return
     verdict = parlay.evaluate(legs)
     report_md = parlay.render_report(verdict)
-    if msg_id:
-        edit_text(chat_id, msg_id, title + "\n\n✅ 三腿精算完成，串关裁判如下：", _NO_KB)
-    _send_long(chat_id, _md_to_tg(report_md))
-
-    # 合并结论归档
+    # 合并结论归档（版本目录用有序三腿组成的标识）
     p_meta = {"home": f"parlay_{fids[0]}", "away": f"{fids[1]}_{fids[2]}",
-              "league": "3串1", "kick_cst": _today_cst()}
-    path = _archive_report(p_meta, report_md, suffix="parlay", chat_id=chat_id)
-    if path:
-        send(chat_id, f"📁 串关结论已归档：{path}")
+              "league": "3串1", "kick_cst": _today_cst(),
+              "version_id": "parlay_" + "_".join(str(f) for f in fids)}
+    path = _archive_report(p_meta, report_md, suffix="parlay", chat_id=chat_id,
+                           task_id=task_id)
+    with _delivery(chat_id):
+        progress.update(title + "\n\n✅ 三腿精算完成，串关裁判如下：", _NO_KB)
+        if not _send_long(chat_id, _md_to_tg(report_md)):
+            send(chat_id, _SEND_PARTIAL)
+        send(chat_id, _archive_receipt("串关结论", path))
 
 
 def _cmd_review(chat_id: int, args: list[str]) -> None:
@@ -3182,14 +3803,16 @@ def _run_review(chat_id: int, fid: int, effort: str = "",
     stop_kb = {"inline_keyboard": [[
         {"text": "🛑 停止复盘", "callback_data": f"stopan:{task_id}"}]]}
     from . import api_client
+    # 受理消息：复用为第一条进度（盲推，或只对照时的对照进度）
+    first = _Progress(chat_id, task_id, f"⏳ 正在准备复盘 fixture {fid} …", stop_kb, cancel)
     if not analyzer.available():
-        send(chat_id, "未配置 LLM（.env 缺 LLM_ROUTE_ENDPOINTS），无法复盘。")
+        first.update("未配置 LLM（.env 缺 LLM_ROUTE_ENDPOINTS），无法复盘。", _NO_KB)
         return
     _visitor = not _is_admin(chat_id)   # 访客复盘用访客那份模型
     _llm_audit(chat_id, f"review-{sub_mode}", "heavy", fid=fid, effort=effort)
     csv_str, meta = _build_csv(fid)
     if not csv_str:
-        send(chat_id, f"fixture {fid} 暂无盘口数据，无法复盘")
+        first.update(f"fixture {fid} 暂无盘口数据，无法复盘", _NO_KB)
         return
 
     # 只对照时需要比分与已有盲推预判；只盲推时都不需要。按 sub_mode 分别准备。
@@ -3200,21 +3823,21 @@ def _run_review(chat_id: int, fid: int, effort: str = "",
         # 实时拉最终结果（不入库，复盘一次性使用）
         entry = api_client.fetch_fixture_result(fid)
         if not entry:
-            send(chat_id, f"无法拉取 fixture {fid} 的结果（API 无返回）")
+            first.update(f"无法拉取 fixture {fid} 的结果（API 无返回）", _NO_KB)
             return
         result_text, short = _fmt_result(entry)
         score = _full_time_score(entry)
         finished = {"FT", "AET", "PEN"}
         if result_text is None or short not in finished:
-            send(chat_id, f"⚠️ fixture {fid} 尚未结束（状态：{short or '未知'}），"
-                          f"无法复盘。请在比赛结束后再试。")
+            first.update(f"⚠️ fixture {fid} 尚未结束（状态：{short or '未知'}），"
+                         f"无法复盘。请在比赛结束后再试。", _NO_KB)
             return
     if sub_mode == "compare":
         # 跳过盲推，从归档读第一步预判
         forecast = _load_blind_forecast(meta, chat_id)
         if not forecast:
-            send(chat_id, "⚠️ 未找到该场的盲推预判归档，无法只跑对照。\n"
-                          "请先用「只盲推」或「两步全跑」生成预判后再试。")
+            first.update("⚠️ 未找到该场的盲推预判归档，无法只跑对照。\n"
+                         "请先用「只盲推」或「两步全跑」生成预判后再试。", _NO_KB)
             return
         send(chat_id, "📄 已读取归档的盲推预判，直接进入第二步对照…")
 
@@ -3237,46 +3860,53 @@ def _run_review(chat_id: int, fid: int, effort: str = "",
                     lines.append(f"⬜ {n}. {name}")
             return "\n".join(lines)
 
-        msg_a = send(chat_id, blind_progress(1, analyzer._STAGE_NAMES[1]), stop_kb)
+        msg_a = first
+        msg_a.update(blind_progress(1, analyzer._STAGE_NAMES[1]), stop_kb)
         for ev in analyzer.review_blind_stream(csv_str, meta["home"],
                                                meta["away"], meta["league"],
-                                               effort, visitor=_visitor):
+                                               effort, visitor=_visitor,
+                                               task_id=task_id, cancel=cancel,
+                                               queue_hint=_queue_hint(None)):
             if cancel is not None and cancel.is_set():
                 if msg_a:
-                    edit_text(chat_id, msg_a,
-                              blind_title + "\n\n🛑 已按你的要求停止复盘。", _NO_KB)
+                    msg_a.update(blind_title + "\n\n🛑 已按你的要求停止复盘。", _NO_KB)
                 else:
                     send(chat_id, "🛑 已停止复盘。")
                 return
             if ev[0] == "stage":
-                if msg_a:
-                    edit_text(chat_id, msg_a, blind_progress(ev[1], ev[2]), stop_kb)
+                msg_a.update(blind_progress(ev[1], ev[2]), stop_kb)
             elif ev[0] == "done":
                 forecast = ev[1]
             elif ev[0] == "warning":
                 send(chat_id, ev[1])
             elif ev[0] == "error":
                 if msg_a:
-                    edit_text(chat_id, msg_a, f"❌ 盲推失败：{ev[1]}", _NO_KB)
+                    msg_a.update(f"❌ 盲推失败：{ev[1]}", _NO_KB)
                 else:
                     send(chat_id, f"❌ 盲推失败：{ev[1]}")
                 return
         if not forecast:
+            if cancel is not None and cancel.is_set():
+                msg_a.update(blind_title + "\n\n🛑 已按你的要求停止复盘。", _NO_KB)
+                return
             send(chat_id, "❌ 盲推未产出预判，复盘中止。")
             return
-        if msg_a:
-            edit_text(chat_id, msg_a,
-                      blind_title + "\n\n✅ 盲推完成，预判如下：", _NO_KB)
-        _send_long(chat_id, _md_to_tg("🔮 第一步·盲推预判\n\n" + forecast))
-
-    # 只盲推：归档预判后结束，不跑对照
-    if sub_mode == "blind":
-        path = _archive_report(meta, forecast, suffix="review_blind",
-                               chat_id=chat_id)
-        if path:
-            send(chat_id, f"📁 盲推预判已归档：{path}\n"
-                          f"（之后可用「只对照」揭晓比分做归因）")
-        return
+        if sub_mode == "blind" and not _task_begin_delivery(task_id, cancel):
+            msg_a.update(blind_title + "\n\n🛑 已按你的要求停止复盘（预判未发送、未归档）。", _NO_KB)
+            return
+        blind_path = (_archive_report(meta, forecast, suffix="review_blind",
+                                      chat_id=chat_id, task_id=task_id)
+                      if sub_mode == "blind" else None)
+        with _delivery(chat_id):
+            msg_a.update(blind_title + "\n\n✅ 盲推完成，预判如下：", _NO_KB)
+            if not _send_long(chat_id, _md_to_tg("🔮 第一步·盲推预判\n\n" + forecast)):
+                send(chat_id, _SEND_PARTIAL)
+            if sub_mode == "blind":
+                # 只盲推：归档预判后结束，不跑对照
+                send(chat_id, _archive_receipt("盲推预判", blind_path)
+                     + ("\n（之后可用「只对照」揭晓比分做归因）" if blind_path else ""))
+        if sub_mode == "blind":
+            return
 
     # ── 基本面（仅供第二遍对照归因，盲推刻意不看）──
     # 只读赛前快照（不在已知比分后重新拉当前排名/伤停）：有快照 → 轻量模型预处理成研判；
@@ -3314,45 +3944,54 @@ def _run_review(chat_id: int, fid: int, effort: str = "",
                 lines.append(f"⬜ {n}. {name}")
         return "\n".join(lines)
 
-    msg_id = send(chat_id, progress_text(1), stop_kb)
+    if sub_mode == "compare":
+        msg_id = first                       # 只对照：受理消息直接显示对照进度
+        msg_id.update(progress_text(1), stop_kb)
+    else:
+        msg_id = _Progress(chat_id, "", progress_text(1), stop_kb, cancel)
     report = None
     for ev in analyzer.review_stream(csv_str, forecast, result_text,
                                      meta["home"], meta["away"], meta["league"],
                                      effort, fund_brief, visitor=_visitor,
-                                     score=score):
+                                     score=score, task_id=task_id, cancel=cancel,
+                                     queue_hint=_queue_hint(None)):
         if cancel is not None and cancel.is_set():
             if msg_id:
-                edit_text(chat_id, msg_id,
-                          title + "\n\n🛑 已按你的要求停止复盘。", _NO_KB)
+                msg_id.update(title + "\n\n🛑 已按你的要求停止复盘。", _NO_KB)
             else:
                 send(chat_id, "🛑 已停止复盘。")
             return
         if ev[0] == "stage":
-            if msg_id:
-                edit_text(chat_id, msg_id, progress_text(ev[1]), stop_kb)
+            msg_id.update(progress_text(ev[1]), stop_kb)
         elif ev[0] == "done":
             report = ev[1]
         elif ev[0] == "warning":
             send(chat_id, ev[1])
         elif ev[0] == "error":
             if msg_id:
-                edit_text(chat_id, msg_id, f"❌ 对照复盘失败：{ev[1]}", _NO_KB)
+                msg_id.update(f"❌ 对照复盘失败：{ev[1]}", _NO_KB)
             else:
                 send(chat_id, f"❌ 对照复盘失败：{ev[1]}")
             return
 
     if not report:
+        if cancel is not None and cancel.is_set():
+            msg_id.update(title + "\n\n🛑 已按你的要求停止复盘。", _NO_KB)
+            return
         send(chat_id, "❌ 对照复盘未产出报告，请稍后重试。")
         return
-    if msg_id:
-        edit_text(chat_id, msg_id, title + "\n\n✅ 全部 6 步完成，复盘如下：", _NO_KB)
-    _send_long(chat_id, _md_to_tg(report))   # TG 纯文本；归档 full 仍用原始 md
-    # 归档：盲推预判 + 对照复盘合并存一份
+    if not _task_begin_delivery(task_id, cancel):
+        msg_id.update(title + "\n\n🛑 已按你的要求停止复盘（报告未发送、未归档）。", _NO_KB)
+        return
+    # 归档：盲推预判 + 对照复盘合并存一份（先归档，再整份发送）
     full = ("# 第一步·盲推预判（不看比分）\n\n" + forecast
             + "\n\n---\n\n# 第二步·对照复盘\n\n" + report)
-    path = _archive_report(meta, full, suffix="review", chat_id=chat_id)
-    if path:
-        send(chat_id, f"📁 复盘已归档：{path}")
+    path = _archive_report(meta, full, suffix="review", chat_id=chat_id, task_id=task_id)
+    with _delivery(chat_id):
+        msg_id.update(title + "\n\n✅ 全部 6 步完成，复盘如下：", _NO_KB)
+        if not _send_long(chat_id, _md_to_tg(report)):   # TG 纯文本；归档 full 仍用原始 md
+            send(chat_id, _SEND_PARTIAL)
+        send(chat_id, _archive_receipt("复盘", path))
 
     # 复盘后可选：把教训沉淀进规则库（仅管理员；不自动跑，用户点按钮才归档）。
     # 教训库是核心规则资产，故不开放给访客。用 token 缓存整篇报告避免塞进 callback_data。
@@ -3373,35 +4012,37 @@ def _run_multi_review(chat_id: int, fid: int, extra_instruction: str = "",
                       task_id: str = "",
                       cancel: "threading.Event | None" = None) -> None:
     """管理员专用全模型复盘：全模型盲推后才把赛果交给全模型对照阶段。"""
+    stop_kb = {"inline_keyboard": [[
+        {"text": "🛑 停止全模型复盘", "callback_data": f"stopan:{task_id}"}]]}
+    progress = _Progress(chat_id, task_id, f"⏳ 正在准备全模型复盘 fixture {fid} …",
+                         stop_kb, cancel)
     if not _is_admin(chat_id):
-        send(chat_id, "⛔ 全模型交叉复盘暂仅管理员可用。")
+        progress.update("⛔ 全模型交叉复盘暂仅管理员可用。", _NO_KB)
         return
     if not analyzer.available():
-        send(chat_id, "未配置 LLM（.env 缺 LLM_ROUTE_ENDPOINTS），无法复盘。")
+        progress.update("未配置 LLM（.env 缺 LLM_ROUTE_ENDPOINTS），无法复盘。", _NO_KB)
         return
     snapshot = multi_analyzer.profile_snapshot("review")
     task_count = len(config.FULL_CONSULT_TASKS)
     csv_str, meta = _build_csv(fid)
     if not csv_str:
-        send(chat_id, f"fixture {fid} 暂无盘口数据，无法复盘")
+        progress.update(f"fixture {fid} 暂无盘口数据，无法复盘", _NO_KB)
         return
 
     entry = api_client.fetch_fixture_result(fid)
     if not entry:
-        send(chat_id, f"无法拉取 fixture {fid} 的结果（API 无返回）")
+        progress.update(f"无法拉取 fixture {fid} 的结果（API 无返回）", _NO_KB)
         return
     result_text, short = _fmt_result(entry)
     score = _full_time_score(entry)
     if result_text is None or short not in {"FT", "AET", "PEN"}:
-        send(chat_id, f"⚠️ fixture {fid} 尚未结束（状态：{short or '未知'}），"
-                      "无法复盘。请在比赛结束后再试。")
+        progress.update(f"⚠️ fixture {fid} 尚未结束（状态：{short or '未知'}），"
+                        "无法复盘。请在比赛结束后再试。", _NO_KB)
         return
 
     from . import fundamentals, goals_model
     states = goals_model.states_from_csv(csv_str)
     goals_block = goals_model.format_states_block(states)
-    stop_kb = {"inline_keyboard": [[
-        {"text": "🛑 停止全模型复盘", "callback_data": f"stopan:{task_id}"}]]}
     title = f"⏳ 全模型交叉复盘：{meta['home']} vs {meta['away']}（两步合计约 20~40 分钟）"
     phase = {"name": "第一阶段·全模型盲推", "done": 0}
 
@@ -3413,7 +4054,8 @@ def _run_multi_review(chat_id: int, fid: int, extra_instruction: str = "",
             "赛果只会在第二阶段揭晓。"
         )
 
-    msg_id = send(chat_id, progress_text(), stop_kb)
+    msg_id = progress
+    msg_id.update(progress_text(), stop_kb)
     _llm_audit(chat_id, "full-review", "heavy", fid=fid)
 
     def on_blind_progress(kind: str, result: dict | None) -> None:
@@ -3425,8 +4067,7 @@ def _run_multi_review(chat_id: int, fid: int, extra_instruction: str = "",
             phase["name"] = "第一阶段·盲推审计中"
         elif kind == "repair":
             phase["name"] = "第一阶段·🛠 盲推修复中"
-        if msg_id:
-            edit_text(chat_id, msg_id, progress_text(), stop_kb)
+        msg_id.update(progress_text(), stop_kb)
 
     blind_focus = (
         "这是赛后复盘的第一阶段盲推：当前严禁使用或猜测实际比分，"
@@ -3439,27 +4080,26 @@ def _run_multi_review(chat_id: int, fid: int, extra_instruction: str = "",
         csv_str, "", meta["home"], meta["away"], meta["league"],
         goals_block=goals_block, extra_instruction=blind_focus,
         cancel=cancel, progress=on_blind_progress, profile="review", settings=snapshot,
-        apply_focus_modes=False, count_explore=False,
+        apply_focus_modes=False, count_explore=False, queue_hint=_queue_hint(None),
     )
     if cancel is not None and cancel.is_set():
-        if msg_id:
-            edit_text(chat_id, msg_id, title + "\n\n🛑 已停止全模型复盘。", _NO_KB)
+        msg_id.update(title + "\n\n🛑 已停止全模型复盘。", _NO_KB)
         return
     if not forecast:
         error = blind_summary.get("error", "盲推未产出")
-        if msg_id:
-            edit_text(chat_id, msg_id, f"❌ 全模型盲推失败：{error}", _NO_KB)
+        msg_id.update(f"❌ 全模型盲推失败：{error}", _NO_KB)
         return
-    _send_audit_notice(chat_id, blind_summary.get("audit"))
-    _send_long(chat_id, _md_to_tg("🔮 第一步·全模型盲推预判\n\n" + forecast))
+    with _delivery(chat_id):
+        _send_audit_notice(chat_id, blind_summary.get("audit"))
+        if not _send_long(chat_id, _md_to_tg("🔮 第一步·全模型盲推预判\n\n" + forecast)):
+            send(chat_id, _SEND_PARTIAL)
 
     # 盲推完成之后才读赛前基本面快照并进入赛果归因，保持两阶段边界；
     # 不在已知比分后重新拉取当前排名/伤停。
     raw_funds, _ = _review_fundamentals(meta, fid, chat_id, ("consult", "report"))
 
     phase.update({"name": "第二阶段·全模型对照归因", "done": 0})
-    if msg_id:
-        edit_text(chat_id, msg_id, progress_text(), stop_kb)
+    msg_id.update(progress_text(), stop_kb)
 
     def on_review_progress(kind: str, result: dict | None) -> None:
         if kind == "review_module" and result:
@@ -3470,39 +4110,38 @@ def _run_multi_review(chat_id: int, fid: int, extra_instruction: str = "",
             phase["name"] = "第二阶段·复盘审计中"
         elif kind == "review_repair":
             phase["name"] = "第二阶段·🛠 复盘修复中"
-        if msg_id:
-            edit_text(chat_id, msg_id, progress_text(), stop_kb)
+        msg_id.update(progress_text(), stop_kb)
 
     report, review_summary = multi_analyzer.run_review(
         csv_str, forecast, result_text, raw_funds,
         meta["home"], meta["away"], meta["league"],
         goals_block=goals_block, extra_instruction=extra_instruction,
         cancel=cancel, progress=on_review_progress, settings=snapshot,
-        score=score,
+        score=score, queue_hint=_queue_hint(None),
     )
     if cancel is not None and cancel.is_set():
-        if msg_id:
-            edit_text(chat_id, msg_id, title + "\n\n🛑 已停止全模型复盘。", _NO_KB)
+        msg_id.update(title + "\n\n🛑 已停止全模型复盘。", _NO_KB)
         return
     if not report:
         error = review_summary.get("error", "对照复盘未产出")
-        if msg_id:
-            edit_text(chat_id, msg_id, f"❌ 全模型对照复盘失败：{error}", _NO_KB)
+        msg_id.update(f"❌ 全模型对照复盘失败：{error}", _NO_KB)
+        return
+    if not _task_begin_delivery(task_id, cancel):
+        msg_id.update(title + "\n\n🛑 已停止全模型复盘（报告未发送、未归档）。", _NO_KB)
         return
 
-    if msg_id:
-        edit_text(chat_id, msg_id, title + "\n\n✅ 全模型盲推与对照复盘完成。",
-                  _NO_KB)
-    _send_audit_notice(chat_id, review_summary.get("audit"))
-    _send_long(chat_id, _md_to_tg(report))
     full = ("# 第一步·全模型盲推预判（不看比分与基本面）\n\n"
             + forecast
             + "\n\n---\n\n# 第二步·全模型对照复盘\n\n"
             + report)
     path = _archive_report(
-        meta, full, suffix="review_consult", chat_id=chat_id)
-    if path:
-        send(chat_id, f"📁 全模型复盘已归档：{path}")
+        meta, full, suffix="review_consult", chat_id=chat_id, task_id=task_id)
+    with _delivery(chat_id):
+        msg_id.update(title + "\n\n✅ 全模型盲推与对照复盘完成。", _NO_KB)
+        _send_audit_notice(chat_id, review_summary.get("audit"))
+        if not _send_long(chat_id, _md_to_tg(report)):
+            send(chat_id, _SEND_PARTIAL)
+        send(chat_id, _archive_receipt("全模型复盘", path))
 
     token = uuid.uuid4().hex[:12]
     with _lesson_lock:
@@ -4108,6 +4747,21 @@ def handle_message(msg: dict) -> None:
                       f"把它加入服务器 .env 的 TELEGRAM_ALLOWED_CHAT_IDS 即可。")
         return
 
+    # 回复了某条「请补充文字」提示：先按被回复的消息号找到具体请求，再进普通分派，
+    # 避免被其他等待态先消费。引用的不是任何等待项时记下，后面不回落到别场。
+    reply_id = (msg.get("reply_to_message") or {}).get("message_id")
+    unknown_reply = False
+    if reply_id is not None:
+        hit = next((rid for rid, st in _live_pending_texts(chat_id).items()
+                    if st.get("message_id") == reply_id), None)
+        if hit is not None:
+            rec = _pop_pending_text(chat_id, hit)
+            if _consume_pending_text(chat_id, rec, text):
+                return
+            # 新命令：该等待项已取消，落到下方按命令处理
+        else:
+            unknown_reply = True
+
     # 若该 chat 正在等待「自定义博客标题」输入，优先消费这条消息
     if chat_id in _pending_pub_title:
         token = _pending_pub_title.pop(chat_id)
@@ -4164,70 +4818,23 @@ def handle_message(msg: dict) -> None:
                           f"\n发 /llm 查看面板。")
             return
 
-    # 若该 chat 正在等待「全模型复盘自定义侧重」输入，优先消费这条消息。
-    if chat_id in _pending_multi_review_custom:
-        fid = _pending_multi_review_custom.pop(chat_id)
-        if text.lstrip("/").lower() in ("cancel", "取消"):
-            send(chat_id, "已取消全模型复盘。")
+    # 等待补充文字的分析请求（没按引用匹配到具体请求时）：只有一个等待项保留直发体验；
+    # 有多个时不猜、不提交、不丢状态，提示回复对应提示消息；引用了未知消息则不回落到别场。
+    pending = {} if unknown_reply else _live_pending_texts(chat_id)
+    if len(pending) == 1:
+        rec = _pop_pending_text(chat_id, next(iter(pending)))
+        # 提交到独立分析池（不占 per-chat 执行器）——期间该 chat 仍可用其它命令、
+        # 停止按钮，且可再并行发起新的分析（受每 chat 上限约束）。
+        if _consume_pending_text(chat_id, rec, text):
             return
-        if text.startswith("/"):
-            send(chat_id, "（已取消上一条全模型复盘侧重，改为执行新命令）")
-        elif not text.strip():
-            send(chat_id, "自定义侧重不能为空，已取消本次复盘。")
-            return
-        else:
-            tid = _submit_analysis(
-                chat_id, "全模型复盘", _run_multi_review,
-                chat_id, fid, text.strip()[:2000])
-            if tid:
-                send(chat_id, f"收到自定义侧重，开始全模型复盘 fixture {fid} …")
-            else:
-                send(chat_id, f"⚠️ 你同时进行的分析已达上限"
-                              f"（{_ANALYSIS_MAX_PER_CHAT} 个）")
-            return
-
-    # 若该 chat 正在等待「全模型精算自定义侧重」输入，优先消费这条消息。
-    if chat_id in _pending_multi_custom:
-        fid = _pending_multi_custom.pop(chat_id)
-        if text.lstrip("/").lower() in ("cancel", "取消"):
-            send(chat_id, "已取消全模型精算。")
-            return
-        if text.startswith("/"):
-            send(chat_id, "（已取消上一条全模型侧重输入，改为执行新命令）")
-        elif not text.strip():
-            send(chat_id, "自定义侧重不能为空，已取消本次精算。")
-            return
-        else:
-            tid = _submit_analysis(
-                chat_id, "全模型精算", _run_multi_sop,
-                chat_id, fid, text.strip()[:2000])
-            if tid:
-                send(chat_id, f"收到全模型自定义侧重，开始精算 fixture {fid} …")
-            else:
-                send(chat_id, f"⚠️ 你同时进行的分析已达上限"
-                              f"（{_ANALYSIS_MAX_PER_CHAT} 个）")
-            return
-
-    # 若该 chat 正在等待「自定义侧重」输入，优先消费这条消息
-    if chat_id in _pending_custom:
-        fid, eff, modes = _pending_custom.pop(chat_id)
-        if text.lstrip("/").lower() in ("cancel", "取消"):
-            send(chat_id, "已取消自定义精算。")
-            return
-        if text.startswith("/"):
-            # 用户改发了别的命令，放弃自定义、按正常命令处理
-            send(chat_id, "（已取消上一条自定义精算输入，改为执行新命令）")
-        else:
-            # 提交到独立分析池（不占 per-chat 执行器）——期间该 chat 仍可用其它命令、
-            # 停止按钮，且可再并行发起新的分析（受每 chat 上限约束）。
-            extra = focus.encode(modes, text[:config.FOCUS_TEXT_MAX_CHARS])
-            tid = _submit_analysis(chat_id, "精算", _run_sop, chat_id, fid, extra, eff)
-            if tid:
-                send(chat_id, f"收到自定义侧重，开始精算 fixture {fid} …")
-            else:
-                send(chat_id, f"⚠️ 你同时进行的分析已达上限"
-                              f"（{_ANALYSIS_MAX_PER_CHAT} 个），请先停止一个或等待。")
-            return
+    elif len(pending) > 1 and (not text.startswith("/")
+                               or text.lstrip("/").lower() in ("cancel", "取消")):
+        items = "、".join(f"fixture {st['fid']}（{_PENDING_TEXT_KINDS.get(st['kind'], '分析')}）"
+                         for st in pending.values())
+        send(chat_id, f"你有 {len(pending)} 个待补充的请求：{items}。\n"
+                      "请「回复」对应的提示消息再发送（取消也请回复对应提示发 /cancel），"
+                      "本条未提交。")
+        return
 
     # 若该 chat 正在等待「场次号」输入（点了不带参数的命令后），优先消费这条
     if chat_id in _pending_fixarg:
@@ -4246,6 +4853,11 @@ def handle_message(msg: dict) -> None:
                 return
             # 拼成「<cmd> <fid>」重走分发，复用各命令既有逻辑（含权限/限额校验）
             text = f"/{pend_cmd} {fid_str}"
+
+    if unknown_reply and not text.startswith("/") and _live_pending_texts(chat_id):
+        send(chat_id, "你回复的不是待补充的提示消息（该请求可能已提交、取消或过期），"
+                      "本条未提交。请回复对应的「请回复本条消息」提示。")
+        return
 
     parts = text.split()
     cmd = parts[0].lower().lstrip("/")
@@ -4449,11 +5061,20 @@ def handle_callback(cb: dict) -> None:
     # 带 task_id：同一 chat 并行多个分析时，点哪条进度的按钮就停哪条，互不影响。
     if data.startswith("stopan:"):
         task_id = data[len("stopan:"):]
-        kind = _analysis_cancel(task_id)
-        if kind:
-            answer_callback(cb_id, f"已请求停止{kind}，正在收尾…")
-        else:
+        if _task_state(task_id, chat_id) == "delivering":
+            answer_callback(cb_id, "报告已定稿、正在送达，无法再停止")
+            return
+        kind = _analysis_cancel(task_id, chat_id)     # 核对 chat 所有权
+        if not kind:
             answer_callback(cb_id, "该任务已结束或不存在")
+        elif _task_state(task_id, chat_id) is None:
+            # 尚未开跑就被撤销：登记已移除，不会发出任何模型请求
+            answer_callback(cb_id, f"已取消{kind}（尚未开始）")
+            edit_text(chat_id, message_id, f"🛑 已取消{kind}（尚未开始，未发出模型请求）。",
+                      _NO_KB)
+        else:
+            answer_callback(cb_id, f"已请求停止{kind}，正在收尾…")
+            edit_markup(chat_id, message_id, _stopping_keyboard(task_id))
         return
 
     # ── /fixtures 每场的「复盘/精算」直达按钮（访客可点，复用既有命令逻辑）──
@@ -4802,13 +5423,9 @@ def handle_callback(cb: dict) -> None:
         if not fid_str.isdigit():
             answer_callback(cb_id, "场次号错误")
             return
-        tid = _submit_analysis(chat_id, "基本面预分析", _run_fundamentals,
-                               chat_id, int(fid_str))
-        if tid:
-            answer_callback(cb_id, "开始基本面预分析…")
-        else:
-            answer_callback(cb_id,
-                            f"并行分析已达上限（{_ANALYSIS_MAX_PER_CHAT}），请先停止一个")
+        result = _submit_analysis(chat_id, "基本面预分析", _run_fundamentals,
+                                  fid=int(fid_str))
+        answer_callback(cb_id, _submit_reply(result, "开始基本面预分析…", "基本面预分析"))
         return
 
     # 全模型交叉精算：管理员点击后先选择标准或自定义侧重。
@@ -4840,10 +5457,9 @@ def handle_callback(cb: dict) -> None:
         if not fid_str.isdigit():
             answer_callback(cb_id, "场次号错误")
             return
-        tid = _submit_analysis(chat_id, "全模型精算", _run_multi_sop,
-                               chat_id, int(fid_str), "")
-        answer_callback(cb_id, "已开始全模型精算…" if tid
-                        else f"并行分析已达上限（{_ANALYSIS_MAX_PER_CHAT}）")
+        result = _submit_analysis(chat_id, "全模型精算", _run_multi_sop,
+                                  fid=int(fid_str), extra_instruction="")
+        answer_callback(cb_id, _submit_reply(result, "已受理全模型精算…", "全模型精算"))
         return
 
     if data.startswith("amc:"):
@@ -4854,15 +5470,15 @@ def handle_callback(cb: dict) -> None:
         if not fid_str.isdigit():
             answer_callback(cb_id, "场次号错误")
             return
-        _pending_multi_custom[chat_id] = int(fid_str)
         answer_callback(cb_id, "请回复自定义侧重")
         edit_markup(chat_id, message_id, {"inline_keyboard": []})
-        send(chat_id,
-             f"✍️ 请发一条消息，描述 fixture {fid_str} 的全模型精算侧重。\n"
-             "该侧重会传给所有专家、合并及审计模型；不能违反SOP。\n"
-             "例：「重点分析临场异动和大小球，不要泛泛复述基本面」。\n"
-             "（发 /cancel 取消）",
-             {"force_reply": True, "input_field_placeholder": "输入精算侧重…"})
+        _add_pending_text(
+            chat_id, "multi", int(fid_str),
+            prompt=(f"✍️ 请回复本条消息，描述 fixture {fid_str} 的全模型精算侧重。\n"
+                    "该侧重会传给所有专家、合并及审计模型；不能违反SOP。\n"
+                    "例：「重点分析临场异动和大小球，不要泛泛复述基本面」。\n"
+                    "（同时有多场待补充时请务必「回复」对应提示；发 /cancel 取消）"),
+            placeholder="输入精算侧重…")
         return
 
     # 预设精算按钮：不直接跑，先弹推理强度选择（ae:p:<fid>:<effort>）
@@ -4886,7 +5502,7 @@ def handle_callback(cb: dict) -> None:
              _effort_keyboard(chat_id, "c", fid))
         return
 
-    # 自定义侧重键盘：fo:t:<mode> 切换 / fo:x 补充文字 / fo:go 开始精算
+    # 自定义侧重键盘：fo:<panel>:t:<mode> 切换 / fo:<panel>:x 补充文字 / fo:<panel>:go 开始精算
     if data.startswith("fo:"):
         _handle_focus_callback(cb_id, chat_id, message_id, data)
         return
@@ -4922,11 +5538,9 @@ def handle_callback(cb: dict) -> None:
         if not fid_str.isdigit():
             answer_callback(cb_id, "场次号错误")
             return
-        tid = _submit_analysis(
-            chat_id, "全模型复盘", _run_multi_review,
-            chat_id, int(fid_str), "")
-        answer_callback(cb_id, "已开始全模型复盘…" if tid
-                        else f"并行分析已达上限（{_ANALYSIS_MAX_PER_CHAT}）")
+        result = _submit_analysis(chat_id, "全模型复盘", _run_multi_review,
+                                  fid=int(fid_str), extra_instruction="")
+        answer_callback(cb_id, _submit_reply(result, "已受理全模型复盘…", "全模型复盘"))
         return
 
     if data.startswith("rmxc:"):
@@ -4937,14 +5551,14 @@ def handle_callback(cb: dict) -> None:
         if not fid_str.isdigit():
             answer_callback(cb_id, "场次号错误")
             return
-        _pending_multi_review_custom[chat_id] = int(fid_str)
         answer_callback(cb_id, "请回复复盘侧重")
         edit_markup(chat_id, message_id, {"inline_keyboard": []})
-        send(chat_id,
-             f"✍️ 请发一条消息，描述 fixture {fid_str} 的全模型复盘侧重。\n"
-             "侧重会传给全部复盘专家、合并及审计模型，但不会泄漏赛果到盲推阶段。\n"
-             "（发 /cancel 取消）",
-             {"force_reply": True, "input_field_placeholder": "输入复盘侧重…"})
+        _add_pending_text(
+            chat_id, "multi_review", int(fid_str),
+            prompt=(f"✍️ 请回复本条消息，描述 fixture {fid_str} 的全模型复盘侧重。\n"
+                    "侧重会传给全部复盘专家、合并及审计模型，但不会泄漏赛果到盲推阶段。\n"
+                    "（同时有多场待补充时请务必「回复」对应提示；发 /cancel 取消）"),
+            placeholder="输入复盘侧重…")
         return
 
     # 复盘模式选定：rm:<sub>:<fid>（sub=b 只盲推/c 只对照/a 两步全跑）→ 再弹强度键盘
@@ -4990,24 +5604,22 @@ def handle_callback(cb: dict) -> None:
         eff_label = config.LLM_EFFORT_LABELS[eff]
         if mode == "c":
             answer_callback(cb_id, f"强度：{eff_label}，请选择侧重")
-            state = {"fid": fid, "effort": eff, "modes": set()}
-            _pending_focus[chat_id] = state
-            send(chat_id, f"强度已设【{eff_label}】。\n" + _FOCUS_PROMPT,
-                 _focus_keyboard(state))
+            _open_focus_panel(chat_id, fid, eff,
+                              f"fixture {fid}｜强度已设【{eff_label}】。\n" + _FOCUS_PROMPT)
         elif mode.startswith("r"):
             # 复盘：mode = rb(只盲推)/rc(只对照)/ra(两步全跑)
             sub_map = {"rb": "blind", "rc": "compare", "ra": "all"}
             sub_mode = sub_map.get(mode, "all")
             # 提交到独立分析池：期间该 chat 仍可用其它命令、停止按钮，也可再并行
-            tid = _submit_analysis(chat_id, "复盘", _run_review,
-                                   chat_id, fid, eff, sub_mode)
-            answer_callback(cb_id, f"强度：{eff_label}，已开始复盘…" if tid
-                            else f"并行分析已达上限（{_ANALYSIS_MAX_PER_CHAT}），请先停止一个")
+            result = _submit_analysis(chat_id, "复盘", _run_review, fid=fid,
+                                      effort=eff, sub_mode=sub_mode)
+            answer_callback(cb_id, _submit_reply(
+                result, f"强度：{eff_label}，已受理复盘…", "复盘"))
         else:
-            tid = _submit_analysis(chat_id, "精算", _run_sop,
-                                   chat_id, fid, "", eff)
-            answer_callback(cb_id, f"强度：{eff_label}，已开始精算…" if tid
-                            else f"并行分析已达上限（{_ANALYSIS_MAX_PER_CHAT}），请先停止一个")
+            result = _submit_analysis(chat_id, "精算", _run_sop, fid=fid,
+                                      extra_instruction="", effort=eff)
+            answer_callback(cb_id, _submit_reply(
+                result, f"强度：{eff_label}，已受理精算…", "精算"))
         return
 
     # 配置类按钮（联赛/庄家开关、翻页、搜索添加、改赛季）仅管理员可点

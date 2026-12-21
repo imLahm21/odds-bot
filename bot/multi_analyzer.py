@@ -8,7 +8,7 @@ import re
 import sqlite3
 import time
 from copy import deepcopy
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Callable
 
 from . import (analyzer, candidates, config, db, focus, full_model_settings,
@@ -290,11 +290,20 @@ def _route_meta(spec: dict, candidate: dict, position: int,
 _DEADLINE_SKIP = "超过职责总时限"
 
 
+def _route_queue_hint(queue_hint: dict | None, phase: str) -> dict:
+    """同组排队提示：开球时间沿用调用方；专家模块为 module，合稿/审计/修复为 final（收尾优先）。"""
+    return {**(queue_hint or {}),
+            "phase": "module" if phase.startswith(("module", "review_module")) else "final"}
+
+
 def _call_route(system: str, user: str, spec: dict, *, parse_json: bool,
                 phase: str, input_metrics: dict | None = None,
-                excluded_models=(), rescue: dict | None = None, cancel=None
-                ) -> tuple[object | None, dict]:
-    """Call a route one model at a time so contract errors also fail over."""
+                excluded_models=(), rescue: dict | None = None, cancel=None,
+                queue_hint: dict | None = None) -> tuple[object | None, dict]:
+    """Call a route one model at a time so contract errors also fail over.
+
+    职责截止：从本职责首次开始计时的绝对时刻（单调时钟）；主模型、各回退、公共兜底与
+    排队共用这段剩余时间，到期的请求不再发出或继续，剩余候选记为「超过职责总时限」。"""
     problems = _route_problems(spec)
     if problems:
         error = "精算路由配置错误：" + "；".join(problems)
@@ -326,6 +335,8 @@ def _call_route(system: str, user: str, spec: dict, *, parse_json: bool,
         return None, _route_meta(spec, {"model": "", "effort": ""}, 0, attempts,
                                 error=error, rescue_configured=rescue_configured)
     started = time.monotonic()
+    deadline = started + config.FULL_CONSULT_ROLE_DEADLINE
+    hint = _route_queue_hint(queue_hint, phase)
     last = candidates[-1]
     for chain_index, (position, candidate) in enumerate(candidates):
         if cancel is not None and cancel.is_set():
@@ -349,6 +360,7 @@ def _call_route(system: str, user: str, spec: dict, *, parse_json: bool,
                 system, user, model=model, effort=effort,
                 max_tokens=int(spec.get("max_tokens", 0) or 0),
                 input_metrics=input_metrics, cancel=cancel,
+                deadline=deadline, queue_hint=hint,
                 **({"route_group": candidate["route_group"]} if candidate.get("route_group") else {}),
             )
         except Exception as exc:  # noqa: BLE001
@@ -381,6 +393,10 @@ def _call_route(system: str, user: str, spec: dict, *, parse_json: bool,
                     return value, meta
                 error = "模型返回空内容"
         attempts.append({**candidate, "status": "error", "error": str(error)[:500]})
+        if cancel is not None and cancel.is_set():
+            # 已取消：不再尝试回退或兜底（不是端点故障）
+            return None, _route_meta(spec, candidate, position, attempts,
+                                     error="已取消", rescue_configured=rescue_configured)
         next_model = (candidates[chain_index + 1][1]["model"]
                       if chain_index + 1 < len(candidates) else "")
         log.warning(
@@ -476,6 +492,7 @@ def _run_one(task: dict, bundle: dict) -> dict:
         _module_system(task, bundle), _module_input(task, bundle), task,
         parse_json=True, phase=f"module:{task['id']}",
         rescue=bundle.get("rescue"), cancel=bundle.get("cancel"),
+        queue_hint=bundle.get("queue_hint"),
     )
     if value is None:
         return {
@@ -687,7 +704,7 @@ def _audit_report(bundle: dict, report: str, cards: list[dict], *,
         system, _audit_input(bundle, report, cards),
         spec if spec is not None else config.FULL_CONSULT_AUDIT,
         parse_json=True, phase="audit", excluded_models=excluded_models,
-        rescue=rescue, cancel=bundle.get("cancel"),
+        rescue=rescue, cancel=bundle.get("cancel"), queue_hint=bundle.get("queue_hint"),
     )
     return _audit_result(deterministic, parsed, route, "审计模型链全部失败")
 
@@ -762,7 +779,8 @@ def _synthesis_prompt(bundle: dict, cards: list[dict]) -> tuple[str, str, dict]:
 
 
 def _stream_report(system: str, user: str, metrics: dict, spec: dict, *,
-                    rescue: dict | None, trace: dict | None, cancel, progress, stage: str) -> str:
+                    rescue: dict | None, trace: dict | None, cancel, progress, stage: str,
+                    queue_hint: dict | None = None) -> str:
     """合并（V12、V13）：逐个候选流式调用——职责的主模型、各回退，最后公共兜底。
 
     任何候选出错（不论是否已有部分正文）都换下一个：全模型的合并正文不实时展示给
@@ -779,6 +797,8 @@ def _stream_report(system: str, user: str, metrics: dict, spec: dict, *,
     if rescue and rescue["model"]:
         plans.append(({**rescue, "max_tokens": 0}, True))
     started = time.monotonic()
+    deadline = started + config.FULL_CONSULT_ROLE_DEADLINE     # 整条合稿链共用的绝对截止
+    hint = {**(queue_hint or {}), "phase": "final"}
     for index, (current, is_rescue) in enumerate(plans):
         if cancel is not None and cancel.is_set():
             return ""
@@ -802,18 +822,21 @@ def _stream_report(system: str, user: str, metrics: dict, spec: dict, *,
 
         accumulated = ""
         produced = False
+        stage_notified = False      # 同一候选连续产生正文只通知一次合稿阶段（不按 token 发 TG）
         for kind, payload in llm_client.stream_chat_model(
                 system, user, model=current["model"], effort=current["effort"],
                 max_tokens=current["max_tokens"],
                 fallback_models=(),
                 input_metrics=metrics, on_model_used=model_used,
+                cancel=cancel, deadline=deadline, queue_hint=hint,
                 **({"route_group": current["route_group"]} if current.get("route_group") else {})):
             if cancel is not None and cancel.is_set():
                 return ""
             if kind == "delta":
                 accumulated = payload
                 produced = produced or bool(payload)
-                if progress:
+                if progress and not stage_notified:
+                    stage_notified = True
                     progress(stage)
             elif kind == "done":
                 accumulated = payload or accumulated
@@ -847,7 +870,8 @@ def _synthesize(bundle: dict, cards: list[dict], cancel=None,
     system, user, metrics = _synthesis_prompt(bundle, cards)
     return _stream_report(system, user, metrics,
         spec if spec is not None else config.FULL_CONSULT_SYNTHESIS,
-        rescue=rescue, trace=trace, cancel=cancel, progress=progress, stage="synthesis")
+        rescue=rescue, trace=trace, cancel=cancel, progress=progress, stage="synthesis",
+        queue_hint=bundle.get("queue_hint"))
 
 
 def execution_note(result: dict) -> str:
@@ -936,20 +960,31 @@ def _expert_cards(results: list[dict]) -> list[dict]:
     ]
 
 
+_MODULE_POLL_SECONDS = 0.5
+
+
 def _run_modules(tasks: list[dict], bundle: dict, cancel, progress, kind: str,
                  prefix: str) -> list[dict]:
+    """并发跑全部专家模块；结果仍按配置顺序组合。
+    用可轮询的 wait(FIRST_COMPLETED) 代替 as_completed：没有任何专家返回时也能及时发现停止；
+    停止时撤销尚未开始的专家，正在读流的专家经 bundle["cancel"] 收到停止信号。"""
     results: list[dict] = []
     executor = ThreadPoolExecutor(
         max_workers=config.FULL_CONSULT_MAX_WORKERS, thread_name_prefix=prefix)
-    futures = [executor.submit(_run_one, task, bundle) for task in tasks]
+    pending = {executor.submit(_run_one, task, bundle) for task in tasks}
     try:
-        for future in as_completed(futures):
+        while pending:
             if cancel is not None and cancel.is_set():
                 break
-            result = future.result()
-            results.append(result)
-            if progress:
-                progress(kind, result)
+            done, pending = wait(pending, timeout=_MODULE_POLL_SECONDS,
+                                 return_when=FIRST_COMPLETED)
+            for future in done:
+                if cancel is not None and cancel.is_set():
+                    break
+                result = future.result()
+                results.append(result)
+                if progress:
+                    progress(kind, result)
     finally:
         if cancel is not None and cancel.is_set():
             executor.shutdown(wait=False, cancel_futures=True)
@@ -984,7 +1019,7 @@ def run(csv_text: str, fundamentals: str, home: str, away: str,
         progress: Callable[[str, dict | None], None] | None = None, *,
         profile: str = "analyze", settings: dict | None = None,
         apply_focus_modes: bool = True, count_explore: bool = True,
-        pricing_input=None,
+        pricing_input=None, queue_hint: dict | None = None,
         ) -> tuple[str, dict]:
     """执行全模型精算，返回 (报告, 执行摘要)。
 
@@ -1005,6 +1040,7 @@ def run(csv_text: str, fundamentals: str, home: str, away: str,
         routes.get("_rescue", full_model_settings.rescue_defaults(profile)))
     bundle = {
         "rescue": rescue, "cancel": cancel,
+        "queue_hint": dict(queue_hint or {}),
         "focus_enabled": apply_focus_modes,
         "csv_text": csv_text or "",
         "fundamentals": fundamentals or "",
@@ -1070,7 +1106,7 @@ def run(csv_text: str, fundamentals: str, home: str, away: str,
             + "\n### 代码候选表\n" + (bundle["candidates_block"] or "无（数据不足）"),
             routes["synthesis"], parse_json=False,
             phase="repair",
-            rescue=rescue, cancel=cancel,
+            rescue=rescue, cancel=cancel, queue_hint=bundle.get("queue_hint"),
         )
         if repaired:
             repaired = str(repaired).strip()
@@ -1146,7 +1182,7 @@ def _review_audit(bundle: dict, report: str, cards: list[dict], *,
     parsed, route = _call_route(
         system, audit_user, spec if spec is not None else config.FULL_CONSULT_AUDIT,
         parse_json=True, phase="review_audit", excluded_models=excluded_models,
-        rescue=rescue, cancel=bundle.get("cancel"),
+        rescue=rescue, cancel=bundle.get("cancel"), queue_hint=bundle.get("queue_hint"),
     )
     return _audit_result(deterministic, parsed, route, "复盘审计模型链全部失败")
 
@@ -1193,7 +1229,8 @@ def _review_synthesize(bundle: dict, cards: list[dict], cancel=None,
     system, user, metrics = _review_synthesis_prompt(bundle, cards)
     return _stream_report(system, user, metrics,
         spec if spec is not None else config.FULL_CONSULT_SYNTHESIS,
-        rescue=rescue, trace=trace, cancel=cancel, progress=progress, stage="review_synthesis")
+        rescue=rescue, trace=trace, cancel=cancel, progress=progress, stage="review_synthesis",
+        queue_hint=bundle.get("queue_hint"))
 
 
 def run_review(csv_text: str, forecast: str, result_text: str,
@@ -1203,6 +1240,7 @@ def run_review(csv_text: str, forecast: str, result_text: str,
                progress: Callable[[str, dict | None], None] | None = None, *,
                settings: dict | None = None,
                score: tuple[int, int] | None = None,
+               queue_hint: dict | None = None,
                ) -> tuple[str, dict]:
     """执行第二阶段全模型对照复盘，返回 (六段报告, 执行摘要)。
 
@@ -1220,6 +1258,7 @@ def run_review(csv_text: str, forecast: str, result_text: str,
         routes.get("_rescue", full_model_settings.rescue_defaults("review")))
     bundle = {
         "rescue": rescue, "cancel": cancel,
+        "queue_hint": dict(queue_hint or {}),
         "review_mode": True,
         "csv_text": csv_text or "",
         "forecast": forecast or "",
@@ -1275,7 +1314,7 @@ def run_review(csv_text: str, forecast: str, result_text: str,
             + (("\n" + bundle["settlement_block"]) if bundle["settlement_block"] else ""),
             routes["synthesis"], parse_json=False,
             phase="review_repair",
-            rescue=rescue, cancel=cancel,
+            rescue=rescue, cancel=cancel, queue_hint=bundle.get("queue_hint"),
         )
         if repaired:
             repaired = str(repaired).strip()

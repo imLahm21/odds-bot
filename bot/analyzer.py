@@ -131,12 +131,21 @@ def finalize_decision(report: str, home: str = "", away: str = "",
             explore_allowed=("conservative" not in modes) and (
                 _explore_budget_left() if count_explore else config.EXPLORE_MODE == "on"),
             modes=modes, writer_model=writer_model)
+        if (selection is not None and selection.tier == "explore" and count_explore
+                and not _reserve_explore()):
+            # 最后一个名额被抢走或额度库写入失败：同一份报告、同一组选项按原规则重选
+            # （禁止探索、不调 Jev，只在无正 edge 且候选为探索时进入，不再请求模型）
+            log.warning("探索注额度原子占用未成功，按原规则改为无探索结果")
+            selection = typesafe_decisions.select_decision(
+                report, home, away, league,
+                min_confidence=config.TYPESAFE_DECISION_MIN_CONFIDENCE,
+                explore_allowed=False, use_jev=False,
+                modes=modes, writer_model=writer_model)
+        # 先确定最终结果，再记日志、附观察、改写正文，保证正文与 decision_final 一致
         typesafe_decisions.log_selection(report, selection)
         if selection is None:
             log.warning("第 8 节候选表无法解析，保留报告模型的选择")
             return report
-        if selection.tier == "explore" and count_explore:
-            _count_explore()
         if v2 == "observe" and pricing is not None:
             selection = _observe(selection, report, pricing, tuple(modes or ()))
         return typesafe_decisions.apply_selection(report, selection)
@@ -216,16 +225,20 @@ def _explore_budget_left() -> bool:
         return False
 
 
-def _count_explore() -> None:
+def _reserve_explore() -> bool:
+    """正式出具探索注前原子占用一次当日额度（短写事务内检查并 +1）。
+    只有写入成功才可出具探索注；名额已满或额度库读写失败都返回 False（绝不放行）。
+    EXPLORE_DAILY_MAX ≤0（不限）时照常计数。"""
     try:
         from . import db
         conn = db.get_conn()
         try:
-            db.incr_explore_used(conn, _cst_day())
+            return db.reserve_explore(conn, _cst_day(), config.EXPLORE_DAILY_MAX)
         finally:
             conn.close()
-    except Exception as exc:
-        log.warning("探索注计数写入失败（%s）", type(exc).__name__)
+    except Exception as exc:  # noqa: BLE001 — 数据库错误不得变成未经批准的探索建议
+        log.warning("探索注额度占用失败（%s），本场不下探索注", type(exc).__name__)
+        return False
 
 # 请求头清洗迁至 llm_client.clean_header_value；此处保留别名兼容旧引用。
 _clean_header_value = llm_client.clean_header_value
@@ -586,17 +599,28 @@ def _call_llm(system: str, user: str, effort: str = "",
 
 def _stream_llm(system: str, user: str, effort: str = "",
                 tier: str = "heavy", max_tokens: int = 0, visitor: bool = False,
-                input_metrics: dict | None = None):
+                input_metrics: dict | None = None, *, purpose: str = "",
+                task_id: str = "", cancel=None, queue_hint: dict | None = None):
     """薄委托 llm_client.stream_chat。yield 事件契约：
     ('warning', 输入规模预警) / ('delta', 累积全文) / ('done', 全文) / ('error', 错误串)。
     tier 决定用哪档运行时选定模型（主 SOP=heavy、基本面=balanced）；
     visitor=True 用该档访客那份模型。
     流式超时用 DB 的 stream_first_byte_timeout + stream_idle_timeout；
     仅在首字节前跨端点故障转移（见 llm_client.stream_chat）。
+    purpose / task_id / cancel / queue_hint 原样透传（purpose 默认空 = 不启用固定缓存键）。
     """
+    kwargs = {}
+    if purpose:
+        kwargs["purpose"] = purpose
+    if task_id:
+        kwargs["task_id"] = task_id
+    if cancel is not None:
+        kwargs["cancel"] = cancel
+    if queue_hint is not None:
+        kwargs["queue_hint"] = queue_hint
     yield from llm_client.stream_chat(system, user, effort=effort, tier=tier,
                                       max_tokens=max_tokens, visitor=visitor,
-                                      input_metrics=input_metrics)
+                                      input_metrics=input_metrics, **kwargs)
 
 
 SHADOW_LEAN_INSTRUCTION = (
@@ -1557,7 +1581,8 @@ def analyze_stream(csv_text: str, fundamentals: str,
                    home: str, away: str, league: str,
                    extra_instruction: str = "", effort: str = "",
                    visitor: bool = False, *, count_explore: bool = True,
-                   pricing_input=None):
+                   pricing_input=None, purpose: str = "", task_id: str = "",
+                   cancel=None, queue_hint: dict | None = None):
     """流式精算。yield 进度/结果事件，供 bot 实时播报：
       ('warning', 预警串)   —— 预计输入超过 warn-only 阈值，请求仍继续
       ('stage', n, 阶段名)  —— 模型开始写第 n 段（n=1..7）
@@ -1567,6 +1592,10 @@ def analyze_stream(csv_text: str, fundamentals: str,
     extra_instruction: 用户自定义侧重，透传给 _analyze_prompts。
     effort: 推理强度，透传给 _stream_llm。
     visitor: True=访客触发，用重档访客那份模型（管理员触发则用管理员那份）。
+    purpose: 调用用途；只有普通赛前预设 / 自定义精算由 tgbot._run_sop 显式传 "prematch"
+      （才可能带固定缓存键）。复盘盲推等复用本函数的路径不传，不能凭函数名或 tier 判断。
+    task_id / cancel / queue_hint：任务关联、停止事件与同组排队提示，透传给 llm_client。
+      已请求停止时不调用最终决策（不占探索额度、不出新决策）。
     """
     import re
     if not available():
@@ -1582,7 +1611,9 @@ def analyze_stream(csv_text: str, fundamentals: str,
     seen: set[int] = set()
     for kind, payload in _stream_llm(system, user, effort, tier="heavy",
                                      visitor=visitor,
-                                     input_metrics=input_metrics):
+                                     input_metrics=input_metrics, purpose=purpose,
+                                     task_id=task_id, cancel=cancel,
+                                     queue_hint=queue_hint):
         if kind == "delta":
             # 每收到一块就透传一个轻量事件，供 bot 循环高频检查中断（消费方忽略未知事件）
             yield ("progress",)
@@ -1592,6 +1623,9 @@ def analyze_stream(csv_text: str, fundamentals: str,
                     seen.add(n)
                     yield ("stage", n, _STAGE_NAMES[n])
         elif kind == "done":
+            if cancel is not None and cancel.is_set():
+                # 取消且尚未定稿：不调用最终决策、不占探索额度、不产出半份报告
+                return
             # 报告末尾附规则版本指纹（审查第 35 项）：让两份同场报告的差异
             # 能归因到「规则变了 / 输入变了 / 模型变了」三者之一。
             has_h2h, has_form = fund_has(fundamentals)
@@ -1617,7 +1651,8 @@ def analyze_stream(csv_text: str, fundamentals: str,
 
 
 def review_blind_stream(csv_text: str, home: str, away: str, league: str,
-                        effort: str = "", visitor: bool = False):
+                        effort: str = "", visitor: bool = False, *, task_id: str = "",
+                        cancel=None, queue_hint: dict | None = None):
     """复盘第一遍【盲推】：只喂盘口 CSV，不给比分、不给基本面，
     让模型从上到下正向跑 SOP 步骤 1~8 得出赛前预判（它此时并不知道结果）。
     直接复用 analyze_stream（基本面置空），阶段名沿用精算 8 段。
@@ -1627,8 +1662,10 @@ def review_blind_stream(csv_text: str, home: str, away: str, league: str,
                   "请仅依据盘口走势正向执行 SOP 步骤 1~8，给出赛前预判结论"
                   "与当时应下的投注决策。）")
     # 盲推是复盘的一部分，不是当日真正的精算：不占当日探索注额度（V14）
+    # 不传 purpose：盲推不是普通赛前精算，不带固定缓存键
     yield from analyze_stream(csv_text, blind_note, home, away, league,
-                              effort=effort, visitor=visitor, count_explore=False)
+                              effort=effort, visitor=visitor, count_explore=False,
+                              task_id=task_id, cancel=cancel, queue_hint=queue_hint)
 
 
 def _review_prompts(csv_text: str, forecast_text: str, result_text: str,
@@ -1761,7 +1798,8 @@ _REVIEW_TOTAL_STAGES = 6
 def review_stream(csv_text: str, forecast_text: str, result_text: str,
                   home: str, away: str, league: str, effort: str = "",
                   fund_brief: str = "", visitor: bool = False, *,
-                  score: tuple[int, int] | None = None):
+                  score: tuple[int, int] | None = None, task_id: str = "",
+                  cancel=None, queue_hint: dict | None = None):
     """复盘第二遍对照（流式）。score：全场比分，非空时注入代码算好的假设结算表。yield 进度/结果事件（同 analyze_stream）：
       ('warning', 预警串)   —— 预计输入超过 warn-only 阈值，请求仍继续
       ('stage', n, 阶段名)  —— 模型开始写第 n 段（n=1..6）
@@ -1783,7 +1821,8 @@ def review_stream(csv_text: str, forecast_text: str, result_text: str,
     seen: set[int] = set()
     for kind, payload in _stream_llm(system, user, effort, tier="heavy",
                                      visitor=visitor,
-                                     input_metrics=input_metrics):
+                                     input_metrics=input_metrics, task_id=task_id,
+                                     cancel=cancel, queue_hint=queue_hint):
         if kind == "delta":
             for m in head_re.finditer(payload):
                 n = int(m.group(1))

@@ -1273,6 +1273,9 @@ FULL_CONSULT_MAX_WORKERS = 9          # 原为 4；实际并发由 LLM_GROUP_MAX
 FULL_CONSULT_TIMEOUT = 300            # 已不被全模型使用（改流式）；保留定义避免外部引用报错
 FULL_CONSULT_MIN_OK_MODULES = 5       # 成功模块少于此数就不进入合并
 FULL_CONSULT_ROLE_DEADLINE = 900      # 单个职责的模型链总时限（秒）；超过后不再尝试下一个模型
+# 全局同时推进的全模型精算场数（候选值）；第 3 场起在进分析池之前排队、可取消。
+# 不限制普通精算，也不改单场 9 个专家的 FULL_CONSULT_MAX_WORKERS。
+FULL_CONSULT_MAX_ACTIVE = 2
 FULL_CONSULT_CARD_MAX_CHARS = 6000    # 单张专家卡片进入合并/审计提示词的字符上限
 FULL_CONSULT_REPAIR_MIN_RATIO = 0.6   # 修复后报告长度不得低于原报告的比例
 
@@ -1311,6 +1314,35 @@ LLM_CACHE_WARMUP_GROUP_PREFIXES = ("cpa_", "op_")
 def llm_group_uses_cache_warmup(group: str) -> bool:
     """该授权组是否按「领头场先发、其余等缓存写好再发」错峰（否则走递增错峰）。"""
     return bool(group) and group.startswith(LLM_CACHE_WARMUP_GROUP_PREFIXES)
+
+
+# 固定输入缓存键（prompt_cache_key）只发给实测验证过的「授权组 → 本地模型名」组合：
+# 普通赛前精算（预设 / 自定义）且本次实际端点在该组、实际模型在表内时，请求体顶层带
+# 由 [授权组, 上游模型名, 最终 system] 算出的键；其他组、模型与链路保持原请求格式。
+# 扩展到别的组或模型前须先实测（docs/多场精算三路并行与输入缓存优化执行计划.md 2.2）。
+LLM_PROMPT_CACHE_KEY_ROUTES: dict[str, frozenset[str]] = {
+    "cpa_gpt": frozenset({"gpt-6.3-astra-cpa"}),
+}
+
+
+def llm_prompt_cache_key_enabled(model: str, route_group: str) -> bool:
+    """该本地模型名经该授权组发出时是否带固定缓存键（并按发包时刻短错峰）。"""
+    return model in LLM_PROMPT_CACHE_KEY_ROUTES.get(route_group or "", frozenset())
+
+
+# 上述目标请求的短错峰（秒，候选值）：同一缓存键的跟随者只等到「领头请求实际发出后 N 秒」
+# 再进入原有的组并发名额竞争。0 = 不等待但仍带键（便于对照）。
+# 旧开关 LLM_CACHE_WARMUP_SECONDS 显式为 0 时同样关闭这一等待；它仍控制其他 CPA / OP 路径的 25 秒。
+LLM_CPA_GPT_WARMUP_SECONDS = _typesafe_nonnegative_int("LLM_CPA_GPT_WARMUP_SECONDS", 6)
+# 同一缓存键的批次在全部任务结束后空闲多久清除（秒，初始参考值，实际缓存寿命未知）
+LLM_PROMPT_CACHE_IDLE_SECONDS = 240
+
+
+def llm_cpa_gpt_warmup_seconds() -> int:
+    """目标请求实际生效的错峰秒数（旧总开关为 0 时一并关闭）。"""
+    if LLM_CACHE_WARMUP_SECONDS <= 0:
+        return 0
+    return LLM_CPA_GPT_WARMUP_SECONDS
 
 
 def llm_needs_system_cache_breakpoint(model: str, route_group: str) -> bool:

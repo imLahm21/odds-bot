@@ -25,6 +25,7 @@ import os
 import re
 import time
 import json
+import hashlib
 import logging
 import threading
 import uuid
@@ -807,21 +808,22 @@ def _usage_summary(usage: dict | None) -> dict | None:
 
 
 def _log_usage(request_id: str, model: str, endpoint: str,
-               usage: dict | None) -> None:
-    """记录接口实际 usage；供应商未返回时明确记录 unavailable。"""
+               usage: dict | None, task_id: str = "") -> None:
+    """记录接口实际 usage；供应商未返回时明确记录 unavailable（不能按零命中统计）。
+    缺失的单项（如未返回 cached_tokens）照记 None，不补成 0。task_id 关联到本地场次。"""
     summary = _usage_summary(usage)
     if summary is None:
-        log.info("LLM实际用量 request=%s model=%s endpoint=%s usage=unavailable",
-                 request_id, model, endpoint)
+        log.info("LLM实际用量 request=%s model=%s endpoint=%s usage=unavailable task=%s",
+                 request_id, model, endpoint, task_id or "-")
         return
     log.info(
         "LLM实际用量 request=%s model=%s endpoint=%s input_tokens=%s "
         "output_tokens=%s cached_tokens=%s cache_write_tokens=%s cache_miss_tokens=%s "
-        "reasoning_tokens=%s total_tokens=%s",
+        "reasoning_tokens=%s total_tokens=%s task=%s",
         request_id, model, endpoint, summary["input_tokens"],
         summary["output_tokens"], summary["cached_tokens"],
         summary["cache_write_tokens"], summary["cache_miss_tokens"],
-        summary["reasoning_tokens"], summary["total_tokens"])
+        summary["reasoning_tokens"], summary["total_tokens"], task_id or "-")
 
 
 def _payload_token_limit(payload: dict) -> tuple[str, int | None]:
@@ -903,11 +905,104 @@ def _headers(ep: dict) -> dict:
 _CONNECT_TIMEOUT = 10   # 连接超时（秒），与读超时分开
 
 
-# ─── 重档并发上限（按授权组的信号量）────────────────────────────────────────
+# ─── 重档并发上限（按授权组的有序闸门）──────────────────────────────────────
 # 只约束重档/全模型的长请求；轻档与平衡档直接放行（见 config.LLM_GROUP_MAX_CONCURRENT）。
+# 名额数沿用原组上限（唯一并发计数依据），阻塞与流式重档都经过同一个入口；名额空出时
+# 在排队者中按（已知开球时间升序、未知排后 → 同开球时刻出稿/合稿/审计/修复优先 → 到达序号）
+# 选下一位，后来的请求不能绕过排队者，正在执行的请求不被抢占。不同授权组互不持锁。
 _QUEUED_EVENT = "queued"
 _QUEUE_POLL_SECONDS = 2.0
-_group_slots: dict[str, threading.BoundedSemaphore] = {}
+_STOP_POLL_SECONDS = 0.5
+# 内部事件：本次请求已取消或超过职责时限。不计熔断、不在同端点重试、不切端点或回退模型。
+_STOPPED_EVENT = "stopped"
+_TERMINAL_EVENTS = frozenset({"done", "error", "ratelimit", _TOKEN_EXHAUSTED_EVENT,
+                              _STOPPED_EVENT})
+
+
+def _queue_rank(hint: dict | None, seq: int) -> tuple:
+    """同组排队顺序：已知开球时间升序（未知排在已知之后）→ 收尾阶段优先 → 到达序号。"""
+    hint = hint or {}
+    kickoff = hint.get("kickoff")
+    known = isinstance(kickoff, (int, float))
+    return (0 if known else 1, float(kickoff) if known else 0.0,
+            0 if hint.get("phase") == "final" else 1, seq)
+
+
+class _GroupGate:
+    """一个授权组的重档名额。兼容 BoundedSemaphore 的 acquire()/release()，
+    另提供排队票据：enqueue → wait（可分多轮，保持原排队位置）→ cancel（撤回）。"""
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = max(1, int(capacity))
+        self._in_use = 0
+        self._waiting: list[list] = []          # [rank, granted]
+        self._seq = 0
+        self._cv = threading.Condition()
+
+    def available(self) -> int:
+        with self._cv:
+            return self.capacity - self._in_use
+
+    def waiting(self) -> int:
+        with self._cv:
+            return len(self._waiting)
+
+    def _grant_locked(self) -> None:
+        granted = False
+        while self._waiting and self._in_use < self.capacity:
+            best = min(self._waiting, key=lambda t: t[0])
+            self._waiting.remove(best)
+            best[1] = True
+            self._in_use += 1
+            granted = True
+        if granted:
+            self._cv.notify_all()
+
+    def enqueue(self, hint: dict | None = None) -> list:
+        with self._cv:
+            self._seq += 1
+            ticket = [_queue_rank(hint, self._seq), False]
+            self._waiting.append(ticket)
+            self._grant_locked()
+            return ticket
+
+    def wait(self, ticket: list, timeout: float | None) -> bool:
+        """等到该票据被授予名额或超时；超时不丢排队位置。"""
+        with self._cv:
+            if not ticket[1]:
+                self._cv.wait_for(lambda: ticket[1],
+                                  None if timeout is None else max(0.0, timeout))
+            return ticket[1]
+
+    def cancel(self, ticket: list) -> bool:
+        """撤回排队。若撤回前已被授予名额返回 True（调用方持有名额，须 release）。"""
+        with self._cv:
+            if ticket[1]:
+                return True
+            if ticket in self._waiting:
+                self._waiting.remove(ticket)
+                self._cv.notify_all()
+            return False
+
+    def acquire(self, blocking: bool = True, timeout: float | None = None,
+                priority: dict | None = None) -> bool:
+        ticket = self.enqueue(priority)
+        if ticket[1]:
+            return True
+        if blocking and self.wait(ticket, timeout):
+            return True
+        return self.cancel(ticket)
+
+    def release(self) -> None:
+        with self._cv:
+            if self._in_use <= 0:
+                raise ValueError("Semaphore released too many times")
+            self._in_use -= 1
+            self._grant_locked()
+            self._cv.notify_all()
+
+
+_group_slots: dict[str, _GroupGate] = {}
 _group_slots_lock = threading.Lock()
 
 
@@ -920,23 +1015,177 @@ def group_concurrency_limit(route_group: str) -> int:
     return max(1, keys * int(config.LLM_GROUP_CONCURRENT_PER_KEY))
 
 
-def _group_slot(route_group: str) -> threading.BoundedSemaphore:
+def _group_slot(route_group: str) -> _GroupGate:
     with _group_slots_lock:
         slot = _group_slots.get(route_group)
         if slot is None:
-            slot = threading.BoundedSemaphore(group_concurrency_limit(route_group))
+            slot = _GroupGate(group_concurrency_limit(route_group))
             _group_slots[route_group] = slot
         return slot
 
 
+# ─── 单次请求控制：停止事件、职责截止、排队提示、任务关联 ───────────────────
+class _RequestCtl:
+    """一次实际请求尝试的控制与观测。截止时刻与所有持续时间都用单调时钟。
+    只保存标识、状态与计数；不保存提示词、缓存键原文、模型正文或凭据。"""
+
+    def __init__(self, *, cancel=None, deadline: float | None = None,
+                 queue_hint: dict | None = None, task_id: str = "",
+                 request_id: str = "", attempt: int = 0,
+                 warmup_key: tuple | None = None, warmup_seconds: float = 0.0,
+                 cache_key: bool = False) -> None:
+        self.cancel = cancel
+        self.deadline = deadline
+        self.queue_hint = queue_hint or {}
+        self.task_id = task_id
+        self.request_id = request_id or "-"
+        self.attempt = attempt
+        self.cache_key = cache_key
+        # 等待秒数为 0 时不进错峰闸门（固定键照常发送）
+        self.warmup_key = warmup_key if warmup_key and warmup_seconds > 0 else None
+        self.warmup_seconds = float(warmup_seconds)
+        self.is_leader = False
+        self.warmup_joined = False
+        self.created = monotonic()
+        self.timing: dict[str, float] = {}
+
+    @property
+    def token(self) -> str:
+        return f"{self.request_id}:{self.attempt}"
+
+    def remaining(self) -> float:
+        return float("inf") if self.deadline is None else self.deadline - monotonic()
+
+    def stop_reason(self) -> str:
+        if self.cancel is not None and self.cancel.is_set():
+            return "已取消"
+        if self.deadline is not None and monotonic() >= self.deadline:
+            return "超过职责时限"
+        return ""
+
+    def bound(self, seconds: float) -> float:
+        """把一次等待或网络超时限制在剩余预算内（至少 1 毫秒，避免 0 超时被当成阻塞）。"""
+        rem = self.remaining()
+        return seconds if rem == float("inf") else max(0.001, min(seconds, rem))
+
+    def wait(self, seconds: float) -> bool:
+        """可被停止打断的等待（退避用）；返回 True 表示等完且未停止。"""
+        seconds = max(0.0, min(seconds, self.remaining()))
+        if self.cancel is not None:
+            self.cancel.wait(seconds)
+        elif seconds > 0:
+            time.sleep(seconds)
+        return not self.stop_reason()
+
+    def before_post(self) -> bool:
+        """每次 requests.post 之前调用：已取消或到期返回 False（不发请求）。
+        第一次发出时记录发出时刻；若是发包层错峰的领头请求，同时记 t0 并唤醒同键跟随者。"""
+        if self.stop_reason():
+            return False
+        if "sent" not in self.timing:
+            self.timing["sent"] = monotonic()
+            if self.warmup_key is not None and self.is_leader:
+                _warmup_mark_sent(self)
+        return True
+
+
+def _stopped(ctl: _RequestCtl) -> tuple[str, str]:
+    return (_STOPPED_EVENT, f"LLM 请求失败（{ctl.stop_reason() or '已取消'}）")
+
+
+# ─── 发包层短错峰（固定缓存键的目标请求）────────────────────────────────────
+# 同一 (授权组, 缓存键) 为一批：第一个就绪的请求当领头，直接进原组名额竞争；跟随者在
+# 领头「实际发出」（拿到名额、通过停止检查、即将第一次 requests.post）之后再等 N 秒，
+# 到点共同进入原名额竞争。等待期间不占组名额，可被停止打断。领头未发出就退出时由下一个
+# 拿到锁的同键请求接替（只选一位）；已发出后不因一次失败把整批重新延迟。
+# 批次在全部参与请求结束后空闲 LLM_PROMPT_CACHE_IDLE_SECONDS 秒才清除。
+_warmup_cv = threading.Condition()
+_warmup_batches: dict[tuple, dict] = {}
+
+
+def _prompt_cache_key(route_group: str, payload: dict) -> str:
+    """固定缓存键：只由授权组、真实上游模型名与最终 system 内容决定。
+    比赛、侧重、任务号、日期等都不进键；规则、system 或模型变化时自然换键。"""
+    material = json.dumps(
+        [route_group, payload["model"], payload["messages"][0]["content"]],
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")
+    return "odds-sop-v1-" + hashlib.sha256(material).hexdigest()[:32]
+
+
+def _warmup_decide_locked(batch: dict, token: str, seconds: float, now: float) -> float | None:
+    """返回还需等待的秒数：0 = 立即进名额竞争；None = 等领头发出（调用方须持 _warmup_cv）。"""
+    if batch["t0"] is not None:
+        return max(0.0, batch["t0"] + seconds - now)
+    if batch["leader"] in (None, token):
+        batch["leader"] = token
+        return 0.0
+    return None
+
+
+def _warmup_purge_locked(now: float) -> None:
+    idle = config.LLM_PROMPT_CACHE_IDLE_SECONDS
+    for key in [k for k, b in _warmup_batches.items()
+                if not b["active"] and b["idle_since"] is not None
+                and now - b["idle_since"] > idle]:
+        _warmup_batches.pop(key, None)
+
+
+def _warmup_gate(ctl: _RequestCtl) -> str:
+    """进入同键批次并等到可以竞争组名额；返回停止原因（空串表示可以继续）。"""
+    with _warmup_cv:
+        _warmup_purge_locked(monotonic())
+        batch = _warmup_batches.setdefault(
+            ctl.warmup_key, {"leader": None, "t0": None, "active": set(), "idle_since": None})
+        batch["active"].add(ctl.token)
+        batch["idle_since"] = None
+        ctl.warmup_joined = True
+        while True:
+            wait = _warmup_decide_locked(batch, ctl.token, ctl.warmup_seconds, monotonic())
+            if wait == 0:
+                ctl.is_leader = batch["leader"] == ctl.token and batch["t0"] is None
+                return ""
+            reason = ctl.stop_reason()
+            if reason:
+                return reason
+            timeout = _STOP_POLL_SECONDS if wait is None else min(wait, _STOP_POLL_SECONDS)
+            _warmup_cv.wait(ctl.bound(timeout))
+
+
+def _warmup_mark_sent(ctl: _RequestCtl) -> None:
+    with _warmup_cv:
+        batch = _warmup_batches.get(ctl.warmup_key)
+        if batch is not None and batch["leader"] == ctl.token and batch["t0"] is None:
+            batch["t0"] = monotonic()
+            _warmup_cv.notify_all()
+            log.info("LLM缓存错峰 领头已发出 task=%s request=%s attempt=%d wait=%.0fs",
+                     ctl.task_id or "-", ctl.request_id, ctl.attempt, ctl.warmup_seconds)
+
+
+def _warmup_leave(ctl: _RequestCtl) -> None:
+    if not ctl.warmup_joined:
+        return
+    with _warmup_cv:
+        batch = _warmup_batches.get(ctl.warmup_key)
+        if batch is not None:
+            batch["active"].discard(ctl.token)
+            if batch["leader"] == ctl.token and batch["t0"] is None:
+                batch["leader"] = None          # 领头未发就退出：下一位同键请求接替
+            if not batch["active"]:
+                batch["idle_since"] = monotonic()
+            _warmup_cv.notify_all()
+    ctl.warmup_joined = False
+
+
 def _limited_chat(limited: bool, ep: dict, payload: dict, read_to: int,
-                  max_retries: int, request_id: str = ""):
-    """_do_chat 外包一层组内并发上限；排队时间不计入读超时。"""
+                  max_retries: int, request_id: str = "",
+                  queue_hint: dict | None = None):
+    """_do_chat 外包一层组内并发上限；排队时间不计入读超时。返回前已归还名额。"""
     if not limited:
         return _do_chat(ep, payload, read_to, max_retries, request_id)
     slot = _group_slot(ep["route_group"])
     started = monotonic()
-    slot.acquire()
+    slot.acquire(priority=queue_hint)
     acquired = monotonic()
     ok = False
     try:
@@ -952,46 +1201,106 @@ def _limited_chat(limited: bool, ep: dict, payload: dict, read_to: int,
         _log_timing(ep, payload, acquired - started, None, monotonic() - acquired, ok)
 
 
+_STATUS_BY_EVENT = {"done": "ok", "error": "error", "ratelimit": "ratelimit",
+                    _TOKEN_EXHAUSTED_EVENT: "token_exhausted", _STOPPED_EVENT: "stopped"}
+
+
 def _limited_stream(limited: bool, ep: dict, payload: dict, first_byte_to: int,
-                    idle_to: int, max_retries: int = 0):
+                    idle_to: int, max_retries: int = 0, ctl: _RequestCtl | None = None):
     """_stream_one 外包一层组内并发上限。
 
-    排队期间每 _QUEUE_POLL_SECONDS 秒 yield 一次 ('queued', 已等秒数)，
-    让上层（tgbot 的停止按钮）在排队时也能中断；消费方提前退出时由 finally 归还名额。
+    - 目标请求（带固定缓存键）先过发包层短错峰（不占组名额），再进原组名额竞争；
+    - 排队期间每轮最多等 min(_QUEUE_POLL_SECONDS, 剩余预算) 秒，yield ('queued', 已等秒数)
+      让上层检查停止键；拿到名额后再判断是否已取消或到期；
+    - 终态事件（done / error / ratelimit / 预算耗尽 / 停止）先暂存：结束当前 HTTP 流、关闭响应、
+      记录耗时并在 finally 恰好归还一次名额后，才交给上层——上层拿到 done 去定稿时名额已空出；
+    - 消费方提前退出（停止键）时同样由 finally 撤回排队或归还名额。
     """
+    ctl = ctl or _RequestCtl()
     if not limited:
-        yield from _stream_one(ep, payload, first_byte_to, idle_to, max_retries)
+        yield from _stream_one(ep, payload, first_byte_to, idle_to, max_retries, ctl)
         return
     slot = _group_slot(ep["route_group"])
     started = monotonic()
-    while not slot.acquire(timeout=_QUEUE_POLL_SECONDS):
-        yield (_QUEUED_EVENT, int(monotonic() - started))
-    acquired = monotonic()
+    ticket = None
+    held = False
+    acquired = None
     first = None
-    ok = False
+    terminal = None
     try:
-        waited = acquired - started
-        if waited >= 1:
-            log.info("LLM排队结束 group=%s endpoint=%s waited=%.0fs",
-                     ep["route_group"], ep["label"], waited)
-        for ev in _stream_one(ep, payload, first_byte_to, idle_to, max_retries):
-            if ev[0] == "delta" and first is None:
-                first = monotonic() - acquired
-            elif ev[0] == "done":
-                ok = True
-            yield ev
+        reason = ""
+        if ctl.warmup_key is not None:
+            reason = _warmup_gate(ctl)
+            ctl.timing["warmup"] = monotonic() - started
+        if not reason:
+            ticket = slot.enqueue(ctl.queue_hint)
+            while True:
+                if slot.wait(ticket, ctl.bound(_QUEUE_POLL_SECONDS)):
+                    held = True
+                    break
+                reason = ctl.stop_reason()
+                if reason:
+                    held = slot.cancel(ticket)      # 撤回前恰好被授予：持有并在 finally 归还
+                    break
+                yield (_QUEUED_EVENT, int(monotonic() - started))
+            if held:
+                acquired = monotonic()
+                reason = reason or ctl.stop_reason()
+        if reason:
+            terminal = (_STOPPED_EVENT, f"LLM 请求失败（{reason}）")
+        else:
+            waited = acquired - started
+            if waited >= 1:
+                log.info("LLM排队结束 group=%s endpoint=%s waited=%.0fs task=%s",
+                         ep["route_group"], ep["label"], waited, ctl.task_id or "-")
+            stream = _stream_one(ep, payload, first_byte_to, idle_to, max_retries, ctl)
+            try:
+                for ev in stream:
+                    if ev[0] in _TERMINAL_EVENTS:
+                        terminal = ev
+                        break
+                    if ev[0] == "delta" and first is None:
+                        first = monotonic() - acquired
+                    yield ev
+            finally:
+                close = getattr(stream, "close", None)
+                if close is not None:
+                    close()
     finally:
-        slot.release()
-        _log_timing(ep, payload, acquired - started, first, monotonic() - acquired, ok)
+        if held:
+            slot.release()
+        elif ticket is not None and slot.cancel(ticket):
+            slot.release()
+        _warmup_leave(ctl)
+        end = monotonic()
+        queue = (acquired if acquired is not None else end) - started
+        _log_timing(ep, payload, queue, first,
+                    end - acquired if acquired is not None else 0.0,
+                    bool(terminal and terminal[0] == "done"), ctl=ctl,
+                    status=_STATUS_BY_EVENT.get(terminal[0], "") if terminal else "closed")
+    if terminal is not None:
+        yield terminal
 
 
 def _log_timing(ep: dict, payload: dict, queue: float, first: float | None,
-                total: float, ok: bool) -> None:
-    """受并发上限约束的请求结束时记一条耗时（queue=等名额；first=拿到名额到首个 delta；
-    total=拿到名额到结束）。不受上限约束的请求不记（走地每分钟一次，避免刷日志）。"""
-    log.info("LLM耗时 group=%s endpoint=%s model=%s queue=%.0fs first=%s total=%.0fs ok=%s",
+                total: float, ok: bool, *, ctl: _RequestCtl | None = None,
+                status: str = "") -> None:
+    """受并发上限约束的请求结束时记一条耗时（queue=等名额（含错峰）；first=拿到名额到首个
+    delta；total=拿到名额到结束）。带本地 task_id、request_id 与尝试序号，便于把多次尝试
+    关联到同一场；不受上限约束的请求不记（走地每分钟一次，避免刷日志）。"""
+    if ctl is None:
+        log.info("LLM耗时 group=%s endpoint=%s model=%s queue=%.0fs first=%s total=%.0fs ok=%s",
+                 ep.get("route_group", ""), ep.get("label", ""), payload.get("model", ""),
+                 queue, "-" if first is None else f"{first:.0f}s", total, ok)
+        return
+    sent = ctl.timing.get("sent")
+    log.info("LLM耗时 group=%s endpoint=%s model=%s queue=%.0fs first=%s total=%.0fs ok=%s "
+             "task=%s request=%s attempt=%d warmup_wait=%.1fs sent_at=%s cache_key=%s status=%s",
              ep.get("route_group", ""), ep.get("label", ""), payload.get("model", ""),
-             queue, "-" if first is None else f"{first:.0f}s", total, ok)
+             queue, "-" if first is None else f"{first:.0f}s", total, ok,
+             ctl.task_id or "-", ctl.request_id, ctl.attempt, ctl.timing.get("warmup", 0.0),
+             "-" if sent is None else f"+{sent - ctl.created:.1f}s",
+             "yes" if ctl.cache_key else "no", status or ("ok" if ok else "error"))
 
 
 # ─── 阻塞调用（带端点内重试 + 跨端点故障转移）────────────────────────────────
@@ -1216,7 +1525,7 @@ def chat(system: str, user: str, effort: str = "", tier: str = "heavy",
 
 # ─── 流式调用（仅首字节前故障转移）──────────────────────────────────────────
 def _stream_one(ep: dict, payload: dict, first_byte_to: int, idle_to: int,
-                max_retries: int = 0):
+                max_retries: int = 0, ctl: _RequestCtl | None = None):
     """对单端点发一次流式请求。yield ('delta', 累积全文) / ('done', 全文) /
     ('error', 串) / ('ratelimit', 串)，另有仅供 stream_chat 消费的 usage 与
     token_exhausted 内部事件。首字节超时用 monotonic 手动计时（socket 读超时
@@ -1225,7 +1534,13 @@ def _stream_one(ep: dict, payload: dict, first_byte_to: int, idle_to: int,
     429/5xx 在【发起阶段】按 max_retries 退避重试（此时还没吐任何内容，重试安全）。
     重试用尽仍 429 → yield ('ratelimit', ...)，上层据此【不喂熔断器】直接换下一端点；
     5xx 等真故障仍走 ('error', ...) 正常计入熔断。
+
+    ctl（_RequestCtl）：每次 requests.post 前检查停止与截止（不发请求）；连接与读取超时
+    受剩余预算约束；退避等待可被停止打断；流式读取每一行原始数据（含只有推理内容的心跳）
+    都检查一次停止。停止时 yield 内部事件 ('stopped', 说明)：不计熔断、不重试、不回退。
+    结束（含消费方提前关闭生成器）时关闭 HTTP 响应。
     """
+    ctl = ctl or _RequestCtl()
     url = f"{ep['base_url']}/chat/completions"
     # socket 读超时：取语义上限的较大者兜底；真正的语义判定由下方 monotonic 检查负责。
     sock_read = max(first_byte_to, idle_to) if idle_to > 0 else max(first_byte_to, 300)
@@ -1233,10 +1548,17 @@ def _stream_one(ep: dict, payload: dict, first_byte_to: int, idle_to: int,
     request_payload = payload
     usage_option_retried = False
     while True:
+        if not ctl.before_post():
+            yield _stopped(ctl)
+            return
         try:
             r = requests.post(url, json=request_payload, headers=_headers(ep),
-                              stream=True, timeout=(_CONNECT_TIMEOUT, sock_read))
+                              stream=True, timeout=(ctl.bound(_CONNECT_TIMEOUT),
+                                                    ctl.bound(sock_read)))
         except requests.exceptions.Timeout:
+            if ctl.stop_reason():
+                yield _stopped(ctl)
+                return
             yield ("error", f"LLM 超时（连接/读取 >{sock_read}s）。可稍后重试。")
             return
         except UnicodeEncodeError as e:
@@ -1245,6 +1567,9 @@ def _stream_one(ep: dict, payload: dict, first_byte_to: int, idle_to: int,
                             "混入了全角符号/空格）。请检查服务器 .env 后重启。")
             return
         except requests.exceptions.RequestException as e:
+            if ctl.stop_reason():
+                yield _stopped(ctl)
+                return
             yield ("error", f"LLM 网络错误：{e}")
             return
 
@@ -1266,7 +1591,9 @@ def _stream_one(ep: dict, payload: dict, first_byte_to: int, idle_to: int,
         if r.status_code == 429 or 500 <= r.status_code < 600:
             attempt += 1
             if attempt <= max_retries:
-                time.sleep(min(2 ** attempt, 8))
+                if not ctl.wait(min(2 ** attempt, 8)):      # 退避期间可停止，到期不再重试
+                    yield _stopped(ctl)
+                    return
                 continue
             if r.status_code == 429:
                 log.warning("端点【%s】流式被限流 429（重试 %d 次仍限流），"
@@ -1287,6 +1614,9 @@ def _stream_one(ep: dict, payload: dict, first_byte_to: int, idle_to: int,
     got_first = False
     try:
         for line in r.iter_lines(decode_unicode=True):
+            if ctl.stop_reason():               # 每行原始数据（含推理心跳、空行）都检查
+                yield _stopped(ctl)
+                return
             now = monotonic()
             if not got_first and (now - start) > first_byte_to:
                 yield ("error", f"LLM 首字节超时（>{first_byte_to}s 无响应）")
@@ -1326,11 +1656,21 @@ def _stream_one(ep: dict, payload: dict, first_byte_to: int, idle_to: int,
                 acc += content
                 yield ("delta", acc)
     except requests.exceptions.Timeout:
+        if ctl.stop_reason():
+            yield _stopped(ctl)
+            return
         yield ("error", "LLM 超时（读取中断）。可稍后重试。")
         return
     except requests.exceptions.RequestException as e:
+        if ctl.stop_reason():
+            yield _stopped(ctl)
+            return
         yield ("error", f"LLM 网络错误：{e}")
         return
+    finally:
+        close = getattr(r, "close", None)
+        if close is not None:
+            close()
 
     # usage 是内部观测事件，由 stream_chat 消费，不暴露给 analyzer/tgbot 的正文契约。
     yield (_USAGE_EVENT, usage)
@@ -1363,12 +1703,20 @@ def _stream_one(ep: dict, payload: dict, first_byte_to: int, idle_to: int,
 
 def stream_chat(system: str, user: str, effort: str = "", tier: str = "heavy",
                 max_tokens: int = 0, visitor: bool = False,
-                input_metrics: dict | None = None):
+                input_metrics: dict | None = None, *, purpose: str = "",
+                task_id: str = "", cancel=None, queue_hint: dict | None = None,
+                deadline: float | None = None):
     """流式调用，只在【首字节前】跨端点故障转移。对外 yield：
     ('warning', 输入规模预警) / ('delta', 累积全文) / ('done', 全文) / ('error', 串)。
     visitor=True 时该档用访客那份选定模型。
     tier ∈ heavy/balanced/light：决定用哪档运行时选定模型（主 SOP=heavy、基本面=balanced）。
     max_tokens 非默认时覆盖（基本面预处理传较小预算，使其也能流式跑、停止按钮低延迟生效）。
+
+    purpose="prematch"（只由普通赛前预设 / 自定义精算显式传入）且本次实际端点组与实际模型
+    登记在 config.LLM_PROMPT_CACHE_KEY_ROUTES 时，请求体顶层带固定 prompt_cache_key，并按
+    领头请求的实际发出时刻短错峰；其他用途、组与模型保持原请求格式。回退到其他组的请求不带键。
+    cancel / deadline：已取消或到期时不再发请求、不重试、不计熔断、不切换端点或回退模型。
+    task_id / queue_hint：日志关联与同组排队顺序，不进入请求内容。
     """
     if not available():
         yield ("error", "未配置 LLM_ROUTE_ENDPOINTS，无法分析。请在 .env 配置。")
@@ -1386,6 +1734,7 @@ def stream_chat(system: str, user: str, effort: str = "", tier: str = "heavy",
     last_err = None
     exhausted_models: set[str] = set()
     warning_sent = False
+    attempt = 0
     for pos, model in enumerate(chain):
         if pos:
             previous = chain[pos - 1]
@@ -1408,16 +1757,37 @@ def stream_chat(system: str, user: str, effort: str = "", tier: str = "heavy",
             if not br.allow():
                 last_err = f"{ep['label']} 熔断中（已跳过）"
                 continue
-            log.info("LLM流式路由 role=%s tier=%s model=%s group=%s endpoint=%s",
+            if cancel is not None and cancel.is_set():
+                yield ("error", "LLM 请求失败（已取消）")
+                return
+            log.info("LLM流式路由 role=%s tier=%s model=%s group=%s endpoint=%s task=%s",
                      "访客" if visitor else "管理员", tier, model,
-                     ep["route_group"], ep["label"])
+                     ep["route_group"], ep["label"], task_id or "-")
             payload = _payload(model, system, user, tok, effort, True,
                                ep["route_group"])
+            cache_key = None
+            if purpose == "prematch" and config.llm_prompt_cache_key_enabled(
+                    model, ep["route_group"]):
+                # 只用本次实际端点组与实际模型判定；键放在请求体顶层，不进 messages / headers
+                cache_key = _prompt_cache_key(ep["route_group"], payload)
+                payload["prompt_cache_key"] = cache_key
+            attempt += 1
+            ctl = _RequestCtl(
+                cancel=cancel, deadline=deadline, queue_hint=queue_hint, task_id=task_id,
+                request_id=request_id, attempt=attempt, cache_key=bool(cache_key),
+                warmup_key=(ep["route_group"], cache_key) if cache_key else None,
+                warmup_seconds=config.llm_cpa_gpt_warmup_seconds() if cache_key else 0)
             produced = False        # 是否已向用户吐过正文 delta
             usage_logged = False
             for ev in _limited_stream(tier == "heavy", ep, payload,
                                       first_byte_to, idle_to,
-                                      int(st["max_retries"])):
+                                      int(st["max_retries"]), ctl):
+                if ev[0] == _STOPPED_EVENT:
+                    # 已取消或到期：不计熔断、不换端点、不进回退模型
+                    if not usage_logged:
+                        _log_usage(request_id, model, ep["label"], None, task_id=task_id)
+                    yield ("error", ev[1])
+                    return
                 if ev[0] == _QUEUED_EVENT:
                     yield ev        # 排队中：透传给上层显示并检查停止键
                 elif ev[0] == "delta":
@@ -1425,10 +1795,10 @@ def stream_chat(system: str, user: str, effort: str = "", tier: str = "heavy",
                     yield ev
                 elif ev[0] == _USAGE_EVENT:
                     usage_logged = True
-                    _log_usage(request_id, model, ep["label"], ev[1])
+                    _log_usage(request_id, model, ep["label"], ev[1], task_id=task_id)
                 elif ev[0] == "done":
                     if not usage_logged:
-                        _log_usage(request_id, model, ep["label"], None)
+                        _log_usage(request_id, model, ep["label"], None, task_id=task_id)
                     br.record(True)
                     _record_actual_model(input_metrics, model)
                     yield ev
@@ -1441,7 +1811,7 @@ def stream_chat(system: str, user: str, effort: str = "", tier: str = "heavy",
                 elif ev[0] == _TOKEN_EXHAUSTED_EVENT:
                     # HTTP/流本身健康，预算耗尽不是端点故障，不喂熔断器。
                     if not usage_logged:
-                        _log_usage(request_id, model, ep["label"], None)
+                        _log_usage(request_id, model, ep["label"], None, task_id=task_id)
                     last_err = ev[1]
                     exhausted_models.add(model)
                     if produced:
@@ -1552,13 +1922,18 @@ def stream_chat_model(system: str, user: str, model: str, effort: str = "",
                       fallback_models: tuple[str, ...] = (),
                       fallback_efforts: tuple[str, ...] = (),
                       input_metrics: dict | None = None,
-                      on_model_used=None, route_group: str = ""):
+                      on_model_used=None, route_group: str = "", *,
+                      cancel=None, deadline: float | None = None,
+                      queue_hint: dict | None = None, task_id: str = ""):
     """按明确模型流式调用；只在首字节前进入调用方指定的模型回退链。
 
     fallback_efforts 与 fallback_models 按位置对应；未提供时沿用主模型
     effort，旧调用方因此保持兼容。
     on_model_used(model, effort) 只在实际产出正文时报告真实路由模型；
     用于跨模型审计隔离，不改变既有流式事件契约。
+    cancel / deadline（单调时钟的绝对截止）：排队、发出前、退避与读流都检查；已取消或到期
+    即返回错误，不计熔断、不换端点或回退。全模型职责的主模型、回退、兜底与排队共用一个截止。
+    本函数不带固定缓存键（全模型专家、合稿与复盘不在本轮缓存键范围内）。
     """
     if not available():
         yield ("error", "未配置 LLM_ROUTE_ENDPOINTS，无法分析。请在 .env 配置。")
@@ -1583,6 +1958,7 @@ def stream_chat_model(system: str, user: str, model: str, effort: str = "",
             )
     last_err = None
     warning_sent = False
+    attempt = 0
     for position, current_model in enumerate(chain):
         tok = int(max_tokens or config.llm_max_tokens_for_model(current_model))
         current_effort = chain_efforts[position]
@@ -1602,15 +1978,30 @@ def stream_chat_model(system: str, user: str, model: str, effort: str = "",
             if not br.allow():
                 last_err = f"{ep['label']}({current_model})熔断中（已跳过）"
                 continue
-            log.info("LLM显式流式路由 model=%s group=%s endpoint=%s",
-                     current_model, ep["route_group"], ep["label"])
+            if cancel is not None and cancel.is_set():
+                yield ("error", "LLM 请求失败（已取消）")
+                return
+            if deadline is not None and monotonic() >= deadline:
+                yield ("error", "LLM 请求失败（超过职责时限）")
+                return
+            log.info("LLM显式流式路由 model=%s group=%s endpoint=%s task=%s",
+                     current_model, ep["route_group"], ep["label"], task_id or "-")
             payload = _payload(current_model, system, user, tok, current_effort,
                                True, ep["route_group"])
             endpoint_produced = False
             usage_logged = False
+            attempt += 1
+            ctl = _RequestCtl(cancel=cancel, deadline=deadline, queue_hint=queue_hint,
+                              task_id=task_id, request_id=request_id, attempt=attempt)
             for ev in _limited_stream(
                     not config.llm_model_is_light(current_model), ep, payload,
-                    first_byte_to, idle_to, int(st["max_retries"])):
+                    first_byte_to, idle_to, int(st["max_retries"]), ctl):
+                if ev[0] == _STOPPED_EVENT:
+                    if not usage_logged:
+                        _log_usage(request_id, current_model, ep["label"], None,
+                                   task_id=task_id)
+                    yield ("error", ev[1])
+                    return
                 if ev[0] == _QUEUED_EVENT:
                     yield ev
                 elif ev[0] == "delta":
@@ -1621,12 +2012,12 @@ def stream_chat_model(system: str, user: str, model: str, effort: str = "",
                     yield ev
                 elif ev[0] == _USAGE_EVENT:
                     usage_logged = True
-                    _log_usage(request_id, current_model, ep["label"], ev[1])
+                    _log_usage(request_id, current_model, ep["label"], ev[1], task_id=task_id)
                 elif ev[0] == "done":
                     if not endpoint_produced and on_model_used is not None and ev[1]:
                         on_model_used(current_model, current_effort)
                     if not usage_logged:
-                        _log_usage(request_id, current_model, ep["label"], None)
+                        _log_usage(request_id, current_model, ep["label"], None, task_id=task_id)
                     br.record(True)
                     _record_actual_model(input_metrics, current_model)
                     yield ev
@@ -1636,7 +2027,7 @@ def stream_chat_model(system: str, user: str, model: str, effort: str = "",
                     break
                 elif ev[0] == _TOKEN_EXHAUSTED_EVENT:
                     if not usage_logged:
-                        _log_usage(request_id, current_model, ep["label"], None)
+                        _log_usage(request_id, current_model, ep["label"], None, task_id=task_id)
                     last_err = ev[1]
                     if endpoint_produced:
                         yield ("error", ev[1])
@@ -1668,18 +2059,28 @@ _ERR_PREFIXES = (
 
 def collect_model(system: str, user: str, model: str, effort: str = "",
                   max_tokens: int = 0, input_metrics: dict | None = None,
-                  route_group: str = "", cancel=None) -> str:
+                  route_group: str = "", cancel=None, *, deadline: float | None = None,
+                  queue_hint: dict | None = None) -> str:
     """流式调用一个明确模型并收集全文；契约同 chat_model（成功返回正文，失败返回
     以既有错误前缀开头的串，不抛异常）。
 
     供全模型的模块 / 审计 / 修复使用：流式没有非流式那种「读超时 300 秒后同端点
     再重试」的问题。不做模型间回退（调用方逐个候选负责）；已有部分正文后出错同样
     按失败返回——全模型的中间产物不展示给用户，可以安全换模型重来。
-    cancel（threading.Event）每收到一个事件检查一次，置位即关闭流并返回取消错误。
+    cancel（threading.Event）每收到一个事件检查一次，置位即关闭流并返回取消错误；
+    同时传入底层，排队、发出前、退避与读流也会检查。deadline 为单调时钟的绝对截止
+    （全模型职责剩余时间），到期不再发出或继续请求。
     """
+    kwargs = {}
+    if cancel is not None:
+        kwargs["cancel"] = cancel
+    if deadline is not None:
+        kwargs["deadline"] = deadline
+    if queue_hint is not None:
+        kwargs["queue_hint"] = queue_hint
     stream = stream_chat_model(system, user, model=model, effort=effort,
                                max_tokens=max_tokens, input_metrics=input_metrics,
-                               route_group=route_group)
+                               route_group=route_group, **kwargs)
     try:
         for kind, payload in stream:
             if cancel is not None and cancel.is_set():

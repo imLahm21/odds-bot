@@ -373,54 +373,156 @@ class TestFocusKeyboard(unittest.TestCase):
     CHAT = 4242
 
     def setUp(self):
-        tgbot._pending_focus[self.CHAT] = {"fid": 99, "effort": "high", "modes": set()}
-        self.addCleanup(tgbot._pending_focus.pop, self.CHAT, None)
-        self.addCleanup(tgbot._pending_custom.pop, self.CHAT, None)
-        for name in ("answer_callback", "edit_markup", "send"):
+        self._ids = iter(range(100, 1000))
+        for target, value in (("_pending_focus", {}), ("_pending_texts", {})):
+            patcher = patch.object(tgbot, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for name in ("answer_callback", "edit_markup"):
             patcher = patch.object(tgbot, name)
             setattr(self, name, patcher.start())
             self.addCleanup(patcher.stop)
+        patcher = patch.object(tgbot, "send", side_effect=lambda *a, **k: next(self._ids))
+        self.send = patcher.start()
+        self.addCleanup(patcher.stop)
         patcher = patch.object(tgbot, "_authorized", return_value=True)
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.panel, self.panel_msg = self._open(99, "high")
 
-    def _click(self, data):
+    def _open(self, fid, effort):
+        panel = tgbot._open_focus_panel(self.CHAT, fid, effort, "panel")
+        return panel, tgbot._pending_focus[(self.CHAT, panel)]["message_id"]
+
+    def _click(self, data, message_id=None):
         tgbot.handle_callback({"id": "cb", "data": data,
-                               "message": {"chat": {"id": self.CHAT}, "message_id": 7}})
+                               "message": {"chat": {"id": self.CHAT},
+                                           "message_id": message_id or self.panel_msg}})
+
+    def _reply(self, text, reply_to=None):
+        msg = {"chat": {"id": self.CHAT}, "text": text}
+        if reply_to is not None:
+            msg["reply_to_message"] = {"message_id": reply_to}
+        tgbot.handle_message(msg)
+
+    def _state(self, panel=None):
+        return tgbot._pending_focus[(self.CHAT, panel or self.panel)]
+
+    def test_callback_data_fits_telegram_limit(self):
+        keyboard = tgbot._focus_keyboard(self._state(), self.panel)
+        for row in keyboard["inline_keyboard"]:
+            for button in row:
+                self.assertTrue(button["callback_data"].startswith(f"fo:{self.panel}:"))
+                self.assertLessEqual(len(button["callback_data"].encode("utf-8")), 64)
 
     def test_aggressive_then_conservative_keeps_only_last(self):
-        self._click("fo:t:aggressive")
-        self._click("fo:t:conservative")
-        self.assertEqual(tgbot._pending_focus[self.CHAT]["modes"], {"conservative"})
+        self._click(f"fo:{self.panel}:t:aggressive")
+        self._click(f"fo:{self.panel}:t:conservative")
+        self.assertEqual(self._state()["modes"], {"conservative"})
         keyboard = self.edit_markup.call_args.args[2]
         texts = [b["text"] for row in keyboard["inline_keyboard"] for b in row]
         self.assertIn("✅ 🛡 保守", texts)
         self.assertIn("🔥 激进", texts)
 
     def test_go_submits_encoded_modes(self):
-        self._click("fo:t:ou")
-        with patch.object(tgbot, "_submit_analysis", return_value="tid") as submit:
-            self._click("fo:go")
-        submit.assert_called_once_with(self.CHAT, "精算", tgbot._run_sop, self.CHAT, 99,
-                                       focus.encode(("ou",)), "high")
-        self.assertNotIn(self.CHAT, tgbot._pending_focus)
+        self._click(f"fo:{self.panel}:t:ou")
+        with patch.object(tgbot, "_submit_analysis",
+                          return_value=tgbot.SubmitResult("accepted", "tid", "queued")) as submit:
+            self._click(f"fo:{self.panel}:go")
+        submit.assert_called_once()
+        args, kwargs = submit.call_args
+        self.assertEqual(args, (self.CHAT, "精算", tgbot._run_sop))
+        self.assertEqual({k: kwargs[k] for k in ("fid", "extra_instruction", "effort")},
+                         {"fid": 99, "extra_instruction": focus.encode(("ou",)),
+                          "effort": "high"})
+        self.assertNotIn((self.CHAT, self.panel), tgbot._pending_focus)
+
+    def test_duplicate_go_keeps_panel_and_says_so(self):
+        self._click(f"fo:{self.panel}:t:ou")
+        with patch.object(tgbot, "_submit_analysis",
+                          return_value=tgbot.SubmitResult("duplicate", "old", "running")):
+            self._click(f"fo:{self.panel}:go")
+        self.assertIn((self.CHAT, self.panel), tgbot._pending_focus)
+        self.assertIn("该场相同任务已在排队或运行", self.answer_callback.call_args.args[1])
 
     def test_go_without_modes_is_rejected(self):
         with patch.object(tgbot, "_submit_analysis") as submit:
-            self._click("fo:go")
+            self._click(f"fo:{self.panel}:go")
         submit.assert_not_called()
         self.answer_callback.assert_called_with("cb", "请至少选一个侧重，或点补充文字")
 
-    def test_extra_text_moves_to_pending_custom(self):
-        self._click("fo:t:score")
-        self._click("fo:x")
-        self.assertEqual(tgbot._pending_custom[self.CHAT], (99, "high", ("score",)))
-        self.assertNotIn(self.CHAT, tgbot._pending_focus)
+    def test_extra_text_moves_to_pending_text(self):
+        self._click(f"fo:{self.panel}:t:score")
+        self._click(f"fo:{self.panel}:x")
+        (rec,) = tgbot._pending_texts[self.CHAT].values()
+        self.assertEqual((rec["kind"], rec["fid"], rec["effort"], rec["modes"]),
+                         ("custom", 99, "high", ("score",)))
+        self.assertIsNotNone(rec["message_id"])
+        self.assertNotIn((self.CHAT, self.panel), tgbot._pending_focus)
 
-    def test_expired_state(self):
-        tgbot._pending_focus.pop(self.CHAT)
-        self._click("fo:t:ou")
+    def test_expired_and_old_format_buttons_never_submit(self):
+        with patch.object(tgbot, "_submit_analysis") as submit:
+            for data in ("fo:t:ou", "fo:go", "fo:x", "fo:deadbeef:go"):
+                self._click(data)
+                self.answer_callback.assert_called_with("cb", "已失效，请重新 /analyze")
+            tgbot._pending_focus.pop((self.CHAT, self.panel))
+            self._click(f"fo:{self.panel}:go")
+        submit.assert_not_called()
         self.answer_callback.assert_called_with("cb", "已失效，请重新 /analyze")
+
+    def test_old_panel_keeps_its_own_fixture(self):
+        """先开 101 再开 202：点 101 的旧按钮只提交 101，消息号对不上的回调无效。"""
+        p101, m101 = self._open(101, "high")
+        p202, m202 = self._open(202, "low")
+        self._click(f"fo:{p101}:t:ou", m101)
+        self._click(f"fo:{p202}:t:score", m202)
+        self.assertEqual(self._state(p101)["modes"], {"ou"})
+        self.assertEqual(self._state(p202)["modes"], {"score"})
+        accepted = tgbot.SubmitResult("accepted", "t", "queued")
+        with patch.object(tgbot, "_submit_analysis", return_value=accepted) as submit:
+            self._click(f"fo:{p101}:go", m202)          # 101 的按钮却挂在 202 的消息上：无效
+            submit.assert_not_called()
+            self._click(f"fo:{p101}:go", m101)
+            self._click(f"fo:{p202}:go", m202)
+        self.assertEqual([(c.kwargs["fid"], c.kwargs["effort"]) for c in submit.call_args_list],
+                         [(101, "high"), (202, "low")])
+
+    def test_cross_replies_bind_to_their_own_prompt(self):
+        p101, m101 = self._open(101, "high")
+        p202, m202 = self._open(202, "low")
+        self._click(f"fo:{p101}:t:ou", m101)
+        self._click(f"fo:{p101}:x", m101)
+        self._click(f"fo:{p202}:x", m202)
+        prompts = {rec["fid"]: rec["message_id"]
+                   for rec in tgbot._pending_texts[self.CHAT].values()}
+        accepted = tgbot.SubmitResult("accepted", "t", "queued")
+        with patch.object(tgbot, "_submit_analysis", return_value=accepted) as submit:
+            self._reply("两场都有伤停")                    # 多个等待项、没引用：不猜、不提交
+            submit.assert_not_called()
+            self.assertEqual(len(tgbot._pending_texts[self.CHAT]), 2)
+            self._reply("主队前锋缺阵", reply_to=999)       # 引用未知消息：不回落到别场
+            submit.assert_not_called()
+            self._reply("客队门将存疑", reply_to=prompts[202])
+            self._reply("主队前锋缺阵", reply_to=prompts[101])
+        calls = [(c.kwargs["fid"], c.kwargs["effort"], c.kwargs["extra_instruction"])
+                 for c in submit.call_args_list]
+        self.assertEqual(calls, [(202, "low", "客队门将存疑"),
+                                 (101, "high", focus.encode(("ou",), "主队前锋缺阵"))])
+        self.assertNotIn(self.CHAT, tgbot._pending_texts)
+
+    def test_single_pending_keeps_direct_reply_and_cancel_keeps_others(self):
+        self._click(f"fo:{self.panel}:x")
+        p202, m202 = self._open(202, "low")
+        self._click(f"fo:{p202}:x", m202)
+        prompts = {rec["fid"]: rec["message_id"]
+                   for rec in tgbot._pending_texts[self.CHAT].values()}
+        self._reply("/cancel", reply_to=prompts[99])          # 只取消被回复的那一项
+        self.assertEqual([r["fid"] for r in tgbot._pending_texts[self.CHAT].values()], [202])
+        accepted = tgbot.SubmitResult("accepted", "t", "queued")
+        with patch.object(tgbot, "_submit_analysis", return_value=accepted) as submit:
+            self._reply("只剩一场，直接发")                       # 唯一等待项：保留直发体验
+        self.assertEqual(submit.call_args.kwargs["fid"], 202)
+        self.assertNotIn(self.CHAT, tgbot._pending_texts)
 
 
 if __name__ == "__main__":
