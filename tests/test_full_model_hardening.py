@@ -384,7 +384,7 @@ class TestExploreBudget(unittest.TestCase):
              patch.object(typesafe_decisions, "log_selection"), \
              patch.object(typesafe_decisions, "apply_selection", return_value="final"), \
              patch.object(analyzer, "_explore_budget_left", return_value=True) as budget, \
-             patch.object(analyzer, "_count_explore") as count:
+             patch.object(analyzer, "_reserve_explore", return_value=True) as count:
             result = analyzer.finalize_decision("report", "H", "A", "L", **kwargs)
         return result, select, budget, count
 

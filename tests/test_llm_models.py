@@ -53,17 +53,19 @@ _OP_GPT = ("gpt-6-astra-op", "gpt-6.1-sol-op", "gpt-6.1-terra-op",
            "gpt-6-sol-op", "gpt-6-luna-op", "gpt-6.3-astra-op")
 _OP_GEMINI = ("gemini-4-carbon-op", "gemini-4-argon-op", "gemini-4-hydrogen-op",
               "gemini-3.8-flash-op", "gemini-4-neon-op")
+_OP_CLAUDE_56 = ("claude-opus-5-6-op", "claude-sonnet-5-6-op")
 _OP_CLAUDE = ("claude-fable-5-2-op", "claude-opus-5-5-op", "claude-sonnet-5-5-op",
-              "claude-haiku-5-5-op")
+              "claude-haiku-5-5-op") + _OP_CLAUDE_56
 _OP_GROK = ("grok-4.7-op", "grok-4.6-op", "grok-4.5-op")
 _OP_MODELS = _OP_GPT + _OP_GEMINI + _OP_CLAUDE + _OP_GROK
 # 首批之后单独追加的 -op 模型不参与首批菜单顺序。
 _OP_FIRST_BATCH = tuple(m for m in _OP_MODELS
-                        if m not in {"gemini-4-neon-op", "gpt-6.3-astra-op"})
+                        if m not in {"gemini-4-neon-op", "gpt-6.3-astra-op", *_OP_CLAUDE_56})
 _OP_LIGHT = frozenset({"gpt-6-luna-op", "claude-haiku-5-5-op"})
-_OP_HEAVY = frozenset(_OP_MODELS) - _OP_LIGHT - {"grok-4.5-op"}
+_OP_HEAVY = frozenset(_OP_MODELS) - _OP_LIGHT - {"grok-4.5-op", "claude-sonnet-5-6-op"}
 _OP_BALANCED = (frozenset(_OP_MODELS) - _OP_LIGHT
-                - {"gpt-6-astra-op", "gpt-6.3-astra-op", "claude-fable-5-2-op", "claude-opus-5-5-op"})
+                - {"gpt-6-astra-op", "gpt-6.3-astra-op", "claude-fable-5-2-op",
+                   "claude-opus-5-5-op", "claude-opus-5-6-op"})
 
 
 # 当前「恢复模型默认」的主模型方案（2026-12-06 按 Artificial Analysis 重定）：
@@ -322,14 +324,14 @@ class TestModelProfile(unittest.TestCase):
         neon = ("gemini-4-neon-op",)
         ik_62 = ("gpt-6.2-sol", "gpt-6.2-astra")
         astra_63 = ("gpt-6.3-astra-cpa", "gpt-6.3-astra-op")
-        appended = new_models + _OP_FIRST_BATCH + cpa_62 + neon + ik_62 + astra_63
+        appended = new_models + _OP_FIRST_BATCH + cpa_62 + neon + ik_62 + astra_63 + _OP_CLAUDE_56
         self.assertEqual(tuple(config.LLM_MODELS)[-len(appended):], appended)
         for tier, expected in (
             ("heavy", new_models + tuple(m for m in _OP_FIRST_BATCH if m in _OP_HEAVY)
-             + cpa_62 + neon + ik_62 + astra_63),
+             + cpa_62 + neon + ik_62 + astra_63 + _OP_CLAUDE_56[:1]),
             ("balanced", new_models[1:4] + new_models[5:]
              + tuple(m for m in _OP_FIRST_BATCH if m in _OP_BALANCED)
-             + cpa_62[:1] + neon + ik_62[:1]),
+             + cpa_62[:1] + neon + ik_62[:1] + _OP_CLAUDE_56[1:]),
         ):
             self.assertEqual(tuple(config.llm_tier_eligible_models(tier))[-len(expected):],
                              expected)
@@ -833,6 +835,11 @@ class TestModelProfile(unittest.TestCase):
                 self.assertEqual(llm_client.configured_count_for_model(model), 0)
         self.assertEqual(config.llm_upstream_model("claude-opus-5-5-op"),
                          "anthropic/claude-opus-5.5")
+        for alias, upstream in zip(_OP_CLAUDE_56, ("anthropic/claude-opus-5.6",
+                                                  "anthropic/claude-sonnet-5.6")):
+            with self.subTest(alias=alias):
+                self.assertEqual(config.llm_upstream_model(alias), upstream)
+                self.assertEqual(config.FULL_CONSULT_MODEL_GRADES[alias], "flagship")
         self.assertEqual(config.llm_upstream_model("gpt-6.1-sol-op"), "openai/gpt-6.1-sol")
         self.assertEqual(config.llm_upstream_model("gpt-6.3-astra-op"), "openai/gpt-6.3-astra")
         self.assertEqual(config.FULL_CONSULT_MODEL_GRADES["gpt-6.3-astra-op"], "flagship")
@@ -877,6 +884,8 @@ class TestModelProfile(unittest.TestCase):
             "claude-fable-5-2-op": ("low", "medium", "high", "xhigh", "max"),
             "claude-opus-5-5-op": ("low", "medium", "high", "xhigh", "max"),
             "claude-sonnet-5-5-op": ("low", "medium", "high", "xhigh", "max"),
+            "claude-opus-5-6-op": ("low", "medium", "high", "xhigh", "max"),
+            "claude-sonnet-5-6-op": ("low", "medium", "high", "xhigh", "max"),
             "claude-haiku-5-5-op": ("none", "low", "medium", "high", "xhigh", "max"),
             "grok-4.7-op": ("low", "medium", "high", "xhigh"),
             "grok-4.6-op": ("low", "medium", "high", "xhigh"),
@@ -1617,7 +1626,7 @@ class TestModelProfile(unittest.TestCase):
         runtime["fallback_heavy"] = ""
         sent_payloads = []
 
-        def fake_stream(ep, payload, first_byte_to, idle_to, retries):
+        def fake_stream(ep, payload, first_byte_to, idle_to, retries, ctl=None):
             sent_payloads.append(payload)
             yield (llm_client._USAGE_EVENT, {
                 "prompt_tokens": 267943,
@@ -1691,7 +1700,7 @@ class TestModelProfile(unittest.TestCase):
         runtime["fallback_heavy_visitor"] = "gpt-6-astra"
         routed = []
 
-        def fake_stream(ep, payload, first_byte_to, idle_to, retries):
+        def fake_stream(ep, payload, first_byte_to, idle_to, retries, ctl=None):
             routed.append(payload["model"])
             yield ("done", "ok")
 
@@ -1718,7 +1727,7 @@ class TestModelProfile(unittest.TestCase):
         breakers = [_FakeBreaker() for _ in endpoints]
         calls = []
 
-        def fake_stream(ep, payload, first_byte_to, idle_to, retries):
+        def fake_stream(ep, payload, first_byte_to, idle_to, retries, ctl=None):
             calls.append((payload["model"],
                           payload.get("reasoning_effort")))
             if payload["model"] == "gpt-6-astra":
@@ -1758,7 +1767,7 @@ class TestModelProfile(unittest.TestCase):
         runtime["fallback_heavy"] = "glm-5.3"
         calls = []
 
-        def fake_stream(ep, payload, first_byte_to, idle_to, retries):
+        def fake_stream(ep, payload, first_byte_to, idle_to, retries, ctl=None):
             calls.append((ep["label"], payload["model"],
                           payload.get("max_tokens"),
                           payload.get("reasoning_effort")))
@@ -1805,7 +1814,7 @@ class TestModelProfile(unittest.TestCase):
         runtime["fallback_heavy"] = "glm-5.3"
         routed = []
 
-        def fake_stream(ep, payload, first_byte_to, idle_to, retries):
+        def fake_stream(ep, payload, first_byte_to, idle_to, retries, ctl=None):
             routed.append(payload["model"])
             yield ("delta", "部分正文")
             yield (llm_client._TOKEN_EXHAUSTED_EVENT,
@@ -1840,7 +1849,7 @@ class TestModelProfile(unittest.TestCase):
         runtime["model_heavy"] = "gpt-6-astra"
         runtime["fallback_heavy"] = "gpt-5.6-sol"
 
-        def fake_stream(ep, payload, first_byte_to, idle_to, retries):
+        def fake_stream(ep, payload, first_byte_to, idle_to, retries, ctl=None):
             yield ("delta", "已经吐出的正文")
             yield ("error", "读取中断")
 

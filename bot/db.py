@@ -864,6 +864,65 @@ def incr_explore_used(conn: sqlite3.Connection, day: str, n: int = 1) -> int:
     return get_explore_used(conn, day)
 
 
+_USAGE_TABLES = {"analyze": "analyze_usage", "parlay": "parlay_usage"}
+
+
+def reserve_usage(conn: sqlite3.Connection, chat_id: int, day: str, *,
+                  analyze_need: int = 0, analyze_limit: int = 0,
+                  parlay_need: int = 0, parlay_limit: int = 0) -> tuple[bool, dict[str, int]]:
+    """一次性占用访客当日额度（原子）：同一连接、同一北京日期、一个短 BEGIN IMMEDIATE 事务。
+
+    只看受限桶（need>0 且 limit>0；上限 ≤0 的桶跳过）：先读全部受限桶，任一
+    used + need > limit 则整笔不写、回滚；都允许才逐桶 UPSERT，一次提交。
+    事务内不做任何网络或模型调用。返回 (是否成功, {桶名: 占用后剩余}；失败时为当前剩余)。
+    不能复用 incr_*_used：它们内部会 commit()，会把事务提前提交。"""
+    buckets = [(name, need, limit) for name, need, limit in (
+        ("analyze", int(analyze_need), int(analyze_limit)),
+        ("parlay", int(parlay_need), int(parlay_limit))) if need > 0 and limit > 0]
+    if not buckets:
+        return True, {}
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        used = {}
+        for name, _need, _limit in buckets:
+            row = conn.execute(
+                f"SELECT used FROM {_USAGE_TABLES[name]} WHERE chat_id=? AND day=?",
+                (chat_id, day)).fetchone()
+            used[name] = row[0] if row else 0
+        if any(used[name] + need > limit for name, need, limit in buckets):
+            conn.rollback()
+            return False, {name: max(0, limit - used[name]) for name, _n, limit in buckets}
+        for name, need, _limit in buckets:
+            conn.execute(
+                f"INSERT INTO {_USAGE_TABLES[name]} (chat_id, day, used) VALUES (?,?,?) "
+                "ON CONFLICT(chat_id, day) DO UPDATE SET used = used + ?",
+                (chat_id, day, need, need))
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return True, {name: max(0, limit - used[name] - need) for name, need, limit in buckets}
+
+
+def reserve_explore(conn: sqlite3.Connection, day: str, limit: int) -> bool:
+    """当日探索注原子占用一次：limit>0 时只有 used < limit 才 +1 并返回 True；
+    limit ≤0（不限）沿用原计数语义，照常 +1。短 BEGIN IMMEDIATE 事务内检查并写入。"""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute("SELECT used FROM explore_usage WHERE day=?", (day,)).fetchone()
+        if limit > 0 and (row[0] if row else 0) >= limit:
+            conn.rollback()
+            return False
+        conn.execute(
+            "INSERT INTO explore_usage (day, used) VALUES (?,1) "
+            "ON CONFLICT(day) DO UPDATE SET used = used + 1", (day,))
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return True
+
+
 def get_parlay_used(conn: sqlite3.Connection, chat_id: int, day: str) -> int:
     """取某 chat 在某北京日期已用的 /parlay 次数（无记录返回 0）。"""
     row = conn.execute(
