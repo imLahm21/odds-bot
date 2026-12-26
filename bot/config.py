@@ -780,6 +780,16 @@ LLM_MODELS: dict[str, dict] = {
         "label": "OP · GPT-6.3 Astra", "tiers": ("heavy",), "efforts": _EFFORT_OR_LOW_MAX,
         "upstream": "openai/gpt-6.3-astra", "base": "gpt-6.3-astra",
     },
+    "claude-opus-5-6-op": {
+        "label": "OP · Claude Opus 5.6", "tiers": ("heavy",),
+        "efforts": _EFFORT_OR_LOW_MAX,
+        "upstream": "anthropic/claude-opus-5.6", "base": "claude-opus-5-6",
+    },
+    "claude-sonnet-5-6-op": {
+        "label": "OP · Claude Sonnet 5.6", "tiers": ("balanced",),
+        "efforts": _EFFORT_OR_LOW_MAX,
+        "upstream": "anthropic/claude-sonnet-5.6", "base": "claude-sonnet-5-6",
+    },
 }
 
 
@@ -971,6 +981,8 @@ LLM_MODEL_GROUP_OVERRIDES: dict[str, tuple[str, ...]] = {
     "claude-opus-5-5-op": ("op_claude",),
     "claude-sonnet-5-5-op": ("op_claude",),
     "claude-haiku-5-5-op": ("op_claude",),
+    "claude-opus-5-6-op": ("op_claude",),
+    "claude-sonnet-5-6-op": ("op_claude",),
     "grok-4.7-op": ("op_grok",),
     "grok-4.6-op": ("op_grok",),
     "grok-4.5-op": ("op_grok",),
@@ -1179,6 +1191,8 @@ FULL_CONSULT_MODEL_GRADES: dict[str, str] = {
     "claude-fable-5-2-op": "flagship",
     "claude-opus-5-5-op": "flagship",
     "claude-sonnet-5-5-op": "flagship",
+    "claude-opus-5-6-op": "flagship",
+    "claude-sonnet-5-6-op": "flagship",
     "grok-4.7-op": "flagship",
     "grok-4.6-op": "flagship",
     "gpt-6.1-terra-op": "specialized_fast",
