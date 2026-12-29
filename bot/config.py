@@ -128,7 +128,9 @@ AUTH_HEADER = "x-apisports-key"     # 直连鉴权头（非 RapidAPI）
 
 # ─── 关注的联赛（league_id 与 season 均已实测）──────────────────────────────
 # 格式：league_id -> (中文名, season)
-# season 注意：欧洲跨年联赛 2025-26 标记为 2025；北欧/世界杯为自然年
+# season 注意：欧洲跨年联赛 2026-27 标记为 2026；北欧/南美/世界杯为自然年；
+# 日职联改秋春制后例外，2026-27 标记为 2027。年份以 /leagues?current=true 为准
+# （2026-12-28 全表实测）。改大年份后重启即同步到已有数据库，见 db.seed_config。
 #
 # 两层结构：
 #   DEFAULT_ENABLED_LEAGUES —— 开机即抓的核心联赛（enabled=1）
@@ -137,22 +139,22 @@ AUTH_HEADER = "x-apisports-key"     # 直连鉴权头（非 RapidAPI）
 
 # 默认启用：五大联赛 + 五大杯赛 + 冰岛超/沙特联/中超 + 欧战 + 国家队大赛
 DEFAULT_ENABLED_LEAGUES: dict[int, tuple[str, int]] = {
-    39:  ("英超 EPL",            2025),
-    140: ("西甲 La Liga",        2025),
-    78:  ("德甲 Bundesliga",     2025),
-    135: ("意甲 Serie A",        2025),
-    61:  ("法甲 Ligue 1",        2025),
-    45:  ("足总杯 FA Cup",       2025),
-    143: ("西班牙国王杯 Copa del Rey", 2025),
+    39:  ("英超 EPL",            2026),
+    140: ("西甲 La Liga",        2026),
+    78:  ("德甲 Bundesliga",     2026),
+    135: ("意甲 Serie A",        2026),
+    61:  ("法甲 Ligue 1",        2026),
+    45:  ("足总杯 FA Cup",       2026),
+    143: ("西班牙国王杯 Copa del Rey", 2026),
     81:  ("德国杯 DFB Pokal",    2026),
-    137: ("意大利杯 Coppa Italia", 2025),
-    66:  ("法国杯 Coupe de France", 2025),
+    137: ("意大利杯 Coppa Italia", 2026),
+    66:  ("法国杯 Coupe de France", 2026),
     164: ("冰岛超 Úrvalsdeild",  2026),
-    307: ("沙特联 Pro League",   2025),
+    307: ("沙特联 Pro League",   2026),
     169: ("中超 CSL",            2026),
-    2:   ("欧冠 Champions Lg",   2025),
-    3:   ("欧联 Europa Lg",      2025),
-    848: ("欧协联 Conference",   2025),
+    2:   ("欧冠 Champions Lg",   2026),
+    3:   ("欧联 Europa Lg",      2026),
+    848: ("欧协联 Conference",   2026),
     5:   ("欧国联 Nations Lg",   2026),
     # API 按目标正赛年份标记：2026-09 开始的预选赛属于 2027 届，不能填 2026。
     36:  ("非洲杯预选赛 AFCON Qualifiers", 2027),
@@ -162,41 +164,41 @@ DEFAULT_ENABLED_LEAGUES: dict[int, tuple[str, int]] = {
 # 扩充可选池：默认停用，需要时在 TG bot /leagues 面板点开
 EXTRA_LEAGUES: dict[int, tuple[str, int]] = {
     # 英格兰次级
-    40:  ("英冠 Championship",   2025),
-    41:  ("英甲 League One",     2025),
-    42:  ("英乙 League Two",     2025),
+    40:  ("英冠 Championship",   2026),
+    41:  ("英甲 League One",     2026),
+    42:  ("英乙 League Two",     2026),
     # 其他五大次级
-    141: ("西乙 Segunda",        2025),
-    79:  ("德乙 2.Bundesliga",   2025),
-    136: ("意乙 Serie B",        2025),
+    141: ("西乙 Segunda",        2026),
+    79:  ("德乙 2.Bundesliga",   2026),
+    136: ("意乙 Serie B",        2026),
     62:  ("法乙 Ligue 2",        2026),
     # 其他欧洲顶级
     88:  ("荷甲 Eredivisie",     2026),
-    94:  ("葡超 Primeira Liga",  2025),
-    144: ("比甲 Jupiler Pro",    2025),
-    203: ("土超 Süper Lig",      2025),
-    179: ("苏超 Premiership",    2025),
-    197: ("希超 Super League 1", 2025),
-    235: ("俄超 Premier League", 2025),
-    207: ("瑞士超 Super League", 2025),
-    218: ("奥甲 Bundesliga",     2025),
+    94:  ("葡超 Primeira Liga",  2026),
+    144: ("比甲 Jupiler Pro",    2026),
+    203: ("土超 Süper Lig",      2026),
+    179: ("苏超 Premiership",    2026),
+    197: ("希超 Super League 1", 2026),
+    235: ("俄超 Premier League", 2026),
+    207: ("瑞士超 Super League", 2026),
+    218: ("奥甲 Bundesliga",     2026),
     119: ("丹超 Superliga",      2026),
-    113: ("瑞典超 Allsvenskan",  2026),
-    103: ("挪超 Eliteserien",    2026),
+    113: ("瑞典超 Allsvenskan",  2027),
+    103: ("挪超 Eliteserien",    2027),
     106: ("波兰 Ekstraklasa",    2026),
-    333: ("乌超 Premier League", 2025),
+    333: ("乌超 Premier League", 2026),
     210: ("克甲 HNL",            2026),
     # 美洲
-    71:  ("巴西甲 Serie A",      2026),
-    128: ("阿甲 Liga Pro",       2026),
-    253: ("美职联 MLS",          2026),
+    71:  ("巴西甲 Serie A",      2027),
+    128: ("阿甲 Liga Pro",       2027),
+    253: ("美职联 MLS",          2027),
     262: ("墨超 Liga MX",        2026),
-    239: ("哥伦比亚 Primera A",  2026),
+    239: ("哥伦比亚 Primera A",  2027),
     265: ("智利甲 Primera",      2026),
     # 亚洲/大洋洲
     98:  ("日职联 J1",           2027),
     292: ("韩K联 K League 1",    2026),
-    188: ("澳超 A-League",       2025),
+    188: ("澳超 A-League",       2026),
 }
 
 # 合并：种子灌库时用（值含 enabled 标记）

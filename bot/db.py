@@ -292,6 +292,8 @@ def seed_config(conn: sqlite3.Connection) -> None:
     """首次启动把 config 的联赛/公司灌入配置表。
     INSERT OR IGNORE：已存在的行保留用户在 bot 里改过的开关，不覆盖。
     enabled 初值按 config 的「默认启用」集合决定（核心联赛/12家庄=1，扩充池=0）。
+    赛季例外：库里比 config 旧的年份会被推进到 config 的年份（只进不退），否则换季后
+    旧库永远停在已完赛的赛季、抓不到新赛程；用户在 bot 里调到更新的年份则保留。
     """
     default_lg = set(config.DEFAULT_ENABLED_LEAGUES)
     league_rows = [
@@ -301,6 +303,9 @@ def seed_config(conn: sqlite3.Connection) -> None:
     conn.executemany(
         "INSERT OR IGNORE INTO watched_leagues (league_id, league_name, season, enabled) "
         "VALUES (?,?,?,?)", league_rows)
+    conn.executemany(
+        "UPDATE watched_leagues SET season=? WHERE league_id=? AND season<?",
+        [(season, lid, season) for lid, _, season, _ in league_rows])
 
     default_bm = config.DEFAULT_ENABLED_BOOKMAKERS
     bm_rows = [(bid, name, 1 if bid in default_bm else 0)

@@ -44,6 +44,28 @@ class TestNationalLeagueCatalog(unittest.TestCase):
             conn.close()
         self.assertEqual(row, ("非洲杯预选赛 AFCON Qualifiers", 2027, 1))
 
+    def test_seed_config_advances_stale_seasons_only(self):
+        """旧库换季：落后的年份推进到 config，更新的年份与开关状态保留。"""
+        epl = config.WATCH_LEAGUES[39][1]
+        championship = config.WATCH_LEAGUES[40][1]
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(db.SCHEMA)
+            conn.executemany(
+                "INSERT INTO watched_leagues (league_id, league_name, season, enabled) "
+                "VALUES (?,?,?,?)",
+                [(39, "英超 EPL", epl - 1, 0),
+                 (40, "英冠 Championship", championship + 1, 1),
+                 (99999, "自加联赛", 2020, 1)])
+            db.seed_config(conn)
+            rows = {lid: (season, enabled) for lid, season, enabled in conn.execute(
+                "SELECT league_id, season, enabled FROM watched_leagues "
+                "WHERE league_id IN (39, 40, 99999)")}
+        finally:
+            conn.close()
+        self.assertEqual(rows, {39: (epl, 0), 40: (championship + 1, 1),
+                                99999: (2020, 1)})
+
 
 if __name__ == "__main__":
     unittest.main()

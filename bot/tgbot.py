@@ -5663,7 +5663,7 @@ def handle_callback(cb: dict) -> None:
             answer_callback(cb_id, "选择赛季")
             edit_text(chat_id, message_id,
                       f"📅 为 <b>{config.league_label(lid, row[0])}</b> 选择抓取赛季"
-                      f"（当前 {row[1]}）：\n跨年联赛（如 2025-26 赛季）按起始年 2025 记。",
+                      f"（当前 {row[1]}）：\n跨年联赛（如 2026-27 赛季）按起始年 2026 记；日职联例外，记 2027。",
                       _season_keyboard(lid, page, row[1]))
         elif data.startswith("sey:"):
             # sey:<id>:<page>:<season> 选定赛季 → 切库 → 回联赛面板本页
