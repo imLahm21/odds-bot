@@ -1,7 +1,7 @@
 """
 调度层 —— 五档定时任务 A/B/C/D/E
 
-  任务 A（每日 02:00 / 14:00）：拉关注联赛未来赛程，upsert fixtures
+  任务 A（每日 02:00 / 14:00）：先检查换季，再拉关注联赛未来赛程，upsert fixtures
   任务 B（每 1 小时）：拉未来 N 天比赛的最新赔率，存 odds_history
   任务 C（每 15 分钟）：仅对"开球前 2h 内"的比赛高频抓取
   任务 D（每 5 分钟）：仅对"开球前 30min 内"的比赛冲刺抓取（知情资金窗口）
@@ -27,6 +27,82 @@ def _iso(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# ─── 自动换季（任务 A 的第一步）──────────────────────────────────────────────
+# 不会再踢的状态：正常完赛，或取消/放弃/判负/弃权
+_CLOSED_STATUSES = config.LIVE_STATUS_FINISHED | {"CANC", "ABD", "AWD", "WO"}
+
+
+def _open_kickoffs(fixtures: list, now: datetime) -> list[datetime]:
+    """还会踢（或正在踢）的场次开球时间，升序。早于宽限期仍未完赛的视为永久延期，不计。"""
+    since = now - timedelta(days=config.SEASON_ROLL_GRACE_DAYS)
+    kickoffs = []
+    for item in fixtures:
+        fx = item["fixture"]
+        if fx["status"]["short"] in _CLOSED_STATUSES or not fx.get("date"):
+            continue
+        kickoff = datetime.fromisoformat(fx["date"])
+        if kickoff >= since:
+            kickoffs.append(kickoff)
+    return sorted(kickoffs)
+
+
+def _notify_admins(text: str, dedup_key: str | None = None) -> None:
+    try:
+        from . import tgbot
+        tgbot.alert_admins(text, dedup_key=dedup_key)
+    except Exception as e:  # 通知失败不能拖垮抓取
+        log.warning("管理员通知推送失败：%s", e)
+
+
+def roll_seasons(conn) -> list[tuple[int, int, int]]:
+    """把已踢完的联赛推进到上游的当前赛季，返回 [(league_id, 旧赛季, 新赛季)]。
+
+    平时只花 1 次请求；仅对年份落后的联赛再各查新旧两季赛程。切换须同时满足：
+    新赛季已有待赛场次、旧赛季没有待赛场次、两次请求都成功。只进不退，不改启用开关。
+    停用的联赛和用户自加的联赛一并处理，日后启用时年份就是对的。
+    """
+    leagues = db.list_leagues(conn)
+    current = api_client.fetch_current_seasons() if leagues else {}
+    now = _utc_now()
+    cst = timezone(timedelta(hours=8))
+    rolled, lines = [], []
+    for league_id, name, season, enabled in leagues:
+        target = current.get(league_id)
+        if target is None or target <= season:
+            continue
+        time.sleep(config.REQUEST_THROTTLE_SEC)
+        new = api_client.fetch_season_fixtures(league_id, target)
+        time.sleep(config.REQUEST_THROTTLE_SEC)
+        old = api_client.fetch_season_fixtures(league_id, season)
+        label = config.league_label(league_id, name)
+        if new is None or old is None:
+            log.warning("  换季检查：%s 赛程请求失败，保持 %d，下轮再试", label, season)
+            continue
+        upcoming, remaining = _open_kickoffs(new, now), _open_kickoffs(old, now)
+        if not upcoming:
+            log.info("  换季检查：%s 的 %d 赛季还没有赛程，保持 %d", label, target, season)
+            continue
+        first = upcoming[0].astimezone(cst).strftime("%Y-%m-%d")
+        if remaining:
+            log.info("  换季检查：%s 的 %d 赛季还有 %d 场未踢完，暂不切到 %d",
+                     label, season, len(remaining), target)
+            if enabled and upcoming[0] <= now + timedelta(days=config.SEASON_BLOCKED_ALERT_DAYS):
+                _notify_admins(
+                    f"⚠️ {label} 的 {target} 赛季 {first} 开赛，但 {season} 赛季还有 "
+                    f"{len(remaining)} 场未踢完，暂未自动切换。\n"
+                    f"要先抓新赛季，请到 /leagues 点 📅 改成 {target}。",
+                    dedup_key=f"season_blocked_{league_id}")
+            continue
+        db.set_league_season(conn, league_id, target)
+        rolled.append((league_id, season, target))
+        lines.append(f"• {label}：{season} → {target}，下一场 {first}"
+                     + ("" if enabled else "（抓取未启用）"))
+        log.info("  自动换季：%s %d → %d", label, season, target)
+    if lines:
+        _notify_admins("🔄 赛季已自动更新\n" + "\n".join(lines))
+    return rolled
+
+
 # ─── 任务 A：赛程更新 ────────────────────────────────────────────────────────
 def task_a_update_fixtures() -> int:
     """拉所有启用联赛的完整赛季赛程，写入 fixtures。返回写入场次。
@@ -39,6 +115,10 @@ def task_a_update_fixtures() -> int:
     conn = db.get_conn()
     total = 0
     try:
+        try:
+            roll_seasons(conn)
+        except Exception:
+            log.exception("  自动换季检查失败，本轮按原赛季更新赛程")
         leagues = db.get_enabled_leagues(conn)
         for league_id, (name, season) in leagues.items():
             # 请求数仍是每个联赛 1 次；只扩大单次响应范围，确保日期被大幅调整的

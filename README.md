@@ -127,7 +127,7 @@ scripts/                 # Local maintenance, calibration and API/LLM probe tool
 
 | Job | Frequency | Action |
 |-----|-----------|--------|
-| A | Daily 02:00 / 14:00 (Beijing time) | Fetch the full season's fixtures for watched leagues → `fixtures` (also corrects placeholder kickoff times that moved out of the short window) |
+| A | Daily 02:00 / 14:00 (Beijing time) | Fetch the full season's fixtures for watched leagues → `fixtures` (also corrects placeholder kickoff times that moved out of the short window). Runs first: leagues whose stored season is finished move to the API's current season, and admins get a Telegram note |
 | B | Every 1 hour | Latest odds for fixtures in the next 4 days → `odds_history` (covers the −72h opening node) |
 | C | Every 15 minutes | Only fixtures within 2h of kickoff (high-frequency pre-match) |
 | D | Every 5 minutes | The 30-minute sprint before kickoff, catching informed-money moves before the market closes |
