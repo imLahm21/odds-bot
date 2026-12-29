@@ -1052,7 +1052,7 @@ class V2StakeTests(unittest.TestCase):
 
     def test_explore_is_a_record_without_budget(self):
         table = self._table({3: -0.02, 5: -0.01})
-        with patch.object(analyzer, "_count_explore") as counted, \
+        with patch.object(analyzer, "_reserve_explore", return_value=True) as counted, \
                 patch.object(analyzer, "_explore_budget_left") as budget:
             obs = decisions.observe_pricing(table, "B", quality=100, signal="none")
         counted.assert_not_called()
@@ -1126,7 +1126,7 @@ class V2FinalizeTests(unittest.TestCase):
         with patch.object(config, "DECISION_V2_MODE", mode), \
                 patch.object(decisions, "_request_choice_result", side_effect=fake), \
                 patch.object(analyzer, "_explore_budget_left", return_value=True), \
-                patch.object(analyzer, "_count_explore"):
+                patch.object(analyzer, "_reserve_explore", return_value=True):
             out = analyzer.finalize_decision(report or self.report, "H", "A", "Premier League",
                                              pricing=self.pricing)
         return out, calls
@@ -1258,7 +1258,7 @@ class V2FinalizeTests(unittest.TestCase):
             with self.subTest(name), patch.object(config, "DECISION_V2_MODE", "off"), \
                     patch.object(decisions, "_request_choice_result", return_value=(None, "jev_disabled")), \
                     patch.object(analyzer, "_explore_budget_left", return_value=True), \
-                    patch.object(analyzer, "_count_explore") as counted:
+                    patch.object(analyzer, "_reserve_explore", return_value=True) as counted:
                 plain = analyzer.finalize_decision(report, "H", "A", "Premier League")
                 plain_count = counted.call_count
                 with_pricing = analyzer.finalize_decision(report, "H", "A", "Premier League",

@@ -136,5 +136,78 @@ class TestTypeSafeContract(unittest.TestCase):
         self.assertTrue(parlay.evaluate(legs)["can_parlay"])
 
 
+class TestRunParlayIdentity(unittest.TestCase):
+    """WP2：串关三腿顺序跑完、整单只扣一次；单腿抽取显式带本次身份（旧实现第一腿后 NameError）。"""
+
+    def setUp(self):
+        import tempfile
+        import types
+        os.environ.setdefault("APIFOOTBALL_KEY", "offline-test-key")
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        try:
+            import dotenv  # noqa: F401
+        except ModuleNotFoundError:
+            stub = types.ModuleType("dotenv")
+            stub.load_dotenv = lambda *a, **k: None
+            sys.modules["dotenv"] = stub
+        from offline_support import prepare_publish_stubs
+        prepare_publish_stubs()
+        from bot import db, tgbot
+        self.db, self.tgbot = db, tgbot
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = os.path.join(self._tmp.name, "quota.db")
+        db.init_db(self.path)
+
+    def _run(self, admin):
+        from unittest.mock import patch
+        from contextlib import ExitStack
+        tgbot, db = self.tgbot, self.db
+        extracted = []
+
+        def leg(chat_id, fid, effort, progress_cb, cancel, task_id=""):
+            progress_cb(1, "数据提取")
+            return f"report {fid}", {"home": f"H{fid}", "away": f"A{fid}", "fid": fid}
+
+        def extract(report, home, away, visitor=False):
+            extracted.append((report, visitor))
+            return {"pass": True, "play": "", "odds": 0, "edge": 0, "p_final": 0,
+                    "evidence": "weak", "stake": 0, "warnings": []}
+
+        real_conn = db.get_conn
+        with ExitStack() as st:
+            st.enter_context(patch.object(tgbot, "_is_admin", return_value=admin))
+            st.enter_context(patch.object(db, "get_conn",
+                                          side_effect=lambda *a, **k: real_conn(self.path)))
+            st.enter_context(patch.object(config, "VISITOR_ANALYZE_DAILY_LIMIT", 10))
+            st.enter_context(patch.object(config, "VISITOR_PARLAY_DAILY_LIMIT", 2))
+            st.enter_context(patch.object(tgbot, "_analyze_leg", side_effect=leg))
+            st.enter_context(patch.object(tgbot.analyzer, "extract_decision", side_effect=extract))
+            st.enter_context(patch.object(tgbot, "_archive_report", return_value=None))
+            st.enter_context(patch.object(tgbot, "_tier_model_label", return_value="m"))
+            st.enter_context(patch.object(tgbot, "_llm_audit"))
+            st.enter_context(patch.object(tgbot, "send", return_value=1))
+            st.enter_context(patch.object(tgbot, "edit_text", return_value=True))
+            st.enter_context(patch.object(tgbot, "_send_long", return_value=True))
+            tgbot._run_parlay(77, [1, 2, 3])
+        conn = real_conn(self.path)
+        try:
+            day = tgbot._today_cst()
+            used = (db.get_analyze_used(conn, 77, day), db.get_parlay_used(conn, 77, day))
+        finally:
+            conn.close()
+        return extracted, used
+
+    def test_visitor_runs_three_legs_and_charges_once(self):
+        extracted, used = self._run(admin=False)
+        self.assertEqual(extracted, [(f"report {f}", True) for f in (1, 2, 3)])
+        self.assertEqual(used, (config.PARLAY_LEGS, 1))
+
+    def test_admin_runs_three_legs_without_charge(self):
+        extracted, used = self._run(admin=True)
+        self.assertEqual(extracted, [(f"report {f}", False) for f in (1, 2, 3)])
+        self.assertEqual(used, (0, 0))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

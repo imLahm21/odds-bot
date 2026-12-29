@@ -128,7 +128,9 @@ AUTH_HEADER = "x-apisports-key"     # 直连鉴权头（非 RapidAPI）
 
 # ─── 关注的联赛（league_id 与 season 均已实测）──────────────────────────────
 # 格式：league_id -> (中文名, season)
-# season 注意：欧洲跨年联赛 2025-26 标记为 2025；北欧/世界杯为自然年
+# season 注意：欧洲跨年联赛 2026-27 标记为 2026；北欧/南美/世界杯为自然年；
+# 日职联改秋春制后例外，2026-27 标记为 2027。年份以 /leagues?current=true 为准
+# （2026-12-28 全表实测）。改大年份后重启即同步到已有数据库，见 db.seed_config。
 #
 # 两层结构：
 #   DEFAULT_ENABLED_LEAGUES —— 开机即抓的核心联赛（enabled=1）
@@ -137,22 +139,22 @@ AUTH_HEADER = "x-apisports-key"     # 直连鉴权头（非 RapidAPI）
 
 # 默认启用：五大联赛 + 五大杯赛 + 冰岛超/沙特联/中超 + 欧战 + 国家队大赛
 DEFAULT_ENABLED_LEAGUES: dict[int, tuple[str, int]] = {
-    39:  ("英超 EPL",            2025),
-    140: ("西甲 La Liga",        2025),
-    78:  ("德甲 Bundesliga",     2025),
-    135: ("意甲 Serie A",        2025),
-    61:  ("法甲 Ligue 1",        2025),
-    45:  ("足总杯 FA Cup",       2025),
-    143: ("西班牙国王杯 Copa del Rey", 2025),
+    39:  ("英超 EPL",            2026),
+    140: ("西甲 La Liga",        2026),
+    78:  ("德甲 Bundesliga",     2026),
+    135: ("意甲 Serie A",        2026),
+    61:  ("法甲 Ligue 1",        2026),
+    45:  ("足总杯 FA Cup",       2026),
+    143: ("西班牙国王杯 Copa del Rey", 2026),
     81:  ("德国杯 DFB Pokal",    2026),
-    137: ("意大利杯 Coppa Italia", 2025),
-    66:  ("法国杯 Coupe de France", 2025),
+    137: ("意大利杯 Coppa Italia", 2026),
+    66:  ("法国杯 Coupe de France", 2026),
     164: ("冰岛超 Úrvalsdeild",  2026),
-    307: ("沙特联 Pro League",   2025),
+    307: ("沙特联 Pro League",   2026),
     169: ("中超 CSL",            2026),
-    2:   ("欧冠 Champions Lg",   2025),
-    3:   ("欧联 Europa Lg",      2025),
-    848: ("欧协联 Conference",   2025),
+    2:   ("欧冠 Champions Lg",   2026),
+    3:   ("欧联 Europa Lg",      2026),
+    848: ("欧协联 Conference",   2026),
     5:   ("欧国联 Nations Lg",   2026),
     # API 按目标正赛年份标记：2026-09 开始的预选赛属于 2027 届，不能填 2026。
     36:  ("非洲杯预选赛 AFCON Qualifiers", 2027),
@@ -162,41 +164,41 @@ DEFAULT_ENABLED_LEAGUES: dict[int, tuple[str, int]] = {
 # 扩充可选池：默认停用，需要时在 TG bot /leagues 面板点开
 EXTRA_LEAGUES: dict[int, tuple[str, int]] = {
     # 英格兰次级
-    40:  ("英冠 Championship",   2025),
-    41:  ("英甲 League One",     2025),
-    42:  ("英乙 League Two",     2025),
+    40:  ("英冠 Championship",   2026),
+    41:  ("英甲 League One",     2026),
+    42:  ("英乙 League Two",     2026),
     # 其他五大次级
-    141: ("西乙 Segunda",        2025),
-    79:  ("德乙 2.Bundesliga",   2025),
-    136: ("意乙 Serie B",        2025),
+    141: ("西乙 Segunda",        2026),
+    79:  ("德乙 2.Bundesliga",   2026),
+    136: ("意乙 Serie B",        2026),
     62:  ("法乙 Ligue 2",        2026),
     # 其他欧洲顶级
     88:  ("荷甲 Eredivisie",     2026),
-    94:  ("葡超 Primeira Liga",  2025),
-    144: ("比甲 Jupiler Pro",    2025),
-    203: ("土超 Süper Lig",      2025),
-    179: ("苏超 Premiership",    2025),
-    197: ("希超 Super League 1", 2025),
-    235: ("俄超 Premier League", 2025),
-    207: ("瑞士超 Super League", 2025),
-    218: ("奥甲 Bundesliga",     2025),
+    94:  ("葡超 Primeira Liga",  2026),
+    144: ("比甲 Jupiler Pro",    2026),
+    203: ("土超 Süper Lig",      2026),
+    179: ("苏超 Premiership",    2026),
+    197: ("希超 Super League 1", 2026),
+    235: ("俄超 Premier League", 2026),
+    207: ("瑞士超 Super League", 2026),
+    218: ("奥甲 Bundesliga",     2026),
     119: ("丹超 Superliga",      2026),
-    113: ("瑞典超 Allsvenskan",  2026),
-    103: ("挪超 Eliteserien",    2026),
+    113: ("瑞典超 Allsvenskan",  2027),
+    103: ("挪超 Eliteserien",    2027),
     106: ("波兰 Ekstraklasa",    2026),
-    333: ("乌超 Premier League", 2025),
+    333: ("乌超 Premier League", 2026),
     210: ("克甲 HNL",            2026),
     # 美洲
-    71:  ("巴西甲 Serie A",      2026),
-    128: ("阿甲 Liga Pro",       2026),
-    253: ("美职联 MLS",          2026),
+    71:  ("巴西甲 Serie A",      2027),
+    128: ("阿甲 Liga Pro",       2027),
+    253: ("美职联 MLS",          2027),
     262: ("墨超 Liga MX",        2026),
-    239: ("哥伦比亚 Primera A",  2026),
+    239: ("哥伦比亚 Primera A",  2027),
     265: ("智利甲 Primera",      2026),
     # 亚洲/大洋洲
     98:  ("日职联 J1",           2027),
     292: ("韩K联 K League 1",    2026),
-    188: ("澳超 A-League",       2025),
+    188: ("澳超 A-League",       2026),
 }
 
 # 合并：种子灌库时用（值含 enabled 标记）
@@ -780,6 +782,16 @@ LLM_MODELS: dict[str, dict] = {
         "label": "OP · GPT-6.3 Astra", "tiers": ("heavy",), "efforts": _EFFORT_OR_LOW_MAX,
         "upstream": "openai/gpt-6.3-astra", "base": "gpt-6.3-astra",
     },
+    "claude-opus-5-6-op": {
+        "label": "OP · Claude Opus 5.6", "tiers": ("heavy",),
+        "efforts": _EFFORT_OR_LOW_MAX,
+        "upstream": "anthropic/claude-opus-5.6", "base": "claude-opus-5-6",
+    },
+    "claude-sonnet-5-6-op": {
+        "label": "OP · Claude Sonnet 5.6", "tiers": ("balanced",),
+        "efforts": _EFFORT_OR_LOW_MAX,
+        "upstream": "anthropic/claude-sonnet-5.6", "base": "claude-sonnet-5-6",
+    },
 }
 
 
@@ -971,6 +983,8 @@ LLM_MODEL_GROUP_OVERRIDES: dict[str, tuple[str, ...]] = {
     "claude-opus-5-5-op": ("op_claude",),
     "claude-sonnet-5-5-op": ("op_claude",),
     "claude-haiku-5-5-op": ("op_claude",),
+    "claude-opus-5-6-op": ("op_claude",),
+    "claude-sonnet-5-6-op": ("op_claude",),
     "grok-4.7-op": ("op_grok",),
     "grok-4.6-op": ("op_grok",),
     "grok-4.5-op": ("op_grok",),
@@ -1179,6 +1193,8 @@ FULL_CONSULT_MODEL_GRADES: dict[str, str] = {
     "claude-fable-5-2-op": "flagship",
     "claude-opus-5-5-op": "flagship",
     "claude-sonnet-5-5-op": "flagship",
+    "claude-opus-5-6-op": "flagship",
+    "claude-sonnet-5-6-op": "flagship",
     "grok-4.7-op": "flagship",
     "grok-4.6-op": "flagship",
     "gpt-6.1-terra-op": "specialized_fast",
@@ -1273,6 +1289,9 @@ FULL_CONSULT_MAX_WORKERS = 9          # 原为 4；实际并发由 LLM_GROUP_MAX
 FULL_CONSULT_TIMEOUT = 300            # 已不被全模型使用（改流式）；保留定义避免外部引用报错
 FULL_CONSULT_MIN_OK_MODULES = 5       # 成功模块少于此数就不进入合并
 FULL_CONSULT_ROLE_DEADLINE = 900      # 单个职责的模型链总时限（秒）；超过后不再尝试下一个模型
+# 全局同时推进的全模型精算场数（候选值）；第 3 场起在进分析池之前排队、可取消。
+# 不限制普通精算，也不改单场 9 个专家的 FULL_CONSULT_MAX_WORKERS。
+FULL_CONSULT_MAX_ACTIVE = 2
 FULL_CONSULT_CARD_MAX_CHARS = 6000    # 单张专家卡片进入合并/审计提示词的字符上限
 FULL_CONSULT_REPAIR_MIN_RATIO = 0.6   # 修复后报告长度不得低于原报告的比例
 
@@ -1311,6 +1330,35 @@ LLM_CACHE_WARMUP_GROUP_PREFIXES = ("cpa_", "op_")
 def llm_group_uses_cache_warmup(group: str) -> bool:
     """该授权组是否按「领头场先发、其余等缓存写好再发」错峰（否则走递增错峰）。"""
     return bool(group) and group.startswith(LLM_CACHE_WARMUP_GROUP_PREFIXES)
+
+
+# 固定输入缓存键（prompt_cache_key）只发给实测验证过的「授权组 → 本地模型名」组合：
+# 普通赛前精算（预设 / 自定义）且本次实际端点在该组、实际模型在表内时，请求体顶层带
+# 由 [授权组, 上游模型名, 最终 system] 算出的键；其他组、模型与链路保持原请求格式。
+# 扩展到别的组或模型前须先实测（docs/多场精算三路并行与输入缓存优化执行计划.md 2.2）。
+LLM_PROMPT_CACHE_KEY_ROUTES: dict[str, frozenset[str]] = {
+    "cpa_gpt": frozenset({"gpt-6.3-astra-cpa"}),
+}
+
+
+def llm_prompt_cache_key_enabled(model: str, route_group: str) -> bool:
+    """该本地模型名经该授权组发出时是否带固定缓存键（并按发包时刻短错峰）。"""
+    return model in LLM_PROMPT_CACHE_KEY_ROUTES.get(route_group or "", frozenset())
+
+
+# 上述目标请求的短错峰（秒，候选值）：同一缓存键的跟随者只等到「领头请求实际发出后 N 秒」
+# 再进入原有的组并发名额竞争。0 = 不等待但仍带键（便于对照）。
+# 旧开关 LLM_CACHE_WARMUP_SECONDS 显式为 0 时同样关闭这一等待；它仍控制其他 CPA / OP 路径的 25 秒。
+LLM_CPA_GPT_WARMUP_SECONDS = _typesafe_nonnegative_int("LLM_CPA_GPT_WARMUP_SECONDS", 6)
+# 同一缓存键的批次在全部任务结束后空闲多久清除（秒，初始参考值，实际缓存寿命未知）
+LLM_PROMPT_CACHE_IDLE_SECONDS = 240
+
+
+def llm_cpa_gpt_warmup_seconds() -> int:
+    """目标请求实际生效的错峰秒数（旧总开关为 0 时一并关闭）。"""
+    if LLM_CACHE_WARMUP_SECONDS <= 0:
+        return 0
+    return LLM_CPA_GPT_WARMUP_SECONDS
 
 
 def llm_needs_system_cache_breakpoint(model: str, route_group: str) -> bool:

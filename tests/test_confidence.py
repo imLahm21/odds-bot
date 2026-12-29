@@ -330,7 +330,7 @@ class TestTelegramEntries(unittest.TestCase):
             st.enter_context(patch.object(analyzer, "pricing_input_for", return_value="PRICING"))
             st.enter_context(patch.object(tgbot, "_build_csv", return_value=("csv", dict(META))))
             st.enter_context(patch.object(tgbot, "_analyze_quota_left", return_value=5))
-            st.enter_context(patch.object(tgbot, "_analyze_consume"))
+            st.enter_context(patch.object(tgbot, "_reserve_quota", return_value=(True, {})))
             st.enter_context(patch.object(tgbot, "_is_admin", return_value=True))
             st.enter_context(patch.object(tgbot, "_tier_model_label", return_value="m"))
             st.enter_context(patch.object(tgbot, "_formal_fundamentals", return_value=("fund", {})))
