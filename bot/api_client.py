@@ -161,6 +161,25 @@ def fetch_fixtures(league_id: int, season: int,
     return (data or {}).get("response", []) if data else []
 
 
+def fetch_season_fixtures(league_id: int, season: int) -> list | None:
+    """整赛季赛程；请求失败返回 None，与「成功但没有赛程」的 [] 区分开。
+    换季判断用：失败若当成没有未赛场次，会误切赛季。"""
+    data = api_get("/fixtures", {"league": league_id, "season": season})
+    return None if data is None else data.get("response", [])
+
+
+def fetch_current_seasons() -> dict[int, int]:
+    """上游标记的各联赛当前赛季 {league_id: year}。一次请求拿全部联赛，失败返回 {}。"""
+    data = api_get("/leagues", {"current": "true"})
+    seasons = {}
+    for item in (data or {}).get("response", []):
+        year = next((s.get("year") for s in item.get("seasons", [])
+                     if s.get("current")), None)
+        if year:
+            seasons[item["league"]["id"]] = year
+    return seasons
+
+
 def fetch_odds(fixture_id: int) -> list:
     """拉单场比赛的当前盘口。返回 response 列表（通常 1 个元素）。"""
     data = api_get("/odds", {"fixture": fixture_id})

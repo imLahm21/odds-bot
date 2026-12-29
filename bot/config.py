@@ -130,7 +130,8 @@ AUTH_HEADER = "x-apisports-key"     # 直连鉴权头（非 RapidAPI）
 # 格式：league_id -> (中文名, season)
 # season 注意：欧洲跨年联赛 2026-27 标记为 2026；北欧/南美/世界杯为自然年；
 # 日职联改秋春制后例外，2026-27 标记为 2027。年份以 /leagues?current=true 为准
-# （2026-12-28 全表实测）。改大年份后重启即同步到已有数据库，见 db.seed_config。
+# （2026-12-28 全表实测）。这里只是初值：换季由任务 A 自动推进，见 scheduler.roll_seasons；
+# 手工改大年份后重启也会同步到已有数据库，见 db.seed_config。
 #
 # 两层结构：
 #   DEFAULT_ENABLED_LEAGUES —— 开机即抓的核心联赛（enabled=1）
@@ -259,6 +260,9 @@ BET_LIVE_OVER_UNDER = 36      # 走地大小球 Over/Under Line（取 main:true 
 # ─── 轮询间隔与临场窗口 ──────────────────────────────────────────────────────
 TASK_A_HOURS = "2,14"    # 每日赛程更新：北京时间 02:00 和 14:00 各一次
 TASK_A_MINUTE = 0        # 整点触发
+SEASON_ROLL_GRACE_DAYS = 7   # 自动换季：旧赛季近 N 天内开球但未完赛的场次仍算未踢完
+                             # （等上游补比分/改期）；更早的多为永久延期，不再阻塞换季
+SEASON_BLOCKED_ALERT_DAYS = 7  # 旧赛季未踢完、新赛季 N 天内就开打时，提醒管理员手动决定
 TASK_B_HOURS = 1         # 常规赔率：每 1 小时（早节点初盘/中盘间隔大，
                          # 2h 一轮易漏抓；1h 让 -72/-48/-36/-24h 稳定落袋。
                          # Pro 额度 7500/日，每轮约 30 场，远未触顶）
