@@ -1,18 +1,20 @@
 """
-三项数据收集进度汇总：盘路假设、模型置信度（A）、正式选项可靠性（B）。TG 命令 /hyp_conf_pick 用它出正文。
+三项数据收集进度汇总：盘路假设、模型置信度（A）、正式选项可靠性（B）。TG 命令 /progress 用它出正文。
 
   python scripts/data_progress.py --db live_copy.db [--store data/confidence] [--scores 比分缓存目录] [--cache 缓存文件]
 
-· 不写登记表、不建盘点目录、不登记、不揭晓，也不联网（补取比分由 /hyp_conf_pick 先做）；
+· 不写登记表、不建盘点目录、不登记、不揭晓，也不联网（补取比分由 /progress 先做）；
   只有给了 cache 时会更新市场事实缓存。
 · A、B 只报收了多少场，不报命中率与盈亏：检验收满之前看结果会影响判断（预登记纪律）。
 · 三项各算各的，其中一项读取失败只影响自己那一段。
+· 「还差多少」是每条最突出的内容：最上面先汇总三项，再逐条加粗写在第一行并配进度条。
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import html
 import logging
 import re
 import sys
@@ -45,6 +47,24 @@ REASON_ZH = {
     "b_no_final": "没有定稿", "b_pass": "空仓", "b_explore": "探索注", "b_not_rated": "不评级",
     "b_insufficient": "资料不足", "b_not_supported": "新版定价不支持", "b_restricted": "未进观察池",
     "other_market": "其他玩法"}
+NEAR_LEFT = 25            # 还差不超过这么多场归入「快满了」
+_B0, _B1 = "\x02", "\x03"  # 加粗标记：正文带 <、& 等字符，最后统一转义后再换成 <b>
+
+
+def _bold(text: str) -> str:
+    return f"{_B0}{text}{_B1}"
+
+
+def _render(text: str, as_html: bool) -> str:
+    if not as_html:
+        return text.replace(_B0, "").replace(_B1, "")
+    return html.escape(text, quote=False).replace(_B0, "<b>").replace(_B1, "</b>")
+
+
+def _bar(n: float, need: int) -> str:
+    """10 格进度条，向下取整：没收满就不会显示成全满。只表示收了多少，不代表好坏。"""
+    full = max(0, min(10, int(n * 10 // need)))
+    return f"{'🟦' * full}{'⬜' * (10 - full)} {n:g}/{need}"
 
 
 # ─── 盘路假设 ────────────────────────────────────────────────────────────────
@@ -69,17 +89,8 @@ def _registry_labels(text: str) -> dict[str, str]:
     return out
 
 
-def _advice_zh(advice: str, left: float) -> str:
-    if advice.startswith("达到建议门槛（已验证）"):
-        return "✅ 达到门槛，等你确认"
-    if advice.startswith("达到建议门槛"):
-        return "⚠️ 命中率明显偏低，建议考虑否决"
-    if advice == "已人工登记":
-        return "已定状态"
-    return f"还差 {left:g} 场" if left > 0 else "已满场，但盈利不达标"
-
-
-def hypothesis_section(post: "stats.PostStats") -> list[str]:
+def hypothesis_section(post: "stats.PostStats") -> tuple[str, list[str]]:
+    """返回（顶部汇总用的一句话，正文各行）。"""
     need = stats.PRICED_THRESHOLD
     labels = _registry_labels(post.text)
     status = {code: s for code, (s, _prior) in post.registry.items()}
@@ -88,19 +99,43 @@ def hypothesis_section(post: "stats.PostStats") -> list[str]:
         if not t.n:
             continue
         (counted if t.stake else direction_only).append((code, t))
-    counted.sort(key=lambda x: (-x[1].stake, x[0]))
+    counted.sort(key=lambda x: (-x[1].stake, x[0]))              # 收得多的在前 = 还差得少的在前
     full = sum(t.stake >= need for _c, t in counted)
-    out = ["【一】盘路假设",
+    groups: dict[str, list[str]] = {k: [] for k in ("🔥 快满了", "🐢 还早", f"🏁 已满 {need} 场", "📌 已定状态")}
+    near, early, done, fixed = groups.values()
+    nearest, ready = None, 0
+    for code, t in counted:
+        advice = stats.recommend(t, post.counts[code], status.get(code, "—"))
+        left = need - t.stake
+        poor = advice.startswith("达到建议门槛（命中率否决提示")
+        hit = "—" if t.hit_rate is None else f"{t.hit_rate * 100:.1f}%"
+        detail = [labels.get(code, "登记表没有说明"), f"命中 {hit}，每注 {t.roi * 100:+.1f}%"]
+        if advice == "已人工登记":
+            fixed += [f"{_bold(status[code])}　{code}　{t.stake:g} 场", *detail, ""]
+        elif left > 0:
+            nearest = left if nearest is None else min(nearest, left)
+            if poor:
+                detail.append("⚠️ 命中率明显偏低，建议考虑否决")
+            (near if left <= NEAR_LEFT else early).extend(
+                [f"{_bold(f'⏳ 还差 {left:g} 场')}　{code}", _bar(t.stake, need), *detail, ""])
+        elif advice == "达到建议门槛（已验证）":
+            ready += 1
+            done[:0] = [f"{_bold('✅ 等你确认')}　{code}　{t.stake:g} 场，达到门槛", *detail, ""]
+        else:
+            why = "命中率明显偏低，建议考虑否决" if poor else "盈利不达标"
+            done += [f"{_bold('不用再等')}　{code}　{t.stake:g} 场，{why}", *detail, ""]
+    head = "没有正在收集的" if nearest is None else f"最近一条 {_bold(f'还差 {nearest:g} 场')}"
+    if ready:
+        head += f"｜{_bold(f'✅ {ready} 条等你确认')}"
+    out = [_bold("【一】盘路假设"),
            f"{post.since} 起已有比分的比赛 {post.n_scored} 场，每条只数触发它的比赛。",
            f"满 {need} 场且盈利稳定，才会建议升为「已验证」。",
            f"已验证 {sum(s.startswith('已验证') for s in status.values())} 条｜满 {need} 场 {full} 条"
-           f"｜收集中 {len(counted) - full} 条", ""]
-    for code, t in counted:
-        hit = "—" if t.hit_rate is None else f"{t.hit_rate * 100:.1f}%"
-        advice = stats.recommend(t, post.counts[code], status.get(code, "—"))
-        out += [f"▪ {code}　{t.stake:g}/{need} 场｜{_advice_zh(advice, max(0, need - t.stake))}",
-                f"   {labels.get(code, '登记表没有说明')}",
-                f"   命中 {hit}，每注平均盈亏 {t.roi * 100:+.1f}%"]
+           f"｜收集中 {len(counted) - full} 条",
+           "蓝条只表示收集了多少，不代表这条好不好。", ""]
+    for title, lines in groups.items():
+        if lines:
+            out += [_bold(title), *lines]
     waiting: dict[str, list[str]] = defaultdict(list)
     for code, day in stats.code_start_dates(post.text).items():
         if not status.get(code, "").startswith(hypotheses.RETIRED) and code not in post.tallies:
@@ -110,7 +145,7 @@ def hypothesis_section(post: "stats.PostStats") -> list[str]:
     if direction_only:
         out.append("▪ 只看方向、没有对应赔率，不能升级："
                    + "、".join(f"{c} {t.n} 场" for c, t in sorted(direction_only)))
-    return out
+    return head, out
 
 
 # ─── 模型置信度（A）与正式选项可靠性（B）──────────────────────────────────────
@@ -155,14 +190,44 @@ def _games(rows: list[dict]) -> int:
     return len({r["fixture_id"] for r in rows if r["fixture_id"] is not None})
 
 
+def _unmet(prog: dict, track: str) -> list[str]:
+    """场数以外还没满足的登记条件（口径同 audit.study_window）。"""
+    per, need = prog["per_group"], prog["min_per_group"]
+    out = []
+    if prog["days"] < prog["min_days"]:
+        out.append(f"{prog['min_days'] - prog['days']} 个比赛日")
+    if track == "A":
+        full = sum(v >= need for v in per.values())
+        if full < 2:
+            out.append(f"{2 - full} 个分值各满 {need} 场")
+    else:
+        out += [f"{zh} {need - per.get(k, 0)} 场" for k, zh in (("robust", "稳健"), ("sensitive", "敏感"))
+                if per.get(k, 0) < need]
+    return out
+
+
 def _locked_lines(store: Path, rows: list[dict], sources: "audit.Sources", lock: dict, now: dict,
-                  at: datetime | None) -> list[str]:
+                  at: datetime | None) -> tuple[str, list[str]]:
     study = audit.study_window(audit.recheck_void(rows, sources), lock, at)
     prog, track = study["progress"], lock["track"]
     fields = lock["group"]["fields"]
+    left, unmet = prog["target_n"] - prog["entrants"], _unmet(prog, track)
+    revealed = (store / "evaluations" / lock["study_id"] / "evaluation.json").is_file()
+    if revealed:
+        head = "🏁 已揭晓结果"
+    elif study["complete"]:
+        head = "✅ 已收满，可以找 Claude 揭晓结果"
+    elif left > 0:
+        head = f"还差 {left} 场"
+    elif unmet:
+        head = f"场数已满，还差 {'、'.join(unmet)}"
+    else:
+        head = "场数已满，等当天比赛结束"
+    waiting = not revealed and not study["complete"]
     started = audit._utc(lock["created_utc"]).astimezone(CST).strftime("%Y-%m-%d")
     market = f"，玩法 {MARKET_ZH.get(fields.get('market'), fields.get('market'))}" if track == "B" else ""
-    out = [f"进度：{prog['entrants']}/{prog['target_n']} 场｜比赛日 {prog['days']}/{prog['min_days']}",
+    out = [_bold(f"⏳ {head}" if waiting else head), _bar(prog["entrants"], prog["target_n"]),
+           f"比赛日 {prog['days']}/{prog['min_days']}",
            f"登记：{lock['study_id']}（{started} 起，模型 {fields.get('writer_model')}{market}）"]
     per, need = prog["per_group"], prog["min_per_group"]
     if track == "A":
@@ -175,19 +240,22 @@ def _locked_lines(store: Path, rows: list[dict], sources: "audit.Sources", lock:
         out.append(f"没计入的报告：{_reasons(skipped)}")
     if prog["void"]:
         out.append(f"比赛取消 {prog['void']} 场，不计入")
-    if (store / "evaluations" / lock["study_id"] / "evaluation.json").is_file():
-        out.append("状态：已揭晓结果")
-    elif study["complete"]:
-        out.append("状态：✅ 已收满，可以找 Claude 揭晓结果")
-    elif any(fields.get(k) != v for k, v in now.items()):
-        out.append("⚠️ 规则或设置已换版本，新报告不再计入这次登记，需要重新登记")
-    else:
-        out.append("状态：收集中，正常跑普通精算就会自动计入")
-    return out
+    if waiting:
+        if any(fields.get(k) != v for k, v in now.items()):
+            out.append("⚠️ 规则或设置已换版本，新报告不再计入这次登记，需要重新登记")
+            head += "（⚠️ 需要重新登记）"
+        else:
+            out.append("状态：收集中，正常跑普通精算就会自动计入")
+    return _bold(head), out
+
+
+def _open_lines() -> list[str]:
+    n = audit.DEFAULTS["target_n"]
+    return [_bold(f"⏳ 还差 {n} 场"), _bar(0, n), "还没登记，登记后才开始数。"]
 
 
 def _open_a(rows: list[dict], current: list[dict]) -> list[str]:
-    out = [f"进度：0/{audit.DEFAULTS['target_n']} 场（还没登记，登记后才开始数）"]
+    out = _open_lines()
     reasons = Counter()
     ready = []
     for r in current:
@@ -212,7 +280,7 @@ def _open_a(rows: list[dict], current: list[dict]) -> list[str]:
 
 
 def _open_b(current: list[dict]) -> list[str]:
-    out = [f"进度：0/{audit.DEFAULTS['target_n']} 场（还没登记，登记后才开始数）"]
+    out = _open_lines()
     if not current:
         return out + ["现有存档：当前规则版本的普通精算 0 场", "下一步：同 A，先跑一场普通精算"]
     rated: dict[str, Counter] = defaultdict(Counter)
@@ -235,7 +303,8 @@ def _open_b(current: list[dict]) -> list[str]:
 
 
 def confidence_sections(store: Path, db: Path | None, scores_dir: Path | None,
-                        at: datetime | None = None) -> list[str]:
+                        at: datetime | None = None) -> tuple[dict[str, str], list[str]]:
+    """返回（顶部汇总用的一句话，按 A、B），正文各行）。同一项有多次登记时，汇总看最近一次。"""
     scores = scores_dir if scores_dir and scores_dir.is_dir() else None
     sources = audit.Sources(store, db, None, scores)
     rows, _gaps, issues = audit.collect_rows(store, sources, db)
@@ -249,53 +318,59 @@ def confidence_sections(store: Path, db: Path | None, scores_dir: Path | None,
             broken.append(f"⚠️ 登记文件 {path.name} 读不了：{err}")
         else:
             locks[lock["track"]].append(lock)
-    intro = {"A": ["【二】模型置信度（A）", "看报告里「影子倾向」的 50~100 分，分数越高是不是真的越准。"],
-             "B": ["【三】正式选项可靠性（B）",
+    intro = {"A": [_bold("【二】模型置信度（A）"), "看报告里「影子倾向」的 50~100 分，分数越高是不是真的越准。"],
+             "B": [_bold("【三】正式选项可靠性（B）"),
                    f"看价值注的「稳健 / 敏感」分级有没有用。同一玩法要 {audit.DEFAULTS['target_n']} 场，"
                    f"稳健、敏感各满 {audit.MIN_PER_GROUP['B']} 场。",
                    "只数价值注，空仓和探索注不算，所以会比 A 慢很多。"]}
     out: list[str] = []
+    heads = {k: _bold(f"还差 {audit.DEFAULTS['target_n']} 场") + "（还没登记）" for k in locks}
     for track in ("A", "B"):
         out += ([""] if out else []) + intro[track]
-        if locks[track]:
-            for lock in locks[track]:
-                out += _locked_lines(store, rows, sources, lock, now, at)
-        else:
+        for lock in sorted(locks[track], key=lambda x: audit._utc(x["created_utc"])):
+            heads[track], lines = _locked_lines(store, rows, sources, lock, now, at)
+            out += lines
+        if not locks[track]:
             out += _open_a(rows, current) if track == "A" else _open_b(current)
     notes = broken + _switch_warnings()
     if issues:
         notes.append(f"⚠️ 有 {sum(issues.values())} 份存档校验不通过，没有计入")
-    return out + ([""] + notes if notes else [])
+    return heads, out + ([""] + notes if notes else [])
 
 
 # ─── 汇总 ────────────────────────────────────────────────────────────────────
 
 def build_progress(db: Path, store: Path | None = None, scores_dir: Path | None = None,
                    table: str = "odds_history", cache: Path | None = None,
-                   at: datetime | None = None) -> str:
-    """三项进度的纯文本说明。任何一段出错只在该段写明，不影响其余。"""
+                   at: datetime | None = None, as_html: bool = False) -> str:
+    """三项进度说明；as_html=True 时重点加粗（Telegram HTML，其余字符已转义），否则纯文本。
+    任何一段出错只在该段写明，不影响其余。"""
     store = store or Path(config.CONFIDENCE_STORE)
     if not store.is_absolute():
         store = ROOT / store
     scores_dir = scores_dir or bt.SCORES
     stamp = (at or datetime.now(timezone.utc)).astimezone(CST).strftime("%Y-%m-%d %H:%M")
-    out = ["📊 盘路假设 · 模型置信度 · 正式选项可靠性", "收集进度（Beta）", f"统计时间 {stamp}（北京时间）", ""]
+    failed = "统计失败"
+    heads = {"A": failed, "B": failed}
+    hyp_head = failed
     try:
-        out += hypothesis_section(stats.collect_post(
+        hyp_head, hyp = hypothesis_section(stats.collect_post(
             [(Path(db), table)], scores_dir, cache, started_only=True))
     except ValueError as exc:
-        out += ["【一】盘路假设", f"❌ {exc}"]
+        hyp = [_bold("【一】盘路假设"), f"❌ {exc}"]
     except Exception as exc:  # noqa: BLE001 — 一段失败不影响其余
         log.exception("盘路假设进度统计失败")
-        out += ["【一】盘路假设", f"❌ 统计失败：{type(exc).__name__}"]
-    out.append("")
+        hyp = [_bold("【一】盘路假设"), f"❌ 统计失败：{type(exc).__name__}"]
     try:
-        out += confidence_sections(store, Path(db), scores_dir, at)
+        heads, conf = confidence_sections(store, Path(db), scores_dir, at)
     except Exception as exc:  # noqa: BLE001
         log.exception("置信度进度统计失败")
-        out += ["【二】模型置信度（A）、【三】正式选项可靠性（B）", f"❌ 统计失败：{type(exc).__name__}"]
-    out += ["", "A、B 收满之前只显示场数，不显示命中率和盈亏，避免提前看结果影响判断。"]
-    return "\n".join(out)
+        conf = [_bold("【二】模型置信度（A）、【三】正式选项可靠性（B）"), f"❌ 统计失败：{type(exc).__name__}"]
+    out = ["📊 盘路假设 · 模型置信度 · 正式选项可靠性", "收集进度（Beta）", f"统计时间 {stamp}（北京时间）", "",
+           _bold("⏳ 还差多少"), f"盘路假设：{hyp_head}", f"模型置信度（A）：{heads['A']}",
+           f"正式选项可靠性（B）：{heads['B']}", "", *hyp, "", *conf,
+           "", "A、B 收满之前只显示场数，不显示命中率和盈亏，避免提前看结果影响判断。"]
+    return _render("\n".join(out), as_html)
 
 
 def main() -> None:

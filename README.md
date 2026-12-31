@@ -86,7 +86,7 @@ bot/
 │                        #   season stats / injuries / lineups, all cut off at kickoff → text fed to /analyze
 ├── market_facts.py      # Market-layer facts: favourite side, Euro/Asian gap, odds-movement shape (pure functions)
 ├── hypotheses.py        # Hypothesis triggers that can be decided from market facts alone (pure functions)
-├── hypothesis_settle.py # Settles hypotheses by final score (shared by /review and /hyp_conf_pick)
+├── hypothesis_settle.py # Settles hypotheses by final score (shared by /review and /progress)
 ├── goals_model.py       # Derives λ from over/under lines → score and goal-difference distributions
 ├── candidates.py        # Section-8 candidate table: prices, de-vigged probabilities, five-state edge — all by code
 ├── focus.py             # Custom focus: encoding and parsing of button modes and free-text notes
@@ -166,7 +166,7 @@ When `TELEGRAM_BOT_TOKEN` is set, the daemon also runs a Telegram bot with inlin
 | `/wxpublish` | Rewrite a report as a compliant fundamentals-only article and save it as a WeChat Official Account draft (draft only, never mass-sent) **(admin)** |
 | `/lesson` | Archive a past review as a case lesson **(admin)** |
 | `/llm` | LLM endpoint tests / failover / circuit-breaker parameters / three model tiers and full-model analysis & review settings **(admin)** |
-| `/hyp_conf_pick` | Data collection progress (Beta): how many matches the betting hypotheses, model confidence (A) and formal-pick reliability (B) have so far; a button opens the per-hypothesis detail (read-only, never writes the registry) **(admin)** |
+| `/progress` | Data collection progress (Beta): how many matches the betting hypotheses, model confidence (A) and formal-pick reliability (B) have so far; a button opens the per-hypothesis detail (read-only, never writes the registry) **(admin)** |
 
 **Security and two-tier permissions**: the bot only answers chat IDs on the `.env` whitelist. Anyone else is
 told their own chat_id but cannot control the bot. With no whitelist configured, everyone is refused.
@@ -174,7 +174,7 @@ told their own chat_id but cannot control the bot. With no whitelist configured,
 - `TELEGRAM_ALLOWED_CHAT_IDS` — everyone who may use the bot (admins + visitors). **Visitors** can only query
   and analyze: `/fixtures` `/coverage` `/export` `/analyze` `/review` `/live` `/unlive` `/lives` `/status`.
 - `TELEGRAM_ADMIN_CHAT_IDS` — **admins**, who on top of visitor rights can change config and run operations:
-  `/leagues` `/bookmakers` `/add` `/remove` `/publish` `/wxpublish` `/lesson` `/llm` `/hyp_conf_pick` (and their toggle buttons).
+  `/leagues` `/bookmakers` `/add` `/remove` `/publish` `/wxpublish` `/lesson` `/llm` `/progress` (and their toggle buttons).
 - Backward compatible: without `TELEGRAM_ADMIN_CHAT_IDS`, everyone in `ALLOWED` is an admin (the old behaviour).
 - To let someone else use the bot: add their chat_id to `TELEGRAM_ALLOWED_CHAT_IDS` (**not** to ADMIN). They
   become a visitor — they can pick matches and run `/analyze`, `/review` and in-play subscriptions, but cannot

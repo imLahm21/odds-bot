@@ -66,7 +66,7 @@ bot/
 ├── fundamentals.py  # 基本面采集：事实表 + 近况/交锋/赛程/积分榜（主客场分项）/赛季统计/伤停/首发，全部截至开球前 → 文本喂 /analyze
 ├── market_facts.py  # 市场层事实：热门方、欧亚差、水位走势形状等机械定义（纯函数）
 ├── hypotheses.py    # 假设触发判定：只覆盖能用盘口事实机判的假设（纯函数）
-├── hypothesis_settle.py # 假设按比分结算，复盘与 /hyp_conf_pick 共用
+├── hypothesis_settle.py # 假设按比分结算，复盘与 /progress 共用
 ├── goals_model.py   # 从大小球盘口反推 λ，给出比分与净胜球分布
 ├── candidates.py    # 第 8 节候选表：取价、去抽水、五态 edge 全部由代码计算
 ├── focus.py         # 自定义侧重：按钮模式与补充文字的编码、解析
@@ -142,7 +142,7 @@ scripts/             # 本地维护、校准和 API/LLM 探针工具；清单见
 | `/wxpublish` | 把报告改写成纯基本面的合规文章，存为微信公众号草稿（只存草稿，不群发）**（管理员）** |
 | `/lesson` | 把历史复盘归档为实战教训 **（管理员）** |
 | `/llm` | LLM 端点测试 / 故障转移 / 熔断参数 / 三档模型及全模型精算、复盘设置 **（管理员）** |
-| `/hyp_conf_pick` | 数据收集进度（Beta）：盘路假设、模型置信度（A）、正式选项可靠性（B）各收了多少场；按钮可看盘路假设明细（只读，不改登记表）**（管理员）** |
+| `/progress` | 数据收集进度（Beta）：盘路假设、模型置信度（A）、正式选项可靠性（B）各收了多少场；按钮可看盘路假设明细（只读，不改登记表）**（管理员）** |
 
 **安全与两级权限**：bot 只响应 `.env` 白名单里的 chat_id，其他人发消息会被告知
 自己的 chat_id 但无法操控。未配置白名单时拒绝所有人。
@@ -150,7 +150,7 @@ scripts/             # 本地维护、校准和 API/LLM 探针工具；清单见
 - `TELEGRAM_ALLOWED_CHAT_IDS` — 能用 bot 的全体（管理员 + 访客）。**访客**只能
   查询与分析：`/fixtures` `/coverage` `/export` `/analyze` `/review` `/live` `/unlive` `/lives` `/status`。
 - `TELEGRAM_ADMIN_CHAT_IDS` — **管理员**，在访客权限之上额外可改配置与运维：
-  `/leagues` `/bookmakers` `/add` `/remove` `/publish` `/wxpublish` `/lesson` `/llm` `/hyp_conf_pick`（及对应的开关按钮）。
+  `/leagues` `/bookmakers` `/add` `/remove` `/publish` `/wxpublish` `/lesson` `/llm` `/progress`（及对应的开关按钮）。
 - 向后兼容：不配 `TELEGRAM_ADMIN_CHAT_IDS` 时，`ALLOWED` 全员视为管理员（旧行为）。
 - 给别人开放用：把对方 chat_id 加进 `TELEGRAM_ALLOWED_CHAT_IDS`（**不要**加进 ADMIN），
   他即成访客——能选比赛跑 `/analyze`、`/review`、订阅走地，但碰不到你的联赛/庄家配置。
