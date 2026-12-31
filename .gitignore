@@ -57,6 +57,7 @@ scripts/output/backtest/fixtures_by_date/
 scripts/output/backtest/lean.md
 scripts/output/decision_v2/
 scripts/output/hypotheses/scores_by_date/
+scripts/output/hypotheses/facts_cache.pkl
 
 # ===== Syncthing 本地同步 =====
 .stfolder/

@@ -491,6 +491,7 @@ class TestRescueProgress(unittest.TestCase):
             for name in ("_send_long", "_llm_audit"):
                 stack.enter_context(patch.object(tgbot, name))
             stack.enter_context(patch.object(tgbot, "_archive_report", return_value=None))
+            stack.enter_context(patch.object(config, "CONFIDENCE_MODE", "off"))     # 不往本地研究存档写假记录
             tgbot._run_multi_sop(123, 456)
         texts = [call.args[2] for call in edits.call_args_list]
         self.assertTrue(any("最后尝试 gpt-6.2-sol-cpa / high" in text

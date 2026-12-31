@@ -533,15 +533,15 @@ class TestHypstatsCommand(unittest.TestCase):
         stats_stub = types.SimpleNamespace(
             REGISTRY=Mock(read_text=Mock(return_value="表头")),
             registration_date=Mock(return_value=registered),
-            NO_REGISTRATION_DATE="登记表表头尚未填写登记日期",
+            NO_REGISTRATION_DATE="登记表表头尚未填写登记日期", FACTS_CACHE=None,
             build_report=Mock(return_value=("# 假设登记后样本\n| H-M09 |", {})))
         return bt_stub, stats_stub
 
     def test_reports_back_without_writing_registry(self):
         bt_stub, stats_stub = self._stubs()
-        with patch.object(tgbot, "_import_hypothesis_scripts", return_value=(bt_stub, stats_stub)), \
+        with patch.object(tgbot, "_import_hypothesis_scripts", return_value=(bt_stub, stats_stub, None)), \
              patch.object(tgbot, "_send_long") as send_long, patch.object(tgbot, "send"):
-            tgbot._run_hypstats(1)
+            tgbot._run_hypstats_detail(1)
         bt_stub.fetch_scores.assert_called_once()
         stats_stub.build_report.assert_called_once()
         text = send_long.call_args.args[1]
@@ -550,16 +550,17 @@ class TestHypstatsCommand(unittest.TestCase):
 
     def test_missing_registration_date_returns_script_error(self):
         bt_stub, stats_stub = self._stubs(registered=None)
-        with patch.object(tgbot, "_import_hypothesis_scripts", return_value=(bt_stub, stats_stub)), \
+        with patch.object(tgbot, "_import_hypothesis_scripts", return_value=(bt_stub, stats_stub, None)), \
              patch.object(tgbot, "send") as send:
-            tgbot._run_hypstats(1)
+            tgbot._run_hypstats_detail(1)
         self.assertEqual(send.call_args.args[1], "登记表表头尚未填写登记日期")
         bt_stub.fetch_scores.assert_not_called()
 
     def test_real_scripts_import_and_expose_entry_points(self):
-        real_bt, real_stats = tgbot._import_hypothesis_scripts()
+        real_bt, real_stats, real_progress = tgbot._import_hypothesis_scripts()
         self.assertTrue(callable(real_bt.fetch_scores))
         self.assertTrue(callable(real_stats.build_report))
+        self.assertTrue(callable(real_progress.build_progress))
 
 
 # ─── WP-9：审计结论直接告诉用户 ──────────────────────────────────────────────

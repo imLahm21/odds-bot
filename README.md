@@ -168,7 +168,7 @@ When `TELEGRAM_BOT_TOKEN` is set, the daemon also runs a Telegram bot with inlin
 | `/wxpublish` | Rewrite a report as a compliant fundamentals-only article and save it as a WeChat Official Account draft (draft only, never mass-sent) **(admin)** |
 | `/lesson` | Archive a past review as a case lesson **(admin)** |
 | `/llm` | LLM endpoint tests / failover / circuit-breaker parameters / three model tiers and full-model analysis & review settings **(admin)** |
-| `/hypstats` | Fetch missing scores and report hit rates of registered hypotheses since registration, with status suggestions (never writes the registry) **(admin)** |
+| `/hypstats` | Data collection progress (Beta): how many matches the betting hypotheses, model confidence (A) and formal-pick reliability (B) have so far; a button opens the per-hypothesis detail (read-only, never writes the registry) **(admin)** |
 
 **Security and two-tier permissions**: the bot only answers chat IDs on the `.env` whitelist. Anyone else is
 told their own chat_id but cannot control the bot. With no whitelist configured, everyone is refused.
