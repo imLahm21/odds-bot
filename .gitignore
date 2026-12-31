@@ -12,9 +12,11 @@ secrets.*
 
 # 本地保留的详细版 README（提交版为精简版 README.md）
 README.full.md
+# 旧版主脚本（The Odds API），只留在本地
+/main.py
 
 # ===== 数据资产 (用备份，不进 git) =====
-# data/ 与 report/ 均不进 git：本地和服务器都各自跑 main.py 抓取，
+# data/ 与 report/ 均不进 git：本地和服务器都各自生成，
 # 两边写同一路径 data/<日期>/<主队>_vs_<客队>_stages.csv，纳入 git 会导致 pull 撞名失败。
 data/
 report/

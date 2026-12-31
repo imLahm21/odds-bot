@@ -1,9 +1,9 @@
 """
-三项数据收集进度汇总：盘路假设、模型置信度（A）、正式选项可靠性（B）。TG 命令 /hypstats 用它出正文。
+三项数据收集进度汇总：盘路假设、模型置信度（A）、正式选项可靠性（B）。TG 命令 /hyp_conf_pick 用它出正文。
 
   python scripts/data_progress.py --db live_copy.db [--store data/confidence] [--scores 比分缓存目录] [--cache 缓存文件]
 
-· 不写登记表、不建盘点目录、不登记、不揭晓，也不联网（补取比分由 /hypstats 先做）；
+· 不写登记表、不建盘点目录、不登记、不揭晓，也不联网（补取比分由 /hyp_conf_pick 先做）；
   只有给了 cache 时会更新市场事实缓存。
 · A、B 只报收了多少场，不报命中率与盈亏：检验收满之前看结果会影响判断（预登记纪律）。
 · 三项各算各的，其中一项读取失败只影响自己那一段。
@@ -279,7 +279,7 @@ def build_progress(db: Path, store: Path | None = None, scores_dir: Path | None 
         store = ROOT / store
     scores_dir = scores_dir or bt.SCORES
     stamp = (at or datetime.now(timezone.utc)).astimezone(CST).strftime("%Y-%m-%d %H:%M")
-    out = ["📊 数据收集进度（Beta）", f"统计时间 {stamp}（北京时间）", ""]
+    out = ["📊 盘路假设 · 模型置信度 · 正式选项可靠性", "收集进度（Beta）", f"统计时间 {stamp}（北京时间）", ""]
     try:
         out += hypothesis_section(stats.collect_post(
             [(Path(db), table)], scores_dir, cache, started_only=True))

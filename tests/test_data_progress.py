@@ -1,4 +1,4 @@
-"""三项数据收集进度汇总（scripts/data_progress.py）与 /hypstats 的接线；全部离线、只读。"""
+"""三项数据收集进度汇总（scripts/data_progress.py）与 /hyp_conf_pick 的接线；全部离线、只读。"""
 
 import json
 import os
@@ -183,7 +183,7 @@ class TestTelegramWiring(unittest.TestCase):
         with patch.object(tgbot, "_import_hypothesis_scripts", return_value=(
                 bt_stub, types.SimpleNamespace(FACTS_CACHE=None), progress)), \
              patch.object(tgbot, "send", return_value=1) as send:
-            tgbot._run_hypstats(1)
+            tgbot._run_data_progress(1)
         return send
 
     def test_summary_carries_detail_button(self):
@@ -201,9 +201,11 @@ class TestTelegramWiring(unittest.TestCase):
     def test_menu_and_help_are_marked_beta(self):
         with patch.object(tgbot, "_post", return_value={"ok": True}) as api:
             tgbot.setup_commands()
-        item = next(c for c in api.call_args.args[1]["commands"] if c["command"] == "hypstats")
-        self.assertIn("（Beta）", item["description"])
-        self.assertIn("数据收集进度（Beta）", tgbot._HELP_ADMIN_EXTRA)
+        item = next(c for c in api.call_args.args[1]["commands"] if c["command"] == "hyp_conf_pick")
+        for name in ("盘路假设", "模型置信度", "正式选项可靠性", "Beta"):
+            self.assertIn(name, item["description"])
+        self.assertRegex(item["command"], r"^[a-z0-9_]{1,32}$")
+        self.assertIn("收集进度（Beta）", tgbot._HELP_ADMIN_EXTRA)
 
     def test_detail_button_is_admin_only(self):
         cb = {"id": "c", "data": "hs:detail", "message": {"chat": {"id": 1}, "message_id": 2}}
@@ -214,13 +216,13 @@ class TestTelegramWiring(unittest.TestCase):
                 tgbot.handle_callback(cb)
             answer.assert_called_once()
             if admin:
-                bg.assert_called_once_with(tgbot._run_hypstats_detail, 1)
+                bg.assert_called_once_with(tgbot._run_data_progress_detail, 1)
             else:
                 bg.assert_not_called()
 
     def test_long_text_puts_button_on_last_part_only(self):
         with patch.object(tgbot, "send", return_value=1) as send:
-            tgbot._send_long(1, "行\n" * 3000, reply_markup=tgbot.HYPSTATS_DETAIL_KB)
+            tgbot._send_long(1, "行\n" * 3000, reply_markup=tgbot.DATA_PROGRESS_KB)
         marks = ["reply_markup" in c.kwargs for c in send.call_args_list]
         self.assertGreater(len(marks), 1)
         self.assertEqual(marks, [False] * (len(marks) - 1) + [True])
