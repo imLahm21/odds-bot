@@ -47,6 +47,30 @@ REASON_ZH = {
     "b_no_final": "没有定稿", "b_pass": "空仓", "b_explore": "探索注", "b_not_rated": "不评级",
     "b_insufficient": "资料不足", "b_not_supported": "新版定价不支持", "b_restricted": "未进观察池",
     "other_market": "其他玩法"}
+# 每条走势的白话含义，按 bot/hypotheses.py 的实际判断和 bot/hypothesis_settle.py 的结算写；改了触发条件要同步改这里
+MEANING = {
+    "H-S2": "初盘让球超过一球，赛前让球变少过，看好让球方赢盘",
+    "H-S3": "初盘让球不超过一球，最后 6 小时让球变少，看好让球方赢盘",
+    "H-P-A1": "开球 6 小时前让球变多，全程没变少过，欧赔算出的让球方胜率也升了至少 1.5 个百分点，看好让球方赢盘",
+    "H-P-C3": "开球 6 小时前让球变少，全程没变多过，让球方胜赔也比初盘高，看好让球方赢盘",
+    "H-M06": "初盘让球比欧赔换算的多至少 0.25 球，开球 6 小时前又变多，让球方胜率升了至少 3 个百分点，看好受让方赢盘",
+    "H-M10": "初盘让球和欧赔换算的差不多，最后 6 小时让球变少，让球方水位没跟着升，全程没升过盘，看好让球方赢盘",
+    "H-M11": "初盘让球和欧赔换算的差不多，之后让球变多，让球方胜率升了至少 1.5 个百分点，看好受让方赢盘",
+    "H-R3a": "让球变多时，让球方水位也升，但每次都不到 0.10，看好让球方赢盘",
+    "H-R4": "让球变少的同时，让球方水位反而升，看好让球方赢盘",
+    "H-D13": "让球方胜赔比初盘高出 0.30 以上，让球也变少、没变多过，看好让球方赢盘",
+    "H-K02": "开球前 Bet365 有一项赔率比市场平均高 3% 以上，认为这一项打不出",
+    "H-K03": "开球前 Pinnacle 的主胜、平、客胜里，有一项赔率比市场平均低 4% 以上，看好这一项打出",
+    "H-K20": "从初盘到开球，庄家的返还率升了至少 1.5 个百分点（抽水变少），看好胜平负里赔率最低的那一项打出",
+    "H-K-D2": "开球前最后一段，至少 3 家把让球方胜赔压低 0.05 以上，同时 Pinnacle 给受让方的胜赔比市场平均高 5% 以上，"
+              "看好受让方直接赢球",
+    "H-N1": "最后 6 小时让球变多过，看好受让方赢盘",
+    "H-N3": "开球前的大小球盘口比初盘高，看好大球",
+    "H-N4": "让球只变少、没变多过，最后一次变少后让球方水位又升了至少 0.05，看好让球方赢盘",
+    "H-OU09": "让球没变过，大小球盘口首尾相同，让球方水位和大球水位都升了至少 0.05，看好小球",
+}
+GLOSSARY = ["上盘 = 让球方，下盘 = 受让方", "升盘 = 让球变多，降盘 = 让球变少",
+            "赢盘 = 算上让球后赢；每注 = 每下 1 元平均赚或亏多少"]
 NEAR_LEFT = 25            # 还差不超过这么多场归入「快满了」
 _B0, _B1 = "\x02", "\x03"  # 加粗标记：正文带 <、& 等字符，最后统一转义后再换成 <b>
 
@@ -59,6 +83,29 @@ def _render(text: str, as_html: bool) -> str:
     if not as_html:
         return text.replace(_B0, "").replace(_B1, "")
     return html.escape(text, quote=False).replace(_B0, "<b>").replace(_B1, "</b>")
+
+
+def _size(text: str) -> int:
+    """Telegram 按 UTF-16 计长，🟦 这类图标一个算两个；标签也算进来，只会偏保守。"""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def split_messages(text: str, limit: int) -> list[str]:
+    """一条发得下就不拆；太长时先把【一】与【二】【三】分成两条，仍太长的再按空行（一条假设一段）拆。"""
+    if _size(text) <= limit:
+        return [text]
+    head, sep, tail = text.partition(f"\n\n{_render(_bold('【二】'), True)[:-len('</b>')]}")
+    parts = []
+    for section in ([head, sep.lstrip("\n") + tail] if sep else [text]):
+        part = ""
+        for block in section.split("\n\n"):
+            joined = f"{part}\n\n{block}" if part else block
+            if part and _size(joined) > limit:
+                parts.append(part)
+                joined = block
+            part = joined
+        parts.append(part)
+    return parts
 
 
 def _bar(n: float, need: int) -> str:
@@ -89,6 +136,11 @@ def _registry_labels(text: str) -> dict[str, str]:
     return out
 
 
+def _explain(code: str, labels: dict[str, str]) -> list[str]:
+    out = [labels.get(code, "登记表没有说明")]
+    return out + [f"含义：{MEANING[code]}"] if code in MEANING else out
+
+
 def hypothesis_section(post: "stats.PostStats") -> tuple[str, list[str]]:
     """返回（顶部汇总用的一句话，正文各行）。"""
     need = stats.PRICED_THRESHOLD
@@ -109,7 +161,7 @@ def hypothesis_section(post: "stats.PostStats") -> tuple[str, list[str]]:
         left = need - t.stake
         poor = advice.startswith("达到建议门槛（命中率否决提示")
         hit = "—" if t.hit_rate is None else f"{t.hit_rate * 100:.1f}%"
-        detail = [labels.get(code, "登记表没有说明"), f"命中 {hit}，每注 {t.roi * 100:+.1f}%"]
+        detail = [*_explain(code, labels), f"命中 {hit}，每注 {t.roi * 100:+.1f}%"]
         if advice == "已人工登记":
             fixed += [f"{_bold(status[code])}　{code}　{t.stake:g} 场", *detail, ""]
         elif left > 0:
@@ -132,7 +184,7 @@ def hypothesis_section(post: "stats.PostStats") -> tuple[str, list[str]]:
            f"满 {need} 场且盈利稳定，才会建议升为「已验证」。",
            f"已验证 {sum(s.startswith('已验证') for s in status.values())} 条｜满 {need} 场 {full} 条"
            f"｜收集中 {len(counted) - full} 条",
-           "蓝条只表示收集了多少，不代表这条好不好。", ""]
+           "蓝条只表示收集了多少，不代表这条好不好。", "", *GLOSSARY, ""]
     for title, lines in groups.items():
         if lines:
             out += [_bold(title), *lines]
@@ -141,10 +193,15 @@ def hypothesis_section(post: "stats.PostStats") -> tuple[str, list[str]]:
         if not status.get(code, "").startswith(hypotheses.RETIRED) and code not in post.tallies:
             waiting[day].append(code)
     for day, codes in sorted(waiting.items()):
-        out.append(f"▪ 还没有样本（{day} 起计）：{'、'.join(codes)}")
+        out.append(_bold(f"📅 还没有样本（{day} 起计）"))
+        for code in codes:
+            out += [_bold(code), *_explain(code, labels), ""]
     if direction_only:
-        out.append("▪ 只看方向、没有对应赔率，不能升级："
-                   + "、".join(f"{c} {t.n} 场" for c, t in sorted(direction_only)))
+        out.append(_bold("👀 只看方向，没有对应赔率，不能升级"))
+        for code, t in sorted(direction_only, key=lambda x: x[0]):
+            out += [f"{_bold(code)}　{t.n} 场", *_explain(code, labels), ""]
+    while out and not out[-1]:
+        out.pop()
     return head, out
 
 

@@ -60,12 +60,21 @@ class TestHypothesisSection(unittest.TestCase):
         self.assertEqual(head, "最近一条 还差 90 场")
         self.assertIn("已验证 0 条｜满 100 场 1 条｜收集中 1 条", text)
         self.assertIn("🐢 还早\n⏳ 还差 90 场　H-S3\n🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜ 10/100\n"
-                      "小盘临场降 → 下盘\n命中 50.0%，每注 -5.0%", text)
+                      "小盘临场降 → 下盘\n含义：初盘让球不超过一球，最后 6 小时让球变少，看好让球方赢盘\n"
+                      "命中 50.0%，每注 -5.0%", text)
+        self.assertIn("上盘 = 让球方，下盘 = 受让方", text)
         self.assertIn("🏁 已满 100 场\n不用再等　H-M11　104 场，盈利不达标", text)
         self.assertNotIn("🔥", text)                                              # 空的分组不出现
-        self.assertIn("还没有样本（2027-01-01 起计）：H-N1", text)
+        self.assertIn("📅 还没有样本（2027-01-01 起计）\nH-N1\n临场升盘 → 下盘\n含义：最后 6 小时让球变多过", text)
         self.assertNotIn("H-D02", text)                                          # 已否决的不列
-        self.assertIn("不能升级：H-K02 290 场", text)
+        self.assertIn("不能升级\nH-K02　290 场\n某项凯利高 → 难出\n含义：开球前 Bet365", text)
+
+    def test_every_countable_hypothesis_is_explained(self):
+        """登记表里仍有效、能给出方向的编号都要有含义；停用的不用写。"""
+        no_direction = {"H-M03", "H-M08", "H-M09", "H-M12", "H-M13"}
+        status = dp.hypotheses.registry_status()
+        active = {c for c in dp.hypotheses.REGISTRY if not status[c][0].startswith(dp.hypotheses.RETIRED)}
+        self.assertEqual(active - no_direction, set(dp.MEANING))
 
     def test_smallest_gap_comes_first(self):
         head, text = section({"H-S2": tally(40, 35), "H-S3": tally(46, 46), "H-M11": tally(40, 34)})
@@ -238,10 +247,43 @@ class TestBuildProgress(StoreCase):
             self.assertNotIn(mark, text + plain)
 
 
+class TestSplitMessages(unittest.TestCase):
+    ENTRY = "<b>⏳ 还差 8 场</b>　H-S2\n🟦🟦⬜ 92/100\n含义：说明"
+
+    def _text(self, entries):
+        return "\n\n".join(["<b>⏳ 还差多少</b>", "<b>【一】盘路假设</b>", *[self.ENTRY] * entries,
+                            "<b>【二】模型置信度（A）</b>\n0/100", "<b>【三】正式选项可靠性（B）</b>\n0/100"])
+
+    def test_short_text_stays_one_message(self):
+        text = self._text(3)
+        self.assertEqual(dp.split_messages(text, 4000), [text])
+
+    def test_long_text_is_split_between_hypotheses_and_confidence(self):
+        text = self._text(6)
+        parts = dp.split_messages(text, dp._size(text) - 1)
+        self.assertEqual(len(parts), 2)
+        self.assertTrue(parts[1].startswith("<b>【二】模型置信度（A）</b>"))
+        self.assertIn("【三】", parts[1])
+        self.assertEqual("\n\n".join(parts), text)                                # 一个字都不少
+
+    def test_very_long_text_never_cuts_an_entry(self):
+        text = self._text(200)
+        parts = dp.split_messages(text, 1000)
+        self.assertEqual("\n\n".join(parts), text)
+        self.assertEqual(sum(p.count(self.ENTRY) for p in parts), 200)
+        for p in parts:
+            self.assertLessEqual(len(p.encode("utf-16-le")) // 2, 1000)           # 图标按两个字计
+
+    def test_text_without_sections_is_still_split(self):
+        parts = dp.split_messages("\n\n".join(["行" * 50] * 10), 200)
+        self.assertGreater(len(parts), 1)
+
+
 class TestTelegramWiring(unittest.TestCase):
-    def _run(self, fetch=None):
+    def _run(self, fetch=None, split=lambda text, limit: [text]):
         bt_stub = types.SimpleNamespace(fetch_scores=fetch or Mock(return_value=3))
-        progress = types.SimpleNamespace(build_progress=Mock(return_value="📊 数据收集进度（Beta）"))
+        progress = types.SimpleNamespace(build_progress=Mock(return_value="📊 数据收集进度（Beta）"),
+                                         split_messages=split)
         with patch.object(tgbot, "_import_hypothesis_scripts", return_value=(
                 bt_stub, types.SimpleNamespace(FACTS_CACHE=None), progress)), \
              patch.object(tgbot, "send", return_value=1) as send:
@@ -254,6 +296,11 @@ class TestTelegramWiring(unittest.TestCase):
         self.assertEqual(call.args[1], "📊 数据收集进度（Beta）")
         self.assertEqual(call.kwargs["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "hs:detail")
         self.assertFalse(call.kwargs["plain"])                                    # 按 HTML 发，加粗才生效
+
+    def test_two_parts_go_out_in_order_with_button_on_the_last(self):
+        calls = self._run(split=lambda text, limit: ["第一条", "第二条"]).call_args_list
+        self.assertEqual([c.args[1] for c in calls], ["第一条", "第二条"])
+        self.assertEqual(["reply_markup" in c.kwargs for c in calls], [False, True])
 
     def test_score_fetch_failure_still_reports(self):
         with self.assertLogs(tgbot.log, "ERROR"):
