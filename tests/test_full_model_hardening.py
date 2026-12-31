@@ -1,5 +1,5 @@
 """全模型精算与复盘补完（流式调用、四层权限、门槛、审计严重度、修复验收、
-探索注额度、假设结算、比分缓存、/hyp_conf_pick）的离线测试（不发网络请求）。"""
+探索注额度、假设结算、比分缓存、/progress）的离线测试（不发网络请求）。"""
 
 import json
 import os
@@ -494,7 +494,7 @@ class TestHypothesisSettlement(unittest.TestCase):
         self.assertIsNone(tgbot._full_time_score({"result": "offline"}))
 
 
-# ─── WP-8：比分缓存陈旧与 /hyp_conf_pick ──────────────────────────────────────────
+# ─── WP-8：比分缓存陈旧与 /progress ──────────────────────────────────────────
 class TestScoreCache(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -524,9 +524,9 @@ class TestScoreCache(unittest.TestCase):
 
 class TestDataProgressCommand(unittest.TestCase):
     def test_admin_only_and_help(self):
-        self.assertIn("hyp_conf_pick", tgbot._ADMIN_ONLY_CMDS)
-        self.assertIn("/hyp_conf_pick", tgbot._HELP_ADMIN_EXTRA)
-        self.assertNotIn("/hyp_conf_pick", tgbot._HELP_VISITOR)
+        self.assertIn("progress", tgbot._ADMIN_ONLY_CMDS)
+        self.assertIn("/progress", tgbot._HELP_ADMIN_EXTRA)
+        self.assertNotIn("/progress", tgbot._HELP_VISITOR)
 
     def _stubs(self, registered="2026-10-01"):
         bt_stub = types.SimpleNamespace(fetch_scores=Mock(return_value=3))

@@ -8,7 +8,7 @@
 | `build_calibration.py` | 从 `竞彩.xlsx` 重算置信度、方向命中率和 ROI 校准表 | `python -m scripts.build_calibration --out scripts/output/calibration_out.md` |
 | `backtest_reports.py` | 历史报告回测：特征抽取、补比分、命中率 / ROI，影子倾向置信度检验 | `python -m scripts.backtest_reports lean` |
 | `confidence_audit.py` | 置信度研究：封存原稿、只读盘点、补常规时间赛果、预登记与检验 | `python -B -m scripts.confidence_audit freeze --root report --store data/confidence` |
-| `data_progress.py` | 三项数据收集进度：盘路假设、模型置信度（A）、正式选项可靠性（B），TG `/hyp_conf_pick` 的正文 | `python -B -m scripts.data_progress --db live_copy.db` |
+| `data_progress.py` | 三项数据收集进度：盘路假设、模型置信度（A）、正式选项可靠性（B），TG `/progress` 的正文 | `python -B -m scripts.data_progress --db live_copy.db` |
 | `dump_catalog.py` | 从缓存或 API-Football 导出联赛与博彩公司目录 | `python -m scripts.dump_catalog` |
 | `probe.py` | API-Football 套餐、联赛、赛程和盘前赔率结构探针 | `python -m scripts.probe leagues` |
 | `probe_live.py` | 滚球盘口和滚球 bet 类型探针 | `python -m scripts.probe_live` |

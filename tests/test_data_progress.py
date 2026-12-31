@@ -1,4 +1,4 @@
-"""三项数据收集进度汇总（scripts/data_progress.py）与 /hyp_conf_pick 的接线；全部离线、只读。"""
+"""三项数据收集进度汇总（scripts/data_progress.py）与 /progress 的接线；全部离线、只读。"""
 
 import json
 import os
@@ -49,17 +49,43 @@ def post(tallies):
                               defaultdict(Counter), {}, 800, 738)
 
 
+def section(tallies):
+    head, lines = dp.hypothesis_section(post(tallies))
+    return dp._render(head, False), dp._render("\n".join(lines), False)
+
+
 class TestHypothesisSection(unittest.TestCase):
     def test_counts_labels_and_waiting_codes(self):
-        text = "\n".join(dp.hypothesis_section(post(
-            {"H-S3": tally(5, 5), "H-M11": tally(50, 54), "H-K02": tally(200, 90, None)})))
+        head, text = section({"H-S3": tally(5, 5), "H-M11": tally(50, 54), "H-K02": tally(200, 90, None)})
+        self.assertEqual(head, "最近一条 还差 90 场")
         self.assertIn("已验证 0 条｜满 100 场 1 条｜收集中 1 条", text)
-        self.assertIn("▪ H-S3　10/100 场｜还差 90 场\n   小盘临场降 → 下盘\n   命中 50.0%，每注平均盈亏 -5.0%", text)
-        self.assertIn("▪ H-M11　104/100 场｜已满场，但盈利不达标", text)
-        self.assertLess(text.index("H-M11"), text.index("H-S3"))                  # 场数多的在前
+        self.assertIn("🐢 还早\n⏳ 还差 90 场　H-S3\n🟦⬜⬜⬜⬜⬜⬜⬜⬜⬜ 10/100\n"
+                      "小盘临场降 → 下盘\n命中 50.0%，每注 -5.0%", text)
+        self.assertIn("🏁 已满 100 场\n不用再等　H-M11　104 场，盈利不达标", text)
+        self.assertNotIn("🔥", text)                                              # 空的分组不出现
         self.assertIn("还没有样本（2027-01-01 起计）：H-N1", text)
         self.assertNotIn("H-D02", text)                                          # 已否决的不列
         self.assertIn("不能升级：H-K02 290 场", text)
+
+    def test_smallest_gap_comes_first(self):
+        head, text = section({"H-S2": tally(40, 35), "H-S3": tally(46, 46), "H-M11": tally(40, 34)})
+        self.assertEqual(head, "最近一条 还差 8 场")
+        order = [text.index(x) for x in ("🔥 快满了", "还差 8 场　H-S3", "还差 25 场　H-S2",
+                                         "🐢 还早", "还差 26 场　H-M11")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("🟦🟦🟦🟦🟦🟦🟦🟦🟦⬜ 92/100", text)                           # 没收满不显示成全满
+
+    def test_finished_and_doubtful_codes_say_what_to_do(self):
+        with patch.object(dp.stats, "recommend", side_effect=lambda t, _c, _s: {
+                120: "达到建议门槛（已验证）", 70: "达到建议门槛（命中率否决提示，须对照赔率与收益）",
+                30: "已人工登记"}[t.n]):
+            head, text = section({"H-S2": tally(80, 40), "H-S3": tally(20, 50), "H-M11": tally(20, 10)})
+        self.assertEqual(head, "最近一条 还差 30 场｜✅ 1 条等你确认")
+        self.assertIn("✅ 等你确认　H-S2　120 场，达到门槛", text)
+        self.assertIn("还差 30 场　H-S3", text)
+        self.assertIn("⚠️ 命中率明显偏低，建议考虑否决", text)
+        self.assertIn("📌 已定状态\n观察中　H-M11　30 场", text)
+        self.assertEqual(section({})[0], "没有正在收集的")
 
 
 class StoreCase(unittest.TestCase):
@@ -76,8 +102,9 @@ class StoreCase(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def _sections(self, at=NOW) -> tuple[str, str]:
-        text = "\n".join(dp.confidence_sections(self.store, None, None, at))
-        a, b = text.split("【三】")
+        heads, lines = dp.confidence_sections(self.store, None, None, at)
+        self.heads = {k: dp._render(v, False) for k, v in heads.items()}
+        a, b = dp._render("\n".join(lines), False).split("【三】")
         return a, b
 
     def _lock(self, track, fields, **kw):
@@ -100,7 +127,9 @@ class TestConfidenceSections(StoreCase):
 
     def test_empty_store_tells_the_first_step(self):
         a, b = self._sections()
-        self.assertIn("进度：0/100 场（还没登记，登记后才开始数）", a)
+        for part in (a, b):
+            self.assertIn("⏳ 还差 100 场\n⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 0/100\n还没登记，登记后才开始数。", part)
+        self.assertEqual(self.heads, dict.fromkeys("AB", "还差 100 场（还没登记）"))
         self.assertIn("普通精算 0 场，合格 0 场", a)
         self.assertIn("先跑一场", b)
         self.assertFalse(self.store.exists())                                     # 查看进度不产生任何文件
@@ -128,7 +157,8 @@ class TestConfidenceSections(StoreCase):
         self._lock("A", a_fields)
         self._lock("B", {**{k: row[k] for k in dp.audit.B_SCOPE_FIELDS}, "market": "h2h"})
         a, b = self._sections()
-        self.assertIn("进度：3/100 场｜比赛日 1/20", a)
+        self.assertEqual(self.heads, dict.fromkeys("AB", "还差 97 场"))
+        self.assertIn("⏳ 还差 97 场\n⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜ 3/100\n比赛日 1/20", a)
         self.assertIn("55 分 2 场、60 分 1 场", a)
         self.assertIn("状态：收集中", a)
         self.assertIn("玩法 胜平负", b)
@@ -137,6 +167,19 @@ class TestConfidenceSections(StoreCase):
             self.assertNotIn(word, a + b)
         with patch.object(dp, "_file_sha", return_value="ffffffff"):
             self.assertIn("需要重新登记", self._sections()[0])
+            self.assertEqual(self.heads["A"], "还差 97 场（⚠️ 需要重新登记）")
+
+    def test_enough_games_but_other_conditions_open(self):
+        for fid, conf in ((1, 55), (2, 60), (3, 55)):
+            tca.put_live(self.store, fid, tca.PRED, tca.priced_payload(fid, conf, weak=fid == 3), rules=self.rules)
+        row = self._rows()[0]
+        self._lock("A", {k: row[k] for k in dp.audit.A_GROUP_FIELDS}, target_n=3, min_days=2, min_per_group=2)
+        self._lock("B", {**{k: row[k] for k in dp.audit.B_SCOPE_FIELDS}, "market": "h2h"},
+                   target_n=3, min_days=1, min_per_group=2)
+        a, _b = self._sections()
+        self.assertEqual(self.heads["A"], "场数已满，还差 1 个比赛日、1 个分值各满 2 场")
+        self.assertEqual(self.heads["B"], "场数已满，还差 敏感 1 场")
+        self.assertIn("状态：收集中", a)
 
     def test_complete_window_and_revealed_study(self):
         for fid in (1, 2):
@@ -144,6 +187,7 @@ class TestConfidenceSections(StoreCase):
         row = self._rows()[0]
         self._lock("A", {k: row[k] for k in dp.audit.A_GROUP_FIELDS}, target_n=2, min_days=1, min_per_group=1)
         self.assertIn("已收满，可以找 Claude 揭晓结果", self._sections()[0])
+        self.assertNotIn("还差", self.heads["A"])
         folder = self.store / "evaluations" / "studyA"
         folder.mkdir(parents=True)
         (folder / "evaluation.json").write_text("{}", encoding="utf-8")
@@ -172,8 +216,26 @@ class TestBuildProgress(StoreCase):
              patch.object(dp.stats, "collect_post", return_value=post({"H-M11": tally(5, 5)})):
             with self.assertLogs("odds_bot.data_progress", "ERROR"):
                 text = dp.build_progress(self.store.parent / "o.db", self.store, at=NOW)
-        self.assertIn("▪ H-M11　10/100 场", text)
+        self.assertIn("盘路假设：最近一条 还差 90 场\n模型置信度（A）：统计失败", text)
+        self.assertIn("还差 90 场　H-M11", text)
         self.assertIn("【三】正式选项可靠性（B）\n❌ 统计失败：RuntimeError", text)
+
+
+    def test_html_is_bold_escaped_and_safe_to_split(self):
+        with patch.object(dp.stats, "collect_post", return_value=post({"H-S3": tally(46, 46)})), \
+             patch.object(dp, "_registry_labels", return_value={"H-S3": "某项 <0.96 & 升 → 易出"}):
+            args = (tca.make_db(self.store.parent / "o.db", []), self.store)
+            text, plain = (dp.build_progress(*args, at=NOW, as_html=x) for x in (True, False))
+        self.assertIn("<b>⏳ 还差多少</b>\n盘路假设：最近一条 <b>还差 8 场</b>\n"
+                      "模型置信度（A）：<b>还差 100 场</b>（还没登记）", text)
+        self.assertIn("<b>⏳ 还差 8 场</b>　H-S3", text)
+        self.assertIn("某项 &lt;0.96 &amp; 升", text)
+        for line in text.split("\n"):                                            # 按换行拆段不会拆开标签
+            self.assertEqual(line.count("<b>"), line.count("</b>"))
+        self.assertIn("某项 <0.96 & 升", plain)
+        self.assertNotIn("<b>", plain)
+        for mark in (dp._B0, dp._B1):
+            self.assertNotIn(mark, text + plain)
 
 
 class TestTelegramWiring(unittest.TestCase):
@@ -184,13 +246,14 @@ class TestTelegramWiring(unittest.TestCase):
                 bt_stub, types.SimpleNamespace(FACTS_CACHE=None), progress)), \
              patch.object(tgbot, "send", return_value=1) as send:
             tgbot._run_data_progress(1)
+        self.assertTrue(progress.build_progress.call_args.kwargs["as_html"])
         return send
 
     def test_summary_carries_detail_button(self):
         call = self._run().call_args
         self.assertEqual(call.args[1], "📊 数据收集进度（Beta）")
         self.assertEqual(call.kwargs["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "hs:detail")
-        self.assertTrue(call.kwargs["plain"])
+        self.assertFalse(call.kwargs["plain"])                                    # 按 HTML 发，加粗才生效
 
     def test_score_fetch_failure_still_reports(self):
         with self.assertLogs(tgbot.log, "ERROR"):
@@ -201,7 +264,7 @@ class TestTelegramWiring(unittest.TestCase):
     def test_menu_and_help_are_marked_beta(self):
         with patch.object(tgbot, "_post", return_value={"ok": True}) as api:
             tgbot.setup_commands()
-        item = next(c for c in api.call_args.args[1]["commands"] if c["command"] == "hyp_conf_pick")
+        item = next(c for c in api.call_args.args[1]["commands"] if c["command"] == "progress")
         for name in ("盘路假设", "模型置信度", "正式选项可靠性", "Beta"):
             self.assertIn(name, item["description"])
         self.assertRegex(item["command"], r"^[a-z0-9_]{1,32}$")

@@ -587,7 +587,7 @@ ALLOWED_CHAT_IDS = _parse_ids(os.getenv("TELEGRAM_ALLOWED_CHAT_IDS", "")) \
 
 # 仅管理员可用的配置类命令（访客调用会被拒绝）
 _ADMIN_ONLY_CMDS = {"leagues", "bookmakers", "add", "remove", "publish", "llm",
-                    "lesson", "wxpublish", "hyp_conf_pick"}
+                    "lesson", "wxpublish", "progress"}
 
 API_BASE = f"{config.TELEGRAM_API}/bot{TOKEN}"
 
@@ -872,7 +872,7 @@ def setup_commands() -> None:
         {"command": "wxpublish", "description": "把报告改写成合规基本面文章存微信公众号草稿（管理员）"},
         {"command": "lesson", "description": "把历史复盘归档为实战教训（管理员）"},
         {"command": "llm", "description": "LLM 端点测试/故障转移/熔断参数面板（管理员）"},
-        {"command": "hyp_conf_pick", "description": "盘路假设·模型置信度·正式选项可靠性 收集进度（Beta，管理员）"},
+        {"command": "progress", "description": "盘路假设·模型置信度·正式选项可靠性 收集进度（Beta，管理员）"},
     ]
     resp = _post("setMyCommands", {"commands": commands})
     if resp and resp.get("ok"):
@@ -1038,7 +1038,7 @@ _HELP_ADMIN_EXTRA = (
     "（选日期→选报告，自动生成+合规提示+存草稿，人工后台确认后发）\n"
     "/lesson — 把 report/ 历史复盘（_review）蒸馏归档为实战教训（选日期→选报告）\n"
     "/llm — LLM 端点连通性测试 + 故障转移/熔断参数面板（测试延迟、改重试/超时/熔断阈值）\n"
-    "/hyp_conf_pick — 盘路假设、模型置信度（A）、正式选项可靠性（B）的收集进度（Beta）；"
+    "/progress — 盘路假设、模型置信度（A）、正式选项可靠性（B）的收集进度（Beta）；"
     "可再点按钮看盘路假设明细\n"
 )
 HELP = _HELP_VISITOR + _HELP_ADMIN_EXTRA   # 兼容旧引用：完整版
@@ -2436,7 +2436,7 @@ def _import_hypothesis_scripts():
 
 
 def _cmd_data_progress(chat_id: int) -> None:
-    """/hyp_conf_pick（仅管理员）：补取比分 → 发回盘路假设、置信度（A）、正式选项（B）的收集进度。
+    """/progress（仅管理员）：补取比分 → 发回盘路假设、置信度（A）、正式选项（B）的收集进度。
     后台执行；不写登记表、不改假设状态（规则文件由 git 管理，服务器上不改），也不登记或揭晓 A、B。"""
     send(chat_id, "⏳ 正在补取比分并统计三项数据的收集进度…（首次要几分钟，之后很快）")
     _submit_bg(_run_data_progress, chat_id)
@@ -2453,7 +2453,7 @@ def _run_data_progress(chat_id: int) -> None:
     try:
         bt, stats, progress = _import_hypothesis_scripts()
     except Exception as exc:  # noqa: BLE001
-        log.exception("/hyp_conf_pick 加载统计脚本失败")
+        log.exception("/progress 加载统计脚本失败")
         send(chat_id, f"❌ 加载统计脚本失败：{exc}", plain=True)
         return
     db_path = _online_db_path()
@@ -2461,15 +2461,16 @@ def _run_data_progress(chat_id: int) -> None:
     try:
         bt.fetch_scores([db_path])
     except Exception as exc:  # noqa: BLE001
-        log.exception("/hyp_conf_pick 取比分失败")
+        log.exception("/progress 取比分失败")
         note = f"⚠️ 本次补取比分失败（{type(exc).__name__}），以下按已有比分统计\n\n"
     try:
-        text = progress.build_progress(Path(db_path), cache=stats.FACTS_CACHE)
+        text = progress.build_progress(Path(db_path), cache=stats.FACTS_CACHE, as_html=True)
     except Exception as exc:  # noqa: BLE001
-        log.exception("/hyp_conf_pick 统计失败")
+        log.exception("/progress 统计失败")
         send(chat_id, f"❌ 统计失败：{exc}", plain=True)
         return
-    _send_long(chat_id, note + text, reply_markup=DATA_PROGRESS_KB)
+    # 正文已逐行转义，加粗标签不跨行，按换行拆段不会拆坏
+    _send_long(chat_id, _html_escape(note) + text, plain=False, reply_markup=DATA_PROGRESS_KB)
 
 
 def _run_data_progress_detail(chat_id: int) -> None:
@@ -2477,7 +2478,7 @@ def _run_data_progress_detail(chat_id: int) -> None:
     try:
         bt, stats, _progress = _import_hypothesis_scripts()
     except Exception as exc:  # noqa: BLE001
-        log.exception("/hyp_conf_pick 加载统计脚本失败")
+        log.exception("/progress 加载统计脚本失败")
         send(chat_id, f"❌ 加载统计脚本失败：{exc}", plain=True)
         return
     # 登记日期未填写时先返回脚本的报错原文，不白白调 API 取比分
@@ -2488,7 +2489,7 @@ def _run_data_progress_detail(chat_id: int) -> None:
     try:
         fetched = bt.fetch_scores([db_path])
     except Exception as exc:  # noqa: BLE001
-        log.exception("/hyp_conf_pick 取比分失败")
+        log.exception("/progress 取比分失败")
         send(chat_id, f"❌ 取比分失败：{exc}", plain=True)
         return
     try:
@@ -2498,7 +2499,7 @@ def _run_data_progress_detail(chat_id: int) -> None:
         send(chat_id, str(exc), plain=True)
         return
     except Exception as exc:  # noqa: BLE001
-        log.exception("/hyp_conf_pick 统计失败")
+        log.exception("/progress 统计失败")
         send(chat_id, f"❌ 统计失败：{exc}", plain=True)
         return
     _send_long(chat_id, f"📊 本次补取比分 {fetched} 个比赛日\n\n{md.rstrip()}\n\n{DATA_PROGRESS_FOOTER}")
@@ -4952,7 +4953,7 @@ def handle_message(msg: dict) -> None:
         _cmd_lesson(chat_id)
     elif cmd == "llm":
         _cmd_llm(chat_id)
-    elif cmd == "hyp_conf_pick":
+    elif cmd == "progress":
         _cmd_data_progress(chat_id)
     else:
         send(chat_id, "未知命令，发 /help 看用法")
@@ -5242,7 +5243,7 @@ def handle_callback(cb: dict) -> None:
         _handle_wxpublish_callback(cb_id, data, chat_id, message_id)
         return
 
-    # ── /hyp_conf_pick 的「盘路假设明细」按钮（hs:detail，仅管理员）──
+    # ── /progress 的「盘路假设明细」按钮（hs:detail，仅管理员）──
     if data == "hs:detail":
         if not _is_admin(chat_id):
             answer_callback(cb_id, "仅管理员可查看")
