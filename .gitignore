@@ -51,6 +51,17 @@ catalog_bookmakers.txt
 # 本地部署便签（cd/pull/restart 三行速查，非项目文件）
 刷新命令.txt
 
+# ===== 脚本缓存与中间结果 (可重新生成) =====
+scripts/output/backtest/features.json
+scripts/output/backtest/fixtures_by_date/
+scripts/output/backtest/lean.md
+scripts/output/decision_v2/
+scripts/output/hypotheses/scores_by_date/
+
+# ===== Syncthing 本地同步 =====
+.stfolder/
+.stignore
+
 # ===== 编辑器 / 系统 =====
 .vscode/
 .idea/

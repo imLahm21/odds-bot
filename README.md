@@ -27,7 +27,7 @@ and feeds them to an analysis SOP (see `CLAUDE.md`). Optionally it runs a Telegr
 control, in-play (live) alerts, and OpenAI-compatible LLM endpoints for pre-match projection,
 post-match review, and one-click publishing to a blog.
 
-> The legacy interactive script `main.py` (based on The Odds API) is kept and does not affect the daemon.
+> The legacy interactive script `main.py` (based on The Odds API) is kept and does not affect the daemon. It also needs `pip install pandas`.
 
 > The bot's buttons and messages are in Chinese. This README quotes button labels exactly as they
 > appear in Telegram, with an English translation next to them.
@@ -367,8 +367,6 @@ cd odds-bot
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
-# Bot only, without the legacy main.py (avoids pandas failing to install on older Python):
-# pip install -r requirements-bot.txt
 ```
 
 ### 3. Configure .env (important: it is not in git — create it by hand)

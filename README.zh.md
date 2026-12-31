@@ -25,7 +25,7 @@
 按时间序列存入 SQLite，供精算 SOP（见 `CLAUDE.md`）分析使用。可选挂接 Telegram bot 远程操控、
 走地（滚球）实时播报，以及 OpenAI 兼容的 LLM 端点做赛前精算 / 赛后复盘 / 一键发布到博客。
 
-> 旧的交互式查询脚本 `main.py`（基于 The Odds API）仍保留，与新守护进程互不影响。
+> 旧的交互式查询脚本 `main.py`（基于 The Odds API）仍保留，与新守护进程互不影响；要用它需另装 `pip install pandas`。
 
 ## 功能介绍
 
@@ -319,8 +319,6 @@ cd odds-bot
 python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
-# 只跑 bot、不用旧 main.py（避免 pandas 在旧 Python 上装不上）：
-# pip install -r requirements-bot.txt
 ```
 
 ### 3. 配置 .env（关键：不在 git 里，需手动建）
