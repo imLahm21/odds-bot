@@ -6,6 +6,7 @@
   ("ah", "upper"/"lower")      亚盘上盘 / 下盘（上盘 = 初盘让球方）
   ("1x2", "home"/"draw"/"away") 胜平负
   ("1x2", "not_home"/…)       该项不出
+  ("ou", "over"/"under")       大球 / 小球（基准庄大小球主线）
   ("none", "")                 无方向（只记录，如 H-M09）
   ("transition", "")           场景转换类（H-M03/08/12/13），不预测赛果
 
@@ -292,6 +293,52 @@ def k20(f):
         return _t("H-K20", "1x2", fav, f"返还率 {f.return_initial:.1%}→{f.return_final:.1%}，低赔方")
 
 
+@hypothesis("H-K-D2")
+def kd2(f):
+    lower = "away" if f.upper == "home" else "home"
+    kelly = f.pinnacle_kelly_t4.get(lower)
+    if kelly is not None and kelly > 1.05 and f.late_cut_books >= 3:
+        return _t("H-K-D2", "1x2", lower,
+                  f"临场④ {f.late_cut_books} 家压低上盘胜赔，Pinnacle 下盘胜凯利 {kelly:.3f}")
+
+
+# ─── 2026-12-31 全量实测后登记 H-N / 大小球 ──────────────────────────────────
+
+WATER_STEP = 0.05 - 1e-9
+
+
+@hypothesis("H-N1")
+def n1(f):
+    if _moves(f, up=True, phases=("late",)):
+        return _t("H-N1", "ah", "lower", "开球前 6 小时内升过盘")
+
+
+@hypothesis("H-N3")
+def n3(f):
+    if len(f.totals) >= 2 and f.totals[-1].line > f.totals[0].line:
+        return _t("H-N3", "ou", "over", f"大小球升盘 {f.totals[0].line:g}→{f.totals[-1].line:g}")
+
+
+@hypothesis("H-N4")
+def n4(f):
+    if not f.moves or _moves(f, up=True):
+        return None
+    start = next(l for l in f.lines if l.node == f.moves[-1].to_node)      # 最后一次降盘后的第一个节点
+    rise = f.lines[-1].upper_water - start.upper_water
+    if rise >= WATER_STEP:
+        return _t("H-N4", "ah", "upper", f"只降过盘，降完后上盘水位回升 {rise:+.2f}")
+
+
+@hypothesis("H-OU09")
+def ou09(f):
+    if len(f.totals) < 2 or not _no_move(f) or f.totals[0].line != f.totals[-1].line:
+        return None
+    over = f.totals[-1].over_water - f.totals[0].over_water
+    upper = f.upper_water_final - f.upper_water_initial
+    if over >= WATER_STEP and upper >= WATER_STEP:
+        return _t("H-OU09", "ou", "under", f"盘口都没变，上盘水 {upper:+.2f}、大球水 {over:+.2f}")
+
+
 # ─── 评估与登记表 ────────────────────────────────────────────────────────────
 
 def evaluate(facts: MarketFacts) -> list[Trigger]:
@@ -324,6 +371,14 @@ def registry_status(path: str | Path | None = None) -> dict[str, tuple[str, str]
         for code in _expand_codes(cells[0]):
             out.setdefault(code, (status, _prior_for(code, prior)))
     return out
+
+
+RETIRED = ("已否决", "已停用")
+
+
+def active(triggers: list[Trigger], registry: dict[str, tuple[str, str]]) -> list[Trigger]:
+    """去掉登记表里已否决、已停用的编号：不进提示词、不进复盘结算、不再统计。"""
+    return [t for t in triggers if not registry.get(t.code, ("",))[0].startswith(RETIRED)]
 
 
 def _prior_for(code: str, prior: str) -> str:
@@ -447,12 +502,14 @@ def candidate_authority(key: tuple[str, str, float | None], directions: list[Ver
 _PRED_ZH = {("ah", "upper"): "上盘", ("ah", "lower"): "下盘", ("1x2", "home"): "主胜",
             ("1x2", "draw"): "平局", ("1x2", "away"): "客胜", ("1x2", "not_home"): "主胜不出",
             ("1x2", "not_draw"): "平局不出", ("1x2", "not_away"): "客胜不出",
+            ("ou", "over"): "大球", ("ou", "under"): "小球",
             ("none", ""): "无方向", ("transition", ""): "场景转换（不预测赛果）"}
 
 
 def format_triggers(triggers: list[Trigger], registry: dict | None = None) -> str:
     """注入 prompt 的【已触发假设】段落（第 4 节假设表以此为准）。"""
     registry = registry if registry is not None else registry_status()
+    triggers = active(triggers, registry)
     head = ["### 已触发假设（代码判定，第 4 节以此为准；不可机械判定的假设由你按规则文件补充并注明）"]
     if not triggers:
         return "\n".join(head + ["- 无（可机械判定的假设本场均未触发）"])

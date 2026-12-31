@@ -400,10 +400,10 @@ class TestTelegramEntries(unittest.TestCase):
                 csv_off, meta_off = tgbot._build_csv(101)
             with patch.object(config, "CONFIDENCE_MODE", "record"):
                 csv_on, meta_on = tgbot._build_csv(101)
+            self.assertEqual(tgbot._pricing_kwargs(meta_on, {}), {})                      # 研究开关不触发定价
         self.assertEqual(csv_off, csv_on)                                                 # 19 列 CSV 不变
         self.assertNotIn("commence_utc", meta_off)
         self.assertEqual(meta_on["commence_utc"], "2026-12-01T12:00:00+00:00")
-        self.assertEqual(tgbot._pricing_kwargs(meta_on, {}), {})                          # 研究开关不触发定价
 
 
 class TestConfigAndReaders(unittest.TestCase):

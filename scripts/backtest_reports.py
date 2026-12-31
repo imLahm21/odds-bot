@@ -276,8 +276,9 @@ def _lean_from_final(final: dict | None) -> dict | None:
 _RULES_MANIFEST_RE = re.compile(r"(?m)^[ \t]*<!--[ \t]*rules_manifest[^{\n]*(\{.*\})[ \t]*-->")
 STAKING_RULES_SHA = "131dffa9"
 INPUT_VERSIONS = {("4f1d6b68", STAKING_RULES_SHA): "fund/1",      # 影子倾向上线后的旧输入组
-                  ("d60964b5", STAKING_RULES_SHA): "fund/2"}      # F09 基本面改版组
-LEAN_V1_RULES = frozenset({"4f1d6b68", "d60964b5"})                # 评分锚点未改的两版 CLAUDE.md
+                  ("d60964b5", STAKING_RULES_SHA): "fund/2",      # F09 基本面改版组
+                  ("5026c0f2", STAKING_RULES_SHA): "fund/2"}      # 基准庄统一为 Pinnacle / Bet365，采集流程未变
+LEAN_V1_RULES = frozenset({"4f1d6b68", "d60964b5", "5026c0f2"})    # 评分锚点未改的各版 CLAUDE.md
 UNKNOWN = "unknown"
 
 

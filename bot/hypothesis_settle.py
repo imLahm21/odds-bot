@@ -1,7 +1,7 @@
 """假设按比分结算（从 scripts/backtest_hypotheses.py 移入，逻辑不变）。
 
 回测脚本、登记后样本统计（scripts/build_hypothesis_stats.py）与复盘（settlement_block）
-共用同一套结算口径：亚盘按基准庄终盘主线五态结算，胜平负按基准庄终盘欧赔。
+共用同一套结算口径：亚盘、大小球按基准庄终盘主线五态结算，胜平负按基准庄终盘欧赔。
 """
 
 from __future__ import annotations
@@ -112,6 +112,10 @@ def settle_trigger(t: hypotheses.Trigger, facts: market_facts.MarketFacts,
             return (1.0 if outcome != t.side[4:] else -1.0), None
         odds = (facts.euro_final or {}).get(t.side)
         return (1.0 if outcome == t.side else -1.0), odds
+    if t.market == "ou" and facts.totals:
+        final = facts.totals[-1]
+        r_over = settle_home(gh + ga, -final.line)
+        return (r_over, final.over_water) if t.side == "over" else (-r_over, final.under_water)
     return None
 
 
@@ -131,11 +135,11 @@ def settlement_block(csv_text: str, league: str, score: tuple[int, int]) -> str:
     任何异常返回空串并记 warning（不能阻断复盘）。"""
     try:
         facts = market_facts.build_facts(market_facts.rows_from_csv(csv_text), league)
-        triggers = hypotheses.evaluate(facts)
+        registry = hypotheses.registry_status()
+        triggers = hypotheses.active(hypotheses.evaluate(facts), registry)
         head = ["### 假设结算（代码按比分计算）"]
         if not triggers:
             return "\n".join(head + ["- 本场未触发可机械判定的假设"])
-        registry = hypotheses.registry_status()
         out = head + ["| 假设 | 状态 | 预测 | 结算 |", "|------|------|------|------|"]
         for t in triggers:
             status = registry.get(t.code, ("假设", "—"))[0]

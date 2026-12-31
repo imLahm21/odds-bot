@@ -144,7 +144,7 @@ class PricedRowTests(unittest.TestCase):
     def test_real_book_and_sources_are_recorded(self):
         draw = next(r for r in self.table.priced if r.key == ("h2h", "draw", None))
         self.assertEqual((draw.book, draw.node, draw.n_books, draw.base_source),
-                         ("Bet365", "即时", 5, "h2h_devig"))
+                         ("Pinnacle", "即时", 5, "h2h_devig"))
         self.assertEqual(draw.source_updated, "2026-12-13 23:40")
         btts = next(r for r in self.table.priced if r.market == "btts")
         self.assertEqual(btts.n_books, 4)                 # Pinnacle 无双进

@@ -735,6 +735,8 @@ class TestLeanGrouping(unittest.TestCase):
         self.assertEqual((row["rules_sha"], row["input_version"], row["lean_version"]),
                          ("d60964b5", "fund/2", "lean/1"))
         self.assertEqual([r["candidate_id"] for r in row["s8"]["rows"]], ["C01", "C02", "C03", "C04"])
+        current = hashlib.sha256((ROOT / "CLAUDE.md").read_text(encoding="utf-8").encode("utf-8")).hexdigest()[:8]
+        self.assertEqual(bt.rule_versions(current, bt.STAKING_RULES_SHA), ("fund/2", "lean/1"))   # 改 CLAUDE.md 后须补登指纹
         legacy = bt.extract_one("report/2026-12-01/Arsenal_vs_Chelsea_report.md",
                                 report(tbl=table(with_ids=False)))
         self.assertEqual({r["candidate_id"] for r in legacy["s8"]["rows"]}, {""})
