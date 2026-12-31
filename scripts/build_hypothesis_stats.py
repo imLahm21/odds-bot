@@ -7,7 +7,8 @@
 
 · 样本 = 登记日期（登记表表头「部署时在此填写」）之后开球、已有常规时间比分的比赛；
   比分取 scripts/backtest_hypotheses.py scores 的缓存（本脚本不联网、不补缓存）。
-· 只统计可机械判定的假设（bot/hypotheses.py 已实现的那部分）。
+· 只统计可机械判定的假设（bot/hypotheses.py 已实现的那部分）；已否决 / 已停用的不统计，
+  触发摘要里注明「（YYYY-MM-DD 起计）」的编号从该日起计。
 · **状态不自动变更**：脚本只给出建议（待补数据 / 未达标 / 达到建议门槛 / 已人工登记），
   由人工确认后改表并提交；--write 只写「后」列。
 · 必须显式给 --db：旧根目录 odds.db 不代表线上现状。默认只打印，给 --out 才写文件。
@@ -41,6 +42,19 @@ COUNTERS = ("triggered", "settled", "priced", "missing_score", "missing_price",
 def registration_date(text: str) -> str | None:
     m = re.search(r"部署时在此填写：\s*(\d{4}-\d{2}-\d{2})", text)
     return m.group(1) if m else None
+
+
+def code_start_dates(text: str) -> dict[str, str]:
+    """触发摘要里单独注明「（YYYY-MM-DD 起计）」或「（YYYY-MM-DD 登记）」的编号 → 起计日。"""
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        if not line.startswith("| H-"):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        m = re.search(r"（(\d{4}-\d{2}-\d{2}) (?:起计|登记)）", cells[1]) if len(cells) >= 8 else None
+        if m:
+            out.update(dict.fromkeys(hypotheses._expand_codes(cells[0]), m.group(1)))
+    return out
 
 
 def _post_cell(t: "bt.Tally") -> str:
@@ -120,8 +134,11 @@ def collect_fixtures(sources: list[tuple[Path, str]], since: str):
     return sorted(rows, key=lambda r: (market_facts.utc_stamp(r[2]) or "", r[0]))
 
 
-def evaluate_post(fixtures, records: dict[int, dict]):
-    """逐编号计数（同一编号每场最多 1 次）并结算可判定方向的触发。"""
+def evaluate_post(fixtures, records: dict[int, dict], registry: dict | None = None,
+                  starts: dict[str, str] | None = None):
+    """逐编号计数（同一编号每场最多 1 次）并结算可判定方向的触发。
+    registry 里已否决 / 已停用的编号不统计；starts 有单独起计日的编号只计该日及以后开球的比赛。"""
+    registry, starts = registry or {}, starts or {}
     tallies: dict[str, bt.Tally] = defaultdict(bt.Tally)
     counts: dict[str, Counter] = defaultdict(Counter)
     gaps: dict[str, Counter] = defaultdict(Counter)
@@ -137,10 +154,12 @@ def evaluate_post(fixtures, records: dict[int, dict]):
             gaps[day][reason] += 1
         else:
             n_scored += 1
-        for t in {t.code: t for t in hypotheses.evaluate(facts)}.values():
+        for t in {t.code: t for t in hypotheses.active(hypotheses.evaluate(facts), registry)}.values():
+            if t.code in starts and not _after(commence, starts[t.code]):
+                continue
             c = counts[t.code]
             c["triggered"] += 1
-            if t.market not in ("ah", "1x2") or not t.side:
+            if t.market not in ("ah", "1x2", "ou") or not t.side:
                 c["non_directional"] += 1
                 continue
             if score is None:
@@ -216,7 +235,8 @@ def build_report(sources: list[tuple[Path, str]], scores_dir: Path | None = None
         md.append(f"| {path.name} | {table}（{'、'.join(inv['tables'])}） | {inv['first_kickoff']} "
                   f"| {inv['last_kickoff']} | {inv['post']} | {inv['post_with_odds']} | {inv['post_scored']} |")
     fixtures = collect_fixtures(sources, since)
-    tallies, counts, gaps, n_fix, n_scored = evaluate_post(fixtures, records)
+    registry = hypotheses.registry_status()
+    tallies, counts, gaps, n_fix, n_scored = evaluate_post(fixtures, records, registry, code_start_dates(text))
     md += ["", f"- 去重后登记后比赛 {len(fixtures)} 场；有亚盘主线 {n_fix} 场；有常规时间比分 {n_scored} 场",
            "", "## 比分缺口（按开球日）", ""]
     md += [f"- {day}：" + "、".join(f"{k} {v}" for k, v in sorted(c.items()))
@@ -224,7 +244,7 @@ def build_report(sources: list[tuple[Path, str]], scores_dir: Path | None = None
     body, _ = bt.render(tallies, {k: v["triggered"] for k, v in counts.items()}, n_fix, n_scored,
                         "登记后结算（常规时间比分）")
     md += ["", body.replace("# 登记后结算", "## 登记后结算", 1)]
-    status = {code: s for code, (s, _p) in hypotheses.registry_status().items()}
+    status = {code: s for code, (s, _p) in registry.items()}
     md += ["## 计数与建议（须人工确认后改表；脚本不改状态）", "",
            "| 假设 | 现状态 | " + " | ".join(COUNTERS) + " | 命中率 | 均赔 | ROI | 距带价门槛 | 建议 |",
            "|------|--------|" + "|".join("---" for _ in COUNTERS) + "|-----|-----|-----|-----------|------|"]

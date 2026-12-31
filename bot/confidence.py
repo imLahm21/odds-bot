@@ -26,8 +26,8 @@ log = logging.getLogger("odds_bot.confidence")
 RECORD_SCHEMA = "confidence_record/1"
 RESULT_SCHEMA = "confidence_result/1"
 # 只有改变评分含义、输入规则或 B 分级定义时才分别升版本；旧结论按原版本保留，不被新规则覆盖。
-LEAN_VERSION = "lean/1"           # 第 7 节影子倾向评分提示与锚点（CLAUDE.md 4f1d6b68 / d60964b5）
-INPUT_VERSION = "fund/2"          # 采集流程版本（F09 基本面改版，CLAUDE.md d60964b5），不表示五块齐全
+LEAN_VERSION = "lean/1"           # 第 7 节影子倾向评分提示与锚点（CLAUDE.md 4f1d6b68 / d60964b5 / 5026c0f2）
+INPUT_VERSION = "fund/2"          # 采集流程版本（F09 基本面改版，CLAUDE.md d60964b5 起），不表示五块齐全
 B_VERSION = "robustness/1"        # 本文件 describe_selection 的判断顺序
 
 

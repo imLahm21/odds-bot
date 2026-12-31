@@ -439,13 +439,17 @@ class TestHypothesisSettlement(unittest.TestCase):
         self.assertEqual(bt.settle_home(1, -0.75), 0.5)
 
     def test_settlement_block_table(self):
-        text = hypothesis_settle.settlement_block(M07_CSV, "Serie A", (0, 1))
+        live = patch.object(hypothesis_settle.hypotheses, "registry_status", return_value={"H-M07": ("观察中", "—")})
+        with live:
+            text = hypothesis_settle.settlement_block(M07_CSV, "Serie A", (0, 1))
         self.assertIn("### 假设结算（代码按比分计算）", text)
         self.assertIn("| 假设 | 状态 | 预测 | 结算 |", text)
         row = next(line for line in text.splitlines() if line.startswith("| H-M07 |"))
         self.assertIn("| 下盘 | 符合 |", row)                       # 主让 -0.25 输球 → 下盘赢
-        lost = hypothesis_settle.settlement_block(M07_CSV, "Serie A", (2, 0))
+        with live:
+            lost = hypothesis_settle.settlement_block(M07_CSV, "Serie A", (2, 0))
         self.assertIn("| 下盘 | 不符合 |", lost)
+        self.assertNotIn("| H-M07 |", hypothesis_settle.settlement_block(M07_CSV, "Serie A", (2, 0)))  # 登记表已停用
 
     def test_settlement_block_without_triggers_and_on_error(self):
         empty = hypothesis_settle.settlement_block("", "Serie A", (1, 1))
@@ -472,6 +476,7 @@ class TestHypothesisSettlement(unittest.TestCase):
 
         with patch.object(multi, "_run_one", side_effect=expert), \
              patch.object(multi, "_review_synthesize", return_value="review") as synth, \
+             patch.object(hypothesis_settle.hypotheses, "registry_status", return_value={}), \
              patch.object(multi, "_review_audit", return_value={"ok": True, "issues": []}):
             multi.run_review(M07_CSV, "forecast", "result", "fund", "H", "A", "Serie A",
                              settings=settings.defaults("review"), score=(0, 1))

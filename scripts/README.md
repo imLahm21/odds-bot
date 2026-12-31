@@ -44,7 +44,7 @@ python -m scripts.backtest_reports lean --threshold 65 --since 2026-12-01 # 检�
 - `--threshold 0`（默认）是定线期：前 60 场已结算样本只看分布，输出不含任何命中率或 ROI；
   建议线 T 需人工确认后连同起算日期写进 7.4，之后不改。
 - 按「出稿模型｜输入版本｜评分版本」分组：输入版本与评分版本取报告 `rules_manifest` 里
-  CLAUDE.md 与资金规则的指纹（`4f1d6b68`→`fund/1`、`d60964b5`→`fund/2`，两者都是 `lean/1`），
+  CLAUDE.md 与资金规则的指纹（`4f1d6b68`→`fund/1`、`d60964b5`、`5026c0f2`→`fund/2`，都是 `lean/1`），
   未知指纹记 `unknown`。每组只用本组前 60 场定线；多组时「全部」只报份数与分布，不给混合建议线。
 - `--threshold T` 必须同时给 `--since`。多组时只列各组覆盖，用 `--writer-model` / `--input-version` /
   `--lean-version` 选出唯一一组后才给「旧版历史复核」结论；模型缺失或版本未知不出裁决。

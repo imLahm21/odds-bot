@@ -2,7 +2,7 @@
 第 8 节候选表由代码生成（WP-3.3）—— 枚举、取价、去抽水、五态 edge 全部在代码里算
 
 · 节点：即时，缺则按 临场④ → 临场③ … 前推（CLAUDE.md 步骤 7.5 第 1 条）。
-· 赔率列：首要分析庄该节点报价（market_facts.pick_bookmaker，缺则备选庄顺序）。
+· 赔率列：首要分析庄该节点报价（market_facts.pick_bookmaker：Pinnacle，缺则 Bet365）。
 · p_市场：该节点全部有报价的庄「隐含概率跨庄平均 → 归一去抽水」。
 · p_最终 = p_市场（过渡期不做校准平移）。
 · edge：|让球| ≤ 0.5 用去抽水胜平负直接拆五态；|让球| ≥ 0.75 用 goals_model 比分矩阵
@@ -94,7 +94,7 @@ class PricedRow:
     price_room: float | None
     eligible: bool
     reason: str                           # "" / suspect_pair / unpriced …
-    book_role: str = ""                   # primary / league_backup / global_backup / other（新口径）
+    book_role: str = ""                   # primary / backup / other（新口径）
     edge_at_median: float | None = None   # 固定 s_final，换成同侧完整庄家中位价
     edge_stress: float | None = None      # 固定 s_final，参考价 ×0.98；≤1 不可执行为 None
     edge_loo: float | None = None         # 移除参考庄全部输入后重建同 key 分布（仅正值行）
@@ -387,12 +387,12 @@ def _side_price(q: Quote, market: str, side: str) -> float | None:
     return q.home_water if side in ("home", "over", "yes") else q.away_water
 
 
-def _pick_price(group: list[Quote], league: str) -> tuple[Quote, str]:
-    """新口径：在该组实际在场的公司里按联赛顺序 → 全局备选 → 名称稳定挑一家，记录角色。
+def _pick_price(group: list[Quote]) -> tuple[Quote, str]:
+    """新口径：在该组实际在场的公司里按 首要 → 备选 → 名称稳定挑一家，记录角色。
     不遍历所有报价挑最高价。"""
-    book = pick_bookmaker(league, {q.bookmaker for q in group})
+    book = pick_bookmaker({q.bookmaker for q in group})
     quote = next(q for q in group if q.bookmaker == book)
-    return quote, market_facts.bookmaker_role(league, book)
+    return quote, market_facts.bookmaker_role(book)
 
 
 def _team_line(groups: dict[float, list[Quote]], lam_team: float | None) -> float | None:
@@ -419,7 +419,7 @@ def build_table_from_quotes(quotes: list[Quote], league: str = "", home: str = "
         return None
     cur = [q for q in quotes if q.node == node]
     books = {q.bookmaker for q in cur}
-    base = pick_bookmaker(league, books)
+    base = pick_bookmaker(books)
     if base is None:
         return None
     order = [base] + sorted(b for b in books if b != base)
@@ -430,7 +430,7 @@ def build_table_from_quotes(quotes: list[Quote], league: str = "", home: str = "
     snap = ""
 
     def price_of(group: list[Quote]) -> tuple[Quote, str]:
-        return _pick_price(group, league) if v2 else (_price(group, order), "")
+        return _pick_price(group) if v2 else (_price(group, order), "")
 
     def spec(market, side, line, play, price, role, group, pm_value):
         st, src, why = _states_for(mk, market, side, line, fit)
@@ -830,7 +830,7 @@ def format_table(table: CandidateTable | None) -> str:
     return "\n".join(out)
 
 
-_ROLE_ZH = {"primary": "首要", "league_backup": "联赛备选", "global_backup": "全局备选", "other": "其他（只观察）"}
+_ROLE_ZH = {"primary": "首要", "backup": "备选", "other": "其他（只观察）"}
 
 
 def format_row_v2(index: int, row: PricedRow) -> str:

@@ -129,6 +129,20 @@ class TestCountsAndAdvice(unittest.TestCase):
         self.assertEqual(gaps["2026-12-01"]["extra_time_without_fulltime"], 1)
         self.assertNotIn("H-M07", tallies)
 
+    def test_retired_codes_and_per_code_start_dates(self):
+        fx = self._fixture(1, [("初盘①", -0.25, 1.90, 2.00), ("即时", -0.25, 1.80, 2.10)],
+                           [("初盘①", 1.60, 4.0, 5.5), ("即时", 1.45, 4.4, 6.5)])       # 2026-12-01 开球，触发 H-M07
+        records = {1: {"status": "FT", "home": 0, "away": 1}}
+        run = lambda **kw: stats.evaluate_post([fx], records, **kw)[1]
+        self.assertEqual(run()["H-M07"]["settled"], 1)
+        self.assertNotIn("H-M07", run(registry={"H-M07": ("已停用（太少）", "")}))
+        self.assertNotIn("H-M07", run(starts={"H-M07": "2026-12-02"}))
+        self.assertEqual(run(starts={"H-M07": "2026-12-01"})["H-M07"]["settled"], 1)
+        rows = "\n".join(["| H-N1 | 升盘（2027-01-01 起计） | 下盘 | x | ✓ | — | 0 | 假设 |",
+                          "| H-Z1 | 归档（2026-12-05 登记） | 下盘 | x | ✓ | — | 0 | 假设 |",
+                          "| H-M09 | 不变盘 | 无 | x | ✓ | — | 0 | 观察中 |"])
+        self.assertEqual(stats.code_start_dates(rows), {"H-N1": "2027-01-01", "H-Z1": "2026-12-05"})
+
     def test_recommend_never_upgrades_without_priced_samples(self):
         t = tally(70, 40)                         # 110 场有赔率但前后半不全正也不升级
         t.dated = [(f"2026-12-{i:02d}", -0.5 if i < 40 else 1.0) for i in range(1, 111)]

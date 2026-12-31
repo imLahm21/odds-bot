@@ -29,25 +29,8 @@ NODE_HOURS = {label: hours for hours, label in config.NODE_THRESHOLDS}  # 区间
 _MARKET_ZH = {"欧指": "h2h", "亚盘": "ah", "大小球": "ou", "主队大小球": "ou_home",
               "客队大小球": "ou_away", "双进": "btts"}
 
-# CLAUDE.md 步骤 1「首要分析庄」表：(联赛关键词, [首要, 备选...])，命中第一个即用
-PRIMARY_BOOKMAKERS: list[tuple[tuple[str, ...], list[str]]] = [
-    (("premier league", "fa cup", "英超", "足总杯", "scottish", "苏超"), ["Bet365", "William Hill", "BetVictor"]),
-    (("world cup", "champions league", "europa", "conference league", "nations league",
-      "世界杯", "欧冠", "欧联", "欧协联", "欧国联"), ["Pinnacle", "Bet365", "William Hill"]),
-    (("serie a", "coppa italia", "意甲", "意大利杯"), ["Pinnacle", "Bet365", "SBO"]),
-    (("primeira", "liga portugal", "葡超"), ["Betano", "Pinnacle", "Bet365"]),
-    (("j1", "j. league", "k league", "super league", "chinese", "saudi", "a-league",
-      "日职", "韩k", "中超", "沙特", "澳超"), ["SBO", "Dafabet", "Pinnacle"]),
-    (("eliteserien", "allsvenskan", "veikkaus", "besta", "挪超", "瑞典超", "芬兰超", "冰岛超"),
-     ["NordicBet", "Unibet", "Pinnacle"]),
-    (("süper lig", "super lig", "土超"), ["1xBet", "Betano", "Pinnacle"]),
-    (("virsliga", "latvia", "premier division", "爱尔兰", "拉脱"), ["1xBet", "Marathonbet", "Pinnacle"]),
-    (("major league soccer", "mls", "美职联"), ["Pinnacle", "Bet365", "1xBet"]),
-    (("la liga", "copa del rey", "bundesliga", "dfb", "ligue 1", "coupe de france",
-      "eredivisie", "jupiler", "西甲", "国王杯", "德甲", "德国杯", "法甲", "法国杯", "荷甲", "比甲"),
-     ["Pinnacle", "Bet365", "Betano"]),
-]
-FALLBACK_BOOKMAKERS = ["Pinnacle", "Bet365", "1xBet"]
+# CLAUDE.md 步骤 1：所有联赛统一的 (首要分析庄, 备选庄)，不按联赛名区分
+BENCHMARK_BOOKMAKERS = ("Pinnacle", "Bet365")
 
 # reference_asian_handicap 第十一章换算表：盘口深度 → 15 档净水位（0.75~1.10，步长 0.025）对应的胜赔
 _CONVERSION = {
@@ -203,6 +186,14 @@ class Move:
     upper_water_change: float      # 本次变盘前后上盘水位变化
 
 
+@dataclass(frozen=True, slots=True)
+class TotalLine:
+    node: str
+    line: float                    # 总进球盘口线
+    over_water: float              # 大球十进制水位
+    under_water: float
+
+
 @dataclass
 class MarketFacts:
     base_bookmaker: str | None
@@ -231,6 +222,9 @@ class MarketFacts:
     return_final: float | None = None
     kelly_alarms: list[str] = field(default_factory=list)
     kelly_flags: dict = field(default_factory=dict)    # {"bet365_over": [...], "pinnacle_under": [...]}
+    totals: list[TotalLine] = field(default_factory=list)   # 基准庄各节点大小球主线
+    late_cut_books: int = 0                   # 临场③→临场④ 把上盘胜赔压低 ≥0.05 的公司数
+    pinnacle_kelly_t4: dict = field(default_factory=dict)   # 临场④ Pinnacle 欧赔凯利 home/draw/away
 
     @property
     def upper_heat(self) -> bool:
@@ -264,34 +258,16 @@ def water_band(net: float | None) -> str | None:
     return "超高"
 
 
-def bookmaker_order(league_name: str) -> tuple[list[str], list[str]]:
-    """(本联赛首要 + 备选庄, 全局备选庄)；联赛不在表内时前者为空。"""
-    lg = (league_name or "").lower()
-    for keys, books in PRIMARY_BOOKMAKERS:
-        if any(k in lg for k in keys):
-            return list(books), [b for b in FALLBACK_BOOKMAKERS if b not in books]
-    return [], list(FALLBACK_BOOKMAKERS)
+def bookmaker_role(book: str) -> str:
+    """取价公司的位置：primary（首要）/ backup（备选）/ other（两家都没有时的其他公司）。"""
+    primary, backup = (b.lower() for b in BENCHMARK_BOOKMAKERS)
+    return {primary: "primary", backup: "backup"}.get((book or "").lower(), "other")
 
 
-def bookmaker_role(league_name: str, book: str) -> str:
-    """取价公司在本联赛顺序里的位置：primary / league_backup / global_backup / other。"""
-    league_books, global_books = bookmaker_order(league_name)
-    first = (league_books or global_books)[0].lower()
-    low = (book or "").lower()
-    if low == first:
-        return "primary"
-    if low in {b.lower() for b in league_books}:
-        return "league_backup"
-    if low in {b.lower() for b in global_books}:
-        return "global_backup"
-    return "other"
-
-
-def pick_bookmaker(league_name: str, available: set[str]) -> str | None:
-    league_books, global_books = bookmaker_order(league_name)
-    order = league_books + global_books
+def pick_bookmaker(available: set[str]) -> str | None:
+    """首要 → 备选 → 名称排序第一家（角色为 other，只作观察）。"""
     lowered = {b.lower(): b for b in available}
-    for book in order:
+    for book in BENCHMARK_BOOKMAKERS:
         if book.lower() in lowered:
             return lowered[book.lower()]
     return sorted(available)[0] if available else None
@@ -370,19 +346,48 @@ def main_line(quotes: list[Quote]) -> Quote | None:
     return best
 
 
+def total_main_line(quotes: list[Quote]) -> Quote | None:
+    """该节点大小球里两侧去抽水概率最接近 50/50 的那条线（并列取小线）；都偏离超过 15 个百分点为 None。"""
+    rows = [(abs(p[0] - 0.5), q.handicap, q) for q in quotes
+            if q.handicap is not None and (p := _devig(q.home_water, q.away_water))]
+    best = min(rows, key=lambda r: (round(r[0], 9), r[1]), default=None)
+    return best[2] if best and best[0] <= MAIN_LINE_MAX_GAP else None
+
+
+LATE_CUT = 0.05                 # 「压低上盘胜赔」的最小降幅
+
+
+def _late_squeeze(facts: MarketFacts, quotes: list[Quote]) -> None:
+    """临场④ 各庄对上盘胜赔的动作与 Pinnacle 凯利（H-K-D2 用）。"""
+    before, after = ({q.bookmaker: q for q in quotes if q.market == "h2h" and q.node == node}
+                     for node in ("临场③", "临场④"))
+    attr = f"{facts.upper}_odds"
+    facts.late_cut_books = sum(
+        1 for book, q in after.items() if book in before
+        and getattr(q, attr) and getattr(before[book], attr)
+        and getattr(before[book], attr) - getattr(q, attr) >= LATE_CUT - 1e-9)
+    pin = next((q for book, q in after.items() if book.lower() == "pinnacle"), None)
+    if pin and None not in (pin.kelly_home, pin.kelly_draw, pin.kelly_away):
+        facts.pinnacle_kelly_t4 = {"home": pin.kelly_home, "draw": pin.kelly_draw, "away": pin.kelly_away}
+
+
 def build_facts(quotes: list[Quote], league_name: str = "") -> MarketFacts:
+    """league_name 只为调用方兼容而保留：基准庄不再按联赛区分。"""
     books = {q.bookmaker for q in quotes if q.market == "ah"}
-    base = pick_bookmaker(league_name, books)
+    base = pick_bookmaker(books)
     facts = MarketFacts(base_bookmaker=base, upper=None)
     if base is None:
         return facts
     by_node: dict[str, list[Quote]] = {}
     euro: dict[str, Quote] = {}
+    totals: dict[str, list[Quote]] = {}
     for q in quotes:
         if q.bookmaker != base:
             continue
         if q.market == "ah":
             by_node.setdefault(q.node, []).append(q)
+        elif q.market == "ou":
+            totals.setdefault(q.node, []).append(q)
         elif q.market == "h2h":
             euro[q.node] = q
     nodes = [n for n in NODE_ORDER if n in by_node]
@@ -410,6 +415,9 @@ def build_facts(quotes: list[Quote], league_name: str = "") -> MarketFacts:
         q = mains[n]
         uw, lw = (q.home_water, q.away_water) if upper == "home" else (q.away_water, q.home_water)
         facts.lines.append(NodeLine(n, q.handicap, sign * q.handicap, uw, lw))
+    facts.totals = [TotalLine(n, q.handicap, q.home_water, q.away_water) for n in NODE_ORDER
+                    if n in totals and (q := total_main_line(totals[n]))]
+    _late_squeeze(facts, quotes)
     facts.initial_depth = facts.lines[0].depth
     facts.final_depth = facts.lines[-1].depth
     facts.upper_water_initial = facts.lines[0].upper_water

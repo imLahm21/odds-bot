@@ -101,10 +101,79 @@ class TestHypotheses(unittest.TestCase):
         self.assertIn("H-R3b", hits)
         self.assertIn("H-S4", hits)
 
+    def _late(self, ah_path, *, books=(), pin_kelly=("", "", ""), ou=()):
+        """ah_path / ou 为 Pinnacle；books 为 (庄, 临场③主胜赔, 临场④主胜赔)。"""
+        def row(node, book, kind, *cells):
+            return [f"2026-10-17 12:00（{node}）", "Serie A", "", "H", "A", book, kind, *cells]
+        extra = [row(n, "Pinnacle", "大小球", "", "", "", "", "", "", line, o, u, "", "", "") for n, line, o, u in ou]
+        extra += [row(n, b, "欧指", odds, 3.6, 4.0, "", "", "", "", "", "", "", "", "")
+                  for b, a, z in books for n, odds in (("临场③", a), ("临场④", z))]
+        extra.append(row("临场④", "Pinnacle", "欧指", 1.95, 3.6, 4.2, *pin_kelly, "", "", "", "", "", ""))
+        return facts_of(make_csv(ah_path, [("初盘①", 1.95, 3.6, 4.2)], extra=extra))
+
+    def test_n1_only_counts_raises_in_the_last_six_hours(self):
+        late = codes(self._late([("中盘③", -0.5, 1.90, 2.00), ("临场②", -0.75, 2.05, 1.85)]))
+        self.assertEqual((late["H-N1"].market, late["H-N1"].side), ("ah", "lower"))
+        early = codes(self._late([("初盘①", -0.5, 1.90, 2.00), ("临场①", -0.75, 2.05, 1.85), ("即时", -0.75, 2.05, 1.85)]))
+        self.assertNotIn("H-N1", early)                                      # 临场① 距开球 ≥6h，算中期
+
+    def test_n4_needs_drops_only_and_a_water_rebound(self):
+        path = [("初盘①", -0.75, 2.05, 1.85), ("中盘②", -0.5, 1.85, 2.05), ("即时", -0.5, 1.90, 2.00)]
+        hit = codes(self._late(path))["H-N4"]
+        self.assertEqual((hit.market, hit.side), ("ah", "upper"))
+        self.assertNotIn("H-N4", codes(self._late(path[:2] + [("即时", -0.5, 1.89, 2.01)])))       # 只升 0.04
+        raised = [("初盘①", -0.5, 1.90, 2.00), ("初盘②", -0.75, 2.05, 1.85)] + path[1:]
+        self.assertNotIn("H-N4", codes(self._late(raised)))                                      # 升过盘
+
+    def test_total_goal_triggers_use_the_benchmark_main_line(self):
+        flat = [("初盘①", -0.5, 1.90, 2.00), ("即时", -0.5, 1.96, 1.94)]
+        up = self._late(flat, ou=[("初盘①", 2.5, 1.95, 1.93), ("初盘①", 3.5, 3.4, 1.30), ("即时", 2.75, 1.94, 1.94)])
+        self.assertEqual([(t.line, t.over_water) for t in up.totals], [(2.5, 1.95), (2.75, 1.94)])
+        self.assertEqual((codes(up)["H-N3"].market, codes(up)["H-N3"].side), ("ou", "over"))
+        self.assertNotIn("H-OU09", codes(up))
+        both = codes(self._late(flat, ou=[("初盘①", 2.5, 1.90, 1.98), ("即时", 2.5, 1.96, 1.92)]))
+        self.assertEqual((both["H-OU09"].market, both["H-OU09"].side), ("ou", "under"))
+        self.assertNotIn("H-N3", both)
+        self.assertNotIn("H-N3", codes(self._late(flat)))                                        # 没有大小球数据
+
+    def test_kd2_needs_three_books_and_pinnacle_kelly(self):
+        flat = [("初盘①", -0.5, 1.90, 2.00), ("即时", -0.5, 1.90, 2.00)]
+        cut = [("Bet365", 2.00, 1.95), ("SBO", 2.00, 1.90), ("1xBet", 2.02, 1.96)]
+        hit = codes(self._late(flat, books=cut, pin_kelly=(0.98, 1.00, 1.06)))["H-K-D2"]
+        self.assertEqual((hit.market, hit.side), ("1x2", "away"))
+        self.assertNotIn("H-K-D2", codes(self._late(flat, books=cut[:2], pin_kelly=(0.98, 1.00, 1.06))))
+        self.assertNotIn("H-K-D2", codes(self._late(flat, books=cut, pin_kelly=(0.98, 1.00, 1.05))))
+
+    def test_totals_settle_on_the_final_main_line(self):
+        from bot.hypothesis_settle import settle_trigger
+        flat = [("初盘①", -0.5, 1.90, 2.00), ("即时", -0.5, 1.90, 2.00)]
+        f = self._late(flat, ou=[("初盘①", 2.5, 1.95, 1.93), ("即时", 2.75, 1.94, 1.96)])
+        over, under = (hypotheses.Trigger("H-X", "ou", side, "") for side in ("over", "under"))
+        self.assertEqual(settle_trigger(over, f, (2, 1)), (0.5, 1.94))        # 大 2.75、共 3 球 → 赢半
+        self.assertEqual(settle_trigger(under, f, (2, 1)), (-0.5, 1.96))
+        self.assertEqual(settle_trigger(over, f, (1, 1)), (-1.0, 1.94))
+        self.assertIsNone(settle_trigger(over, self._late(flat), (2, 1)))      # 没有大小球数据不结算
+
+    def test_retired_codes_stay_out_of_the_prompt(self):
+        reg = {"H-A": ("已否决", ""), "H-B": ("已停用（太少）", ""), "H-C": ("假设", "")}
+        text = hypotheses.format_triggers([hypotheses.Trigger(c, "ah", "upper", "x") for c in ("H-A", "H-B", "H-C")], reg)
+        self.assertIn("| H-C |", text)
+        self.assertNotIn("H-A", text)
+        self.assertNotIn("H-B", text)
+
+    def test_every_code_is_registered_once(self):
+        path = Path(__file__).resolve().parents[1] / "rules" / "假设登记表.md"
+        listed = [c for line in path.read_text(encoding="utf-8").splitlines() if line.startswith("| H-")
+                  for c in hypotheses._expand_codes(line.strip().strip("|").split("|")[0].strip())]
+        self.assertEqual([c for c in set(listed) if listed.count(c) > 1], [])
+        self.assertEqual([c for c in hypotheses.REGISTRY if c not in listed], [])
+
     def test_registry_status_lookup_and_format(self):
         reg = hypotheses.registry_status()
         self.assertEqual(reg["H-M09"][0], "观察中")
-        self.assertEqual(reg["H-K10"][0], "假设")          # 「H-K09~K11」区间展开
+        self.assertEqual(reg["H-D16"][0], "假设")          # 「H-D14~D17」区间展开
+        self.assertTrue(reg["H-D02"][0].startswith("已否决"))
+        self.assertTrue(reg["H-M07"][0].startswith("已停用"))
         text = hypotheses.format_triggers(
             [hypotheses.Trigger("H-M09", "none", "", "x")], reg)
         self.assertIn("| H-M09 |", text)
@@ -209,16 +278,31 @@ class TestReferenceBooks(unittest.TestCase):
         self.assertNotIn("队进球", candidates.format_table(bare))
         self.assertEqual([r.market for r in table.priced][-2:], ["ou_away", "ou_away"])
 
-    def test_reference_book_follows_league_order_per_line(self):
+    def test_benchmark_book_is_pinnacle_then_bet365(self):
+        books = {"SBO", "Bet365", "1xBet", "Pinnacle"}
+        self.assertEqual(market_facts.pick_bookmaker(books), "Pinnacle")
+        self.assertEqual(market_facts.pick_bookmaker(books - {"Pinnacle"}), "Bet365")
+        self.assertEqual(market_facts.pick_bookmaker({"SBO", "1xBet"}), "1xBet")          # 两家都没有：名称排序
+        self.assertIsNone(market_facts.pick_bookmaker(set()))
+        self.assertEqual([market_facts.bookmaker_role(b) for b in ("pinnacle", "Bet365", "SBO", "")],
+                         ["primary", "backup", "other", "other"])
+
+    def test_benchmark_book_does_not_depend_on_league(self):
+        euro = [("Bet365", 2.0, 3.5, 3.8), ("SBO", 2.0, 3.3, 3.6), ("Pinnacle", 2.02, 3.5, 3.9)]
+        for league in ("Premier League", "J1 League", "Primeira Liga", "FA Cup", "Eliteserien"):
+            table = candidates.build_table(plan_csv(league, euro), league, "H", "A")
+            self.assertEqual(table.bookmaker, "Pinnacle", league)
+
+    def test_reference_book_per_line_falls_back_to_backup_then_other(self):
         euro = [("BetVictor", 2.0, 3.4, 3.8), ("1xBet", 2.02, 3.3, 3.7), ("Bet365", 2.0, 3.5, 3.8)]
         lines = [("BetVictor", "大小球", 3.0, 2.30, 1.62), ("1xBet", "大小球", 3.0, 2.35, 1.60)]
         table = v2_table(plan_csv("Premier League", euro, lines), "Premier League")
         over3 = next(r for r in table.priced if r.key == ("ou", "over", 3.0))
-        self.assertEqual((over3.book, over3.book_role), ("BetVictor", "league_backup"))
+        self.assertEqual((over3.book, over3.book_role), ("1xBet", "other"))          # 首要、备选都没挂这条线
         self.assertEqual(next(r for r in table.priced if r.market == "h2h").book, "Bet365")
         only = v2_table(plan_csv("Premier League", euro, lines[1:]), "Premier League")
         over3 = next(r for r in only.priced if r.key == ("ou", "over", 3.0))
-        self.assertEqual((over3.book, over3.book_role), ("1xBet", "global_backup"))
+        self.assertEqual((over3.book, over3.book_role), ("1xBet", "other"))
         legacy = candidates.build_table(plan_csv("Premier League", euro, lines), "Premier League", "H", "A")
         self.assertEqual(next(c for c in legacy.rows if c.play == "大小球 大 3").odds, 2.35)   # 旧口径按字母
 
@@ -228,7 +312,7 @@ class TestReferenceBooks(unittest.TestCase):
         a = v2_table(plan_csv("Eredivisie", euro, lines), "Eredivisie")
         b = v2_table(plan_csv("Eredivisie", euro, lines, reverse=True), "Eredivisie")
         yes = next(r for r in a.priced if r.key == ("btts", "yes", None))
-        self.assertEqual((yes.book, yes.book_role, yes.odds_ref), ("Bet365", "league_backup", 1.51))
+        self.assertEqual((yes.book, yes.book_role, yes.odds_ref), ("Bet365", "backup", 1.51))
         self.assertEqual([candidates._row_payload(i, r) for i, r in enumerate(a.priced)],
                          [candidates._row_payload(i, r) for i, r in enumerate(b.priced)])
 
