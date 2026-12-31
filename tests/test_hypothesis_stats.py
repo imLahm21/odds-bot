@@ -5,7 +5,9 @@ import sys
 import tempfile
 import unittest
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -108,6 +110,51 @@ class TestPostRegistrationCollection(unittest.TestCase):
             self.assertEqual(by_id[1][4], "b.db:odds_node_last")          # 开球前更晚的快照
             self.assertEqual(by_id[1][3][0].home_water, 1.80)             # 开球后的 12:30 不用
             self.assertEqual(by_id[2][4], "a.db:odds_node_last")          # 同时刻按来源顺序
+
+
+class TestFactsCache(unittest.TestCase):
+    NOW = datetime(2026, 12, 1, 14, 0, tzinfo=timezone.utc)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db, self.cache = Path(tmp.name, "a.db"), Path(tmp.name, "out", "facts.pkl")
+        _slim_db(self.db, [(1, "2026-12-01T12:00:00Z"), (2, "2026-12-01T13:30:00Z"), (3, "2026-12-01T20:00:00Z"),
+                           (4, "2026-11-01T12:00:00Z"), (5, "2026-12-01T11:00:00Z")],
+                 [(1, "2026-12-01T10:00:00Z", 1.90), (1, "2026-12-01T12:30:00Z", 1.50),
+                  (2, "2026-12-01T10:00:00Z", 1.90), (3, "2026-12-01T10:00:00Z", 1.90),
+                  (4, "2026-11-01T10:00:00Z", 1.90)])
+
+    def _collect(self, **kw):
+        source = (self.db, "odds_node_last")
+        with patch.object(market_facts, "rows_from_db", wraps=market_facts.rows_from_db) as read:
+            rows = stats.collect_facts(source, "2026-11-12", self.cache, now=self.NOW, **kw)
+        return rows, sorted(c.args[1] for c in read.call_args_list)
+
+    def test_same_facts_as_uncached_and_second_run_reads_only_unsettled(self):
+        plain = [(r[0], market_facts.build_facts(r[3], r[1]))
+                 for r in stats.collect_fixtures([(self.db, "odds_node_last")], "2026-11-12")]
+        first, read = self._collect()
+        self.assertEqual([(r[0], r[3]) for r in first], plain)               # 顺序、去开球后报价、去登记前都一致
+        self.assertEqual(read, [1, 2, 3, 5])
+        second, read = self._collect()
+        self.assertEqual(second, first)
+        self.assertEqual(read, [2, 3, 5])                                    # 刚开球、未开球、没报价的照常读
+        self.assertEqual([r[0] for r in self._collect(started_only=True)[0]], [1, 2])
+
+    def test_reschedule_algorithm_change_and_corrupt_file_recompute(self):
+        self._collect()
+        conn = sqlite3.connect(self.db)
+        conn.execute("UPDATE fixtures SET commence_utc='2026-12-01T12:15:00Z' WHERE fixture_id=1")
+        conn.commit()
+        conn.close()
+        self.assertIn(1, self._collect()[1])
+        self.assertNotIn(1, self._collect()[1])
+        with patch.object(stats, "_facts_version", return_value="new"):
+            self.assertIn(1, self._collect()[1])
+        self.cache.write_bytes(b"broken")
+        self.assertIn(1, self._collect()[1])
+        self.assertEqual([p.name for p in self.cache.parent.iterdir()], ["facts.pkl"])   # 不留临时文件
 
 
 class TestCountsAndAdvice(unittest.TestCase):

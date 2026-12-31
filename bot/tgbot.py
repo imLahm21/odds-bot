@@ -872,7 +872,7 @@ def setup_commands() -> None:
         {"command": "wxpublish", "description": "把报告改写成合规基本面文章存微信公众号草稿（管理员）"},
         {"command": "lesson", "description": "把历史复盘归档为实战教训（管理员）"},
         {"command": "llm", "description": "LLM 端点测试/故障转移/熔断参数面板（管理员）"},
-        {"command": "hypstats", "description": "统计假设登记后的命中率并给状态建议（管理员）"},
+        {"command": "hypstats", "description": "数据收集进度（Beta）：盘路假设/置信度A/正式选项B（管理员）"},
     ]
     resp = _post("setMyCommands", {"commands": commands})
     if resp and resp.get("ok"):
@@ -1038,7 +1038,8 @@ _HELP_ADMIN_EXTRA = (
     "（选日期→选报告，自动生成+合规提示+存草稿，人工后台确认后发）\n"
     "/lesson — 把 report/ 历史复盘（_review）蒸馏归档为实战教训（选日期→选报告）\n"
     "/llm — LLM 端点连通性测试 + 故障转移/熔断参数面板（测试延迟、改重试/超时/熔断阈值）\n"
-    "/hypstats — 统计假设登记后的样本命中率并给出状态建议\n"
+    "/hypstats — 数据收集进度（Beta）：盘路假设、模型置信度（A）、正式选项可靠性（B）各收了多少场；"
+    "可再点按钮看盘路假设明细\n"
 )
 HELP = _HELP_VISITOR + _HELP_ADMIN_EXTRA   # 兼容旧引用：完整版
 
@@ -1888,18 +1889,20 @@ def _md_to_tg(text: str) -> str:
     return "\n".join(out)
 
 
-def _send_long(chat_id: int, text: str, plain: bool = True) -> bool:
+def _send_long(chat_id: int, text: str, plain: bool = True, reply_markup: dict | None = None) -> bool:
     """长文本按 TG_MSG_MAX 拆段发送，优先在换行处断开。
     默认 plain=True（纯文本）：LLM 报告/基本面含 <>&| 等字符，HTML 模式会
     400 整条失败。需要 HTML 渲染（如含 <pre> 表格的盘口走势）时传 plain=False。
     返回是否每一段都发送成功（单段失败不重跑模型，由调用方如实提示）。
+    reply_markup 只挂在最后一段。
     本函数不取发送锁：整份报告的串行由调用方的 _delivery 负责。
     """
     limit = config.TG_MSG_MAX
     ok = True
     while text:
         if len(text) <= limit:
-            ok = send(chat_id, text, plain=plain) is not None and ok
+            extra = {"reply_markup": reply_markup} if reply_markup else {}
+            ok = send(chat_id, text, plain=plain, **extra) is not None and ok
             break
         cut = text.rfind("\n", 0, limit)
         if cut <= 0:
@@ -2409,8 +2412,13 @@ def _lesson_report_keyboard(chat_id: int, date: str) -> dict | None:
 HYPSTATS_FOOTER = "状态不会自动变更；确认后请在本地改 rules/假设登记表.md 并提交。"
 
 
+HYPSTATS_DETAIL_KB = {"inline_keyboard": [[
+    {"text": "📄 盘路假设明细", "callback_data": "hs:detail"}]]}
+
+
 def _import_hypothesis_scripts():
-    """scripts/ 不是包：临时把它加进 sys.path 再 import（同 build_hypothesis_stats.py 文件头）。"""
+    """scripts/ 不是包：临时把它加进 sys.path 再 import（同 build_hypothesis_stats.py 文件头）。
+    返回 (比分与回测, 假设登记后统计, 三项进度汇总)。"""
     import sys
     scripts_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                "scripts")
@@ -2420,22 +2428,54 @@ def _import_hypothesis_scripts():
     try:
         import backtest_hypotheses
         import build_hypothesis_stats
+        import data_progress
     finally:
         if added and scripts_dir in sys.path:
             sys.path.remove(scripts_dir)
-    return backtest_hypotheses, build_hypothesis_stats
+    return backtest_hypotheses, build_hypothesis_stats, data_progress
 
 
 def _cmd_hypstats(chat_id: int) -> None:
-    """/hypstats（仅管理员）：补取比分 → 统计假设登记后样本 → 发回报告与状态建议。
-    后台执行；不写登记表、不改假设状态（规则文件由 git 管理，服务器上不改）。"""
-    send(chat_id, "⏳ 正在补取比分并统计假设登记后样本，完成后发回报告…")
+    """/hypstats（仅管理员）：补取比分 → 发回盘路假设、置信度（A）、正式选项（B）的收集进度。
+    后台执行；不写登记表、不改假设状态（规则文件由 git 管理，服务器上不改），也不登记或揭晓 A、B。"""
+    send(chat_id, "⏳ 正在补取比分并统计三项数据的收集进度…（首次要几分钟，之后很快）")
     _submit_bg(_run_hypstats, chat_id)
 
 
+def _online_db_path() -> str:
+    return config.DB_PATH if os.path.isabs(config.DB_PATH) else os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), config.DB_PATH)
+
+
 def _run_hypstats(chat_id: int) -> None:
+    """三项进度汇总。补取比分失败时照常用已有比分统计，并在开头写明。"""
+    from pathlib import Path
     try:
-        bt, stats = _import_hypothesis_scripts()
+        bt, stats, progress = _import_hypothesis_scripts()
+    except Exception as exc:  # noqa: BLE001
+        log.exception("/hypstats 加载统计脚本失败")
+        send(chat_id, f"❌ 加载统计脚本失败：{exc}", plain=True)
+        return
+    db_path = _online_db_path()
+    note = ""
+    try:
+        bt.fetch_scores([db_path])
+    except Exception as exc:  # noqa: BLE001
+        log.exception("/hypstats 取比分失败")
+        note = f"⚠️ 本次补取比分失败（{type(exc).__name__}），以下按已有比分统计\n\n"
+    try:
+        text = progress.build_progress(Path(db_path), cache=stats.FACTS_CACHE)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("/hypstats 统计失败")
+        send(chat_id, f"❌ 统计失败：{exc}", plain=True)
+        return
+    _send_long(chat_id, note + text, reply_markup=HYPSTATS_DETAIL_KB)
+
+
+def _run_hypstats_detail(chat_id: int) -> None:
+    """「盘路假设明细」按钮：逐编号的完整统计表与状态建议。"""
+    try:
+        bt, stats, _progress = _import_hypothesis_scripts()
     except Exception as exc:  # noqa: BLE001
         log.exception("/hypstats 加载统计脚本失败")
         send(chat_id, f"❌ 加载统计脚本失败：{exc}", plain=True)
@@ -2444,8 +2484,7 @@ def _run_hypstats(chat_id: int) -> None:
     if not stats.registration_date(stats.REGISTRY.read_text(encoding="utf-8")):
         send(chat_id, stats.NO_REGISTRATION_DATE, plain=True)
         return
-    db_path = config.DB_PATH if os.path.isabs(config.DB_PATH) else os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), config.DB_PATH)
+    db_path = _online_db_path()
     try:
         fetched = bt.fetch_scores([db_path])
     except Exception as exc:  # noqa: BLE001
@@ -2454,7 +2493,7 @@ def _run_hypstats(chat_id: int) -> None:
         return
     try:
         from pathlib import Path
-        md, _ = stats.build_report([(Path(db_path), "odds_history")])
+        md, _ = stats.build_report([(Path(db_path), "odds_history")], cache=stats.FACTS_CACHE)
     except ValueError as exc:
         send(chat_id, str(exc), plain=True)
         return
@@ -5201,6 +5240,15 @@ def handle_callback(cb: dict) -> None:
             answer_callback(cb_id, "仅管理员可发布")
             return
         _handle_wxpublish_callback(cb_id, data, chat_id, message_id)
+        return
+
+    # ── /hypstats 的「盘路假设明细」按钮（hs:detail，仅管理员）──
+    if data == "hs:detail":
+        if not _is_admin(chat_id):
+            answer_callback(cb_id, "仅管理员可查看")
+            return
+        answer_callback(cb_id, "正在统计明细，完成后发回…")
+        _submit_bg(_run_hypstats_detail, chat_id)
         return
 
     # ── 发布成功后广播到群/频道（bx:，仅管理员）──

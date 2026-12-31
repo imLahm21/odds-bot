@@ -878,21 +878,8 @@ def _optional_dir(value: str, label: str) -> tuple[Path | None, str]:
     return (path, "") if path.is_dir() else (None, f"{label} 不存在：{value}")
 
 
-def cmd_inventory(args) -> int:
-    store = Path(args.store)
-    if not _check_run_name(args.run):
-        return _fail("--run 只能是一个目录名（字母数字开头，可含 . _ -）")
-    run_dir = store / "runs" / args.run
-    if run_dir.exists():
-        return _fail(f"盘点目录已存在：runs/{args.run}；请使用新的 --run 名称")
-    db = Path(args.db) if args.db else None
-    if db is not None and not db.is_file():
-        return _fail(f"数据库不存在：{args.db}")
-    fixtures_cache, err1 = _optional_dir(args.fixtures_cache, "--fixtures-cache")
-    scores_cache, err2 = _optional_dir(args.scores_cache, "--scores-cache")
-    if err1 or err2:
-        return _fail(err1 or err2)
-    sources = Sources(store, db, fixtures_cache, scores_cache)
+def collect_rows(store: Path, sources: Sources, db: Path | None) -> tuple[list[dict], list[dict], Counter]:
+    """逐条读取存档并派生清单行：返回 (rows, gaps, 记录校验异常计数)。只读，不写任何文件。"""
     rows, gaps, issues = [], [], Counter()
     for record_id, env, status in confidence.iter_records(store):
         if status != "ok":
@@ -911,6 +898,24 @@ def cmd_inventory(args) -> int:
         row["result_status"] = reason
     rows.sort(key=lambda r: (_utc(r["kickoff_utc"]) is None, _instant(r["kickoff_utc"]),
                              r["fixture_id"] or 0, r["record_id"]))
+    return rows, gaps, issues
+
+
+def cmd_inventory(args) -> int:
+    store = Path(args.store)
+    if not _check_run_name(args.run):
+        return _fail("--run 只能是一个目录名（字母数字开头，可含 . _ -）")
+    run_dir = store / "runs" / args.run
+    if run_dir.exists():
+        return _fail(f"盘点目录已存在：runs/{args.run}；请使用新的 --run 名称")
+    db = Path(args.db) if args.db else None
+    if db is not None and not db.is_file():
+        return _fail(f"数据库不存在：{args.db}")
+    fixtures_cache, err1 = _optional_dir(args.fixtures_cache, "--fixtures-cache")
+    scores_cache, err2 = _optional_dir(args.scores_cache, "--scores-cache")
+    if err1 or err2:
+        return _fail(err1 or err2)
+    rows, gaps, issues = collect_rows(store, Sources(store, db, fixtures_cache, scores_cache), db)
     inputs = {"db": str(db.resolve()) if db else None,
               "fixtures_cache": str(fixtures_cache.resolve()) if fixtures_cache else None,
               "scores_cache": str(scores_cache.resolve()) if scores_cache else None,

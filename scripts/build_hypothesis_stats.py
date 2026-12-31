@@ -18,22 +18,31 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import os
+import pickle
 import re
 import sys
+import tempfile
 from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import backtest_hypotheses as bt  # noqa: E402
-from bot import config, hypotheses, market_facts  # noqa: E402
+from bot import config, db, hypotheses, market_facts  # noqa: E402
 
 REGISTRY = ROOT / config.HYPOTHESIS_REGISTRY
 # 表 → 赛程表（计划 4.1：精简库 / 归档库 / 线上历史）
 SOURCE_TABLES = {"odds_node_last": "fixtures", "odds_archive": "fixtures_archive",
                  "odds_history": "fixtures"}
+# 线上逐场重读全部盘口要几分钟、近 1GB 内存；已开球比赛的赛前盘口不再变化，市场事实算一次存下来
+FACTS_CACHE = bt.OUT / "facts_cache.pkl"
+FACTS_SETTLED = timedelta(hours=1)      # 开球满 1 小时才写缓存，避开临场最后一批入库
 PRICED_THRESHOLD = 100          # 升级建议：≥100 场有结算且有报价的登记后比赛
 COUNTERS = ("triggered", "settled", "priced", "missing_score", "missing_price",
             "non_directional", "direction_only")
@@ -134,17 +143,84 @@ def collect_fixtures(sources: list[tuple[Path, str]], since: str):
     return sorted(rows, key=lambda r: (market_facts.utc_stamp(r[2]) or "", r[0]))
 
 
+def _facts_version() -> str:
+    """市场事实的算法指纹：读库与计算代码、让球符号修复点、节点划分任一变化就整份重算。"""
+    parts = (Path(market_facts.__file__).read_bytes(), db.ah_handicap_sql().encode(),
+             repr(config.NODE_THRESHOLDS).encode())
+    return hashlib.sha256(b"\0".join(parts)).hexdigest()
+
+
+def _load_facts(path: Path, source: str) -> dict[int, tuple]:
+    """缓存 {fixture_id: (开球时间, MarketFacts)}；不存在、读不了、算法或来源不同都当作空。"""
+    try:
+        with open(path, "rb") as f:
+            body = pickle.load(f)                      # 只读本脚本自己写的本地文件
+        return dict(body["items"]) if (body["version"], body["source"]) == (_facts_version(), source) else {}
+    except Exception:  # noqa: BLE001 — 缓存坏了就重算
+        return {}
+
+
+def _save_facts(path: Path, source: str, items: dict[int, tuple]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".facts-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            pickle.dump({"version": _facts_version(), "source": source, "items": items}, f)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def collect_facts(source: tuple[Path, str], since: str, cache: Path, *, started_only: bool = False,
+                  now: datetime | None = None):
+    """单一来源的登记后比赛，第 4 项直接给市场事实（读完一场就丢掉原始盘口，不占内存）。
+    口径与 collect_fixtures 相同；开球满 1 小时的比赛写进缓存，改期（开球时间变了）重算。"""
+    now = now or datetime.now(timezone.utc)
+    path, table = source
+    name = f"{path.name}:{table}"
+    known = _load_facts(cache, name)
+    kept: dict[int, tuple] = {}
+    rows = []
+    conn = bt.open_db(path)
+    try:
+        for fid, league, commence in conn.execute(
+                f"SELECT fixture_id, league_name, commence_utc FROM {SOURCE_TABLES[table]}").fetchall():
+            if not _after(commence, since):
+                continue
+            kick = market_facts.to_utc(commence)
+            if started_only and kick > now:
+                continue
+            hit = known.get(int(fid))
+            if hit and hit[0] == commence:
+                facts = hit[1]
+            else:
+                quotes = market_facts.rows_from_db(conn, fid, table, before=commence)
+                if not quotes:
+                    continue
+                facts = market_facts.build_facts(quotes, league or "")
+            if kick + FACTS_SETTLED <= now:
+                kept[int(fid)] = (commence, facts)
+            rows.append((int(fid), league or "", commence, facts, name))
+    finally:
+        conn.close()
+    if {fid: v[0] for fid, v in kept.items()} != {fid: v[0] for fid, v in known.items()}:
+        _save_facts(cache, name, kept)
+    return sorted(rows, key=lambda r: (market_facts.utc_stamp(r[2]) or "", r[0]))
+
+
 def evaluate_post(fixtures, records: dict[int, dict], registry: dict | None = None,
                   starts: dict[str, str] | None = None):
     """逐编号计数（同一编号每场最多 1 次）并结算可判定方向的触发。
-    registry 里已否决 / 已停用的编号不统计；starts 有单独起计日的编号只计该日及以后开球的比赛。"""
+    registry 里已否决 / 已停用的编号不统计；starts 有单独起计日的编号只计该日及以后开球的比赛。
+    fixtures 第 4 项可以是报价（collect_fixtures）或算好的市场事实（collect_facts）。"""
     registry, starts = registry or {}, starts or {}
     tallies: dict[str, bt.Tally] = defaultdict(bt.Tally)
     counts: dict[str, Counter] = defaultdict(Counter)
     gaps: dict[str, Counter] = defaultdict(Counter)
     n_fix = n_scored = 0
     for fid, league, commence, quotes, _source in fixtures:
-        facts = market_facts.build_facts(quotes, league)
+        facts = quotes if isinstance(quotes, market_facts.MarketFacts) else market_facts.build_facts(quotes, league)
         if not facts.lines:
             continue
         n_fix += 1
@@ -215,14 +291,43 @@ def recommend(t: "bt.Tally", c: Counter, status: str) -> str:
     return "未达标"
 
 
-def build_report(sources: list[tuple[Path, str]], scores_dir: Path | None = None) -> tuple[str, dict]:
-    """统计登记后样本并生成报告 md（含覆盖、缺口与建议）；返回 (md, {假设编号: Tally})。
-    登记日期未填写时抛 ValueError(NO_REGISTRATION_DATE)。不写任何文件。"""
+class PostStats(NamedTuple):
+    text: str                    # 登记表原文
+    since: str                   # 登记日期
+    records: dict[int, dict]     # 比分缓存
+    fixtures: list
+    registry: dict               # 编号 → (状态, 前样本)
+    tallies: dict
+    counts: dict
+    gaps: dict
+    n_fix: int
+    n_scored: int
+
+
+def collect_post(sources: list[tuple[Path, str]], scores_dir: Path | None = None,
+                 cache: Path | None = None, *, started_only: bool = False) -> PostStats:
+    """统计登记后样本；登记日期未填写时抛 ValueError(NO_REGISTRATION_DATE)。
+    给 cache（只支持单一来源）时用市场事实缓存，除它以外不写任何文件。started_only 不看未开球的比赛。"""
     text = REGISTRY.read_text(encoding="utf-8")
     since = registration_date(text)
     if not since:
         raise ValueError(NO_REGISTRATION_DATE)
     records = bt.load_score_records(scores_dir)
+    if cache is not None and len(sources) == 1:
+        fixtures = collect_facts(sources[0], since, cache, started_only=started_only)
+    else:
+        fixtures = collect_fixtures(sources, since)
+    registry = hypotheses.registry_status()
+    return PostStats(text, since, records, fixtures, registry,
+                     *evaluate_post(fixtures, records, registry, code_start_dates(text)))
+
+
+def build_report(sources: list[tuple[Path, str]], scores_dir: Path | None = None,
+                 cache: Path | None = None) -> tuple[str, dict]:
+    """统计登记后样本并生成报告 md（含覆盖、缺口与建议）；返回 (md, {假设编号: Tally})。
+    登记日期未填写时抛 ValueError(NO_REGISTRATION_DATE)。除 cache 外不写任何文件。"""
+    text, since, records, fixtures, registry, tallies, counts, gaps, n_fix, n_scored = \
+        collect_post(sources, scores_dir, cache)
     md = [f"# 假设登记后样本（{since} 起，按开球 UTC 日期）", "", "## 数据覆盖", "",
           "| 来源 | 表 | 最早开球 | 最晚开球 | 登记后比赛 | 有赔率 | 有常规时间比分 |",
           "|------|----|---------|---------|-----------|-------|--------------|"]
@@ -234,9 +339,6 @@ def build_report(sources: list[tuple[Path, str]], scores_dir: Path | None = None
             conn.close()
         md.append(f"| {path.name} | {table}（{'、'.join(inv['tables'])}） | {inv['first_kickoff']} "
                   f"| {inv['last_kickoff']} | {inv['post']} | {inv['post_with_odds']} | {inv['post_scored']} |")
-    fixtures = collect_fixtures(sources, since)
-    registry = hypotheses.registry_status()
-    tallies, counts, gaps, n_fix, n_scored = evaluate_post(fixtures, records, registry, code_start_dates(text))
     md += ["", f"- 去重后登记后比赛 {len(fixtures)} 场；有亚盘主线 {n_fix} 场；有常规时间比分 {n_scored} 场",
            "", "## 比分缺口（按开球日）", ""]
     md += [f"- {day}：" + "、".join(f"{k} {v}" for k, v in sorted(c.items()))
