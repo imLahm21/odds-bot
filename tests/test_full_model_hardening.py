@@ -1,5 +1,5 @@
 """全模型精算与复盘补完（流式调用、四层权限、门槛、审计严重度、修复验收、
-探索注额度、假设结算、比分缓存、/hypstats）的离线测试（不发网络请求）。"""
+探索注额度、假设结算、比分缓存、/hyp_conf_pick）的离线测试（不发网络请求）。"""
 
 import json
 import os
@@ -494,7 +494,7 @@ class TestHypothesisSettlement(unittest.TestCase):
         self.assertIsNone(tgbot._full_time_score({"result": "offline"}))
 
 
-# ─── WP-8：比分缓存陈旧与 /hypstats ──────────────────────────────────────────
+# ─── WP-8：比分缓存陈旧与 /hyp_conf_pick ──────────────────────────────────────────
 class TestScoreCache(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -522,11 +522,11 @@ class TestScoreCache(unittest.TestCase):
         self.assertTrue(bt._needs_fetch("2026-11-05", "2026-11-12"))   # 无缓存照常取
 
 
-class TestHypstatsCommand(unittest.TestCase):
+class TestDataProgressCommand(unittest.TestCase):
     def test_admin_only_and_help(self):
-        self.assertIn("hypstats", tgbot._ADMIN_ONLY_CMDS)
-        self.assertIn("/hypstats", tgbot._HELP_ADMIN_EXTRA)
-        self.assertNotIn("/hypstats", tgbot._HELP_VISITOR)
+        self.assertIn("hyp_conf_pick", tgbot._ADMIN_ONLY_CMDS)
+        self.assertIn("/hyp_conf_pick", tgbot._HELP_ADMIN_EXTRA)
+        self.assertNotIn("/hyp_conf_pick", tgbot._HELP_VISITOR)
 
     def _stubs(self, registered="2026-10-01"):
         bt_stub = types.SimpleNamespace(fetch_scores=Mock(return_value=3))
@@ -541,18 +541,18 @@ class TestHypstatsCommand(unittest.TestCase):
         bt_stub, stats_stub = self._stubs()
         with patch.object(tgbot, "_import_hypothesis_scripts", return_value=(bt_stub, stats_stub, None)), \
              patch.object(tgbot, "_send_long") as send_long, patch.object(tgbot, "send"):
-            tgbot._run_hypstats_detail(1)
+            tgbot._run_data_progress_detail(1)
         bt_stub.fetch_scores.assert_called_once()
         stats_stub.build_report.assert_called_once()
         text = send_long.call_args.args[1]
         self.assertIn("| H-M09 |", text)
-        self.assertTrue(text.endswith(tgbot.HYPSTATS_FOOTER))
+        self.assertTrue(text.endswith(tgbot.DATA_PROGRESS_FOOTER))
 
     def test_missing_registration_date_returns_script_error(self):
         bt_stub, stats_stub = self._stubs(registered=None)
         with patch.object(tgbot, "_import_hypothesis_scripts", return_value=(bt_stub, stats_stub, None)), \
              patch.object(tgbot, "send") as send:
-            tgbot._run_hypstats_detail(1)
+            tgbot._run_data_progress_detail(1)
         self.assertEqual(send.call_args.args[1], "登记表表头尚未填写登记日期")
         bt_stub.fetch_scores.assert_not_called()
 
