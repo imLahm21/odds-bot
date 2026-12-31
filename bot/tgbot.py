@@ -2469,8 +2469,10 @@ def _run_data_progress(chat_id: int) -> None:
         log.exception("/progress 统计失败")
         send(chat_id, f"❌ 统计失败：{exc}", plain=True)
         return
-    # 正文已逐行转义，加粗标签不跨行，按换行拆段不会拆坏
-    _send_long(chat_id, _html_escape(note) + text, plain=False, reply_markup=DATA_PROGRESS_KB)
+    # 正文已逐行转义，加粗标签不跨行；太长时按段分条，按钮只挂最后一条
+    parts = progress.split_messages(_html_escape(note) + text, config.TG_MSG_MAX)
+    for i, part in enumerate(parts, 1):
+        _send_long(chat_id, part, plain=False, reply_markup=DATA_PROGRESS_KB if i == len(parts) else None)
 
 
 def _run_data_progress_detail(chat_id: int) -> None:
